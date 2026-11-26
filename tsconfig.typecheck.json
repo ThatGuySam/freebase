@@ -6,7 +6,7 @@
   "include": [
     "vitest.config.ts",
     "packages/filters/src/**/*.ts",
-    "packages/test-harness/src/**/*.ts",
-    "packages/server/src/**/*.ts"
+    "packages/server/src/**/*.ts",
+    "testing/postgres/src/**/*.ts"
   ]
 }

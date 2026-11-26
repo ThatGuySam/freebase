@@ -34,8 +34,9 @@ Client / Admin / AI → HTTP → Sign-in Check → Access Check → Query or Wri
 /
 ├── packages/
 │   ├── server/                # HTTP API, auth, access control, query & write engines, OpenAPI
-│   ├── filters/               # Shared JSON filter parser and validator
-│   └── test-harness/          # Real-Postgres test runner
+│   └── filters/               # Shared JSON filter parser and validator
+├── testing/
+│   └── postgres/              # Disposable real-Postgres container runner for tests
 ├── docs/
 │   ├── specs/                 # Architecture rules and API / access specs
 │   ├── CHANGELOG.md           # Release history

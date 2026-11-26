@@ -73,12 +73,12 @@ importers:
     devDependencies:
       '@baas/test-harness':
         specifier: workspace:*
-        version: link:../test-harness
+        version: link:../../testing/postgres
       '@types/nodemailer':
         specifier: ^6.4.17
         version: 6.4.24
 
-  packages/test-harness:
+  testing/postgres:
     dependencies:
       pg:
         specifier: ^8.13.3
