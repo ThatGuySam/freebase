@@ -15,9 +15,7 @@ No setup on your database. No code generation. Permissions and settings live as 
 - **Sign users in:** Email + password login, short access tokens, revocable refresh sessions, and password reset emails.
 - **Stay synced with schema changes:** Live OpenAPI 3.1 docs at `GET /system/openapi.json` and zero-restart reloads at `POST /system/schema/refresh`.
 
-## How It Fits Together
-
-### System View
+## How It Works
 
 One Node + TypeScript server in front of one Postgres 14+ database.
 
@@ -30,7 +28,7 @@ Client / Admin / AI → HTTP → Sign-in Check → Access Check → Query or Wri
 - **Pooler-safe:** No session state — works with PgBouncer and managed poolers out of the box.
 - **One moving part:** Postgres only. No Redis.
 
-### Repo Layout
+## Repo Layout
 
 ```text
 /
@@ -87,7 +85,7 @@ curl http://localhost:3000/system/health
 
 ## Commands
 
-| Command             | Job                                            |
+| Command             | What It Does                                   |
 | ------------------- | ---------------------------------------------- |
 | `pnpm dev`          | Run server locally with live reload            |
 | `pnpm build`        | Type-check and build all packages              |

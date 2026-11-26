@@ -4,7 +4,7 @@
 
 ### Plain-English Docs & Specs
 
-- Rewrote `README.md`, specs, changelog, and completed TODOs in plain whiteboard English — focused on user jobs, system-level pieces, and real-world tradeoffs.
+- Rewrote `README.md` and `docs/` in plain, direct English.
 
 ### Filter Operator Naming
 
