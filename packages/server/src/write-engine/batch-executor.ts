@@ -2,7 +2,9 @@ import type { DatabaseClient } from '../db/database-types.js';
 import { AppError, mapDatabaseError } from '../errors/app-error.js';
 import type { ServerPlugin, WriteLifecycleEvent } from '../plugins/server-plugin.js';
 import {
+  executeFilterDeleteInTransaction,
   executeWriteInTransaction,
+  type FilterDeleteParams,
   type WriteContext,
   type WriteOperationInput,
 } from './write-executor.js';
@@ -17,6 +19,7 @@ export interface BatchOperationInput {
   table: string;
   id?: unknown;
   data?: Record<string, unknown>;
+  filter?: Record<string, unknown>;
 }
 
 export interface BatchWriteRequest {
@@ -72,10 +75,27 @@ export async function executeBatchWrites(
     for (let i = 0; i < input.operations.length; i++) {
       const rawStep: unknown = input.operations[i];
       try {
-        const resolvedOp = resolveStepOperation(rawStep, i, stepResults);
-        const stepOutcome = await executeWriteInTransaction(trx, resolvedOp, ctx);
-        stepResults.push(stepOutcome.record);
-        committedEvents.push(stepOutcome.event);
+        const resolvedStep = resolveStepOperation(rawStep, i, stepResults);
+        if (resolvedStep.kind === 'filter_delete') {
+          const filterOutcome = await executeFilterDeleteInTransaction(
+            trx,
+            resolvedStep.params,
+            ctx,
+          );
+          stepResults.push({
+            deleted_count: filterOutcome.deletedCount,
+            records: filterOutcome.records,
+          });
+          committedEvents.push(...filterOutcome.events);
+        } else {
+          const stepOutcome = await executeWriteInTransaction(
+            trx,
+            resolvedStep.operation,
+            ctx,
+          );
+          stepResults.push(stepOutcome.record);
+          committedEvents.push(stepOutcome.event);
+        }
       } catch (err) {
         const stepDetails: Record<string, unknown> = { stepIndex: i };
         if (isPlainObject(rawStep)) {
@@ -93,19 +113,21 @@ export async function executeBatchWrites(
     return stepResults;
   });
 
-  for (const plugin of plugins) {
-    if (plugin.onAfterWrite) {
-      try {
-        await plugin.onAfterWrite(committedEvents);
-      } catch (err) {
-        console.error(
-          JSON.stringify({
-            level: 'error',
-            event: 'plugin.after_write_failed',
-            plugin: plugin.name,
-            message: err instanceof Error ? err.message : 'Unknown plugin error',
-          }),
-        );
+  if (committedEvents.length > 0) {
+    for (const plugin of plugins) {
+      if (plugin.onAfterWrite) {
+        try {
+          await plugin.onAfterWrite(committedEvents);
+        } catch (err) {
+          console.error(
+            JSON.stringify({
+              level: 'error',
+              event: 'plugin.after_write_failed',
+              plugin: plugin.name,
+              message: err instanceof Error ? err.message : 'Unknown plugin error',
+            }),
+          );
+        }
       }
     }
   }
@@ -123,25 +145,34 @@ function normalizeBatchOptions(
     };
   }
 
-  if (Array.isArray(pluginsOrOptions)) {
+  if (isReadonlyPluginArray(pluginsOrOptions)) {
     return {
       maxOperations: DEFAULT_MAX_BATCH_OPERATIONS,
       plugins: pluginsOrOptions,
     };
   }
 
-  const opts = pluginsOrOptions as BatchWriteOptions;
   return {
-    maxOperations: opts.maxOperations ?? DEFAULT_MAX_BATCH_OPERATIONS,
-    plugins: opts.plugins ?? [],
+    maxOperations: pluginsOrOptions.maxOperations ?? DEFAULT_MAX_BATCH_OPERATIONS,
+    plugins: pluginsOrOptions.plugins ?? [],
   };
 }
+
+function isReadonlyPluginArray(
+  value: readonly ServerPlugin[] | BatchWriteOptions,
+): value is readonly ServerPlugin[] {
+  return Array.isArray(value);
+}
+
+type ResolvedBatchStep =
+  | { kind: 'single'; operation: WriteOperationInput }
+  | { kind: 'filter_delete'; params: FilterDeleteParams };
 
 function resolveStepOperation(
   step: unknown,
   stepIndex: number,
   priorResults: ReadonlyArray<Record<string, unknown>>,
-): WriteOperationInput {
+): ResolvedBatchStep {
   if (!isPlainObject(step)) {
     throw new AppError('BAD_REQUEST', `Batch step ${stepIndex} must be an object`, {
       stepIndex,
@@ -181,16 +212,18 @@ function resolveStepOperation(
     }
     const resolvedData = resolveStepData(rawData, priorResults, refMeta);
     return {
-      action: 'create',
-      table,
-      data: resolvedData,
+      kind: 'single',
+      operation: {
+        action: 'create',
+        table,
+        data: resolvedData,
+      },
     };
   }
 
-  const resolvedIdRaw = resolveTopLevelFieldValue(step.id, priorResults, refMeta);
-  const resolvedId = coerceResolvedId(resolvedIdRaw, refMeta);
-
   if (action === 'update') {
+    const resolvedIdRaw = resolveTopLevelFieldValue(step.id, priorResults, refMeta);
+    const resolvedId = coerceResolvedId(resolvedIdRaw, refMeta);
     if (
       !isPlainObject(step.data) ||
       Object.prototype.hasOwnProperty.call(step.data, '$ref')
@@ -203,17 +236,59 @@ function resolveStepOperation(
     }
     const resolvedData = resolveStepData(step.data, priorResults, refMeta);
     return {
-      action: 'update',
-      table,
-      id: resolvedId,
-      data: resolvedData,
+      kind: 'single',
+      operation: {
+        action: 'update',
+        table,
+        id: resolvedId,
+        data: resolvedData,
+      },
     };
   }
 
+  if (step.id !== undefined && step.filter !== undefined) {
+    throw new AppError(
+      'BAD_REQUEST',
+      `Batch delete at step ${stepIndex} cannot specify both "id" and "filter"`,
+      refMeta,
+    );
+  }
+
+  if (step.filter !== undefined) {
+    if (
+      !isPlainObject(step.filter) ||
+      Object.prototype.hasOwnProperty.call(step.filter, '$ref')
+    ) {
+      throw new AppError(
+        'BAD_REQUEST',
+        `Delete filter at step ${stepIndex} must be a JSON object`,
+        refMeta,
+      );
+    }
+    const resolvedFilter = resolveFilterObjectReferences(
+      step.filter,
+      priorResults,
+      refMeta,
+    );
+    return {
+      kind: 'filter_delete',
+      params: {
+        table,
+        filter: resolvedFilter,
+      },
+    };
+  }
+
+  const resolvedIdRaw = resolveTopLevelFieldValue(step.id, priorResults, refMeta);
+  const resolvedId = coerceResolvedId(resolvedIdRaw, refMeta);
+
   return {
-    action: 'delete',
-    table,
-    id: resolvedId,
+    kind: 'single',
+    operation: {
+      action: 'delete',
+      table,
+      id: resolvedId,
+    },
   };
 }
 
@@ -252,6 +327,45 @@ function resolveTopLevelFieldValue(
 ): unknown {
   if (isPlainObject(value) && Object.prototype.hasOwnProperty.call(value, '$ref')) {
     return evaluateStepReference(value, priorResults, meta);
+  }
+  return value;
+}
+
+function resolveFilterObjectReferences(
+  rawFilter: Record<string, unknown>,
+  priorResults: ReadonlyArray<Record<string, unknown>>,
+  meta: StepRefMeta,
+): Record<string, unknown> {
+  const resolved: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(rawFilter)) {
+    const resolvedValue = resolveNestedBatchValue(value, priorResults, meta);
+    if (key === '__proto__') {
+      Object.defineProperty(resolved, key, {
+        value: resolvedValue,
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+    } else {
+      resolved[key] = resolvedValue;
+    }
+  }
+  return resolved;
+}
+
+function resolveNestedBatchValue(
+  value: unknown,
+  priorResults: ReadonlyArray<Record<string, unknown>>,
+  meta: StepRefMeta,
+): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => resolveNestedBatchValue(item, priorResults, meta));
+  }
+  if (isPlainObject(value)) {
+    if (Object.prototype.hasOwnProperty.call(value, '$ref')) {
+      return evaluateStepReference(value, priorResults, meta);
+    }
+    return resolveFilterObjectReferences(value, priorResults, meta);
   }
   return value;
 }

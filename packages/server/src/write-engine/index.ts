@@ -1,7 +1,13 @@
 export {
+  executeFilterDelete,
+  executeFilterDeleteInTransaction,
   executeSingleWrite,
   executeWrite,
   executeWriteInTransaction,
+  type FilterDeleteOptions,
+  type FilterDeleteOutcome,
+  type FilterDeleteParams,
+  type FilterDeleteResult,
   type WriteContext,
   type WriteOperationInput,
   type WriteOperationResult,

@@ -12,7 +12,7 @@ All access data lives in `system_*` tables in the target schema (`public` by def
 export interface SystemUserRow {
   id: string; // UUID
   email: string | null; // unique (case-insensitive) for human users
-  password_hash: string | null; // write-only; never returned on reads
+  password_hash: string | null; // write-only; set via write-only "password" on /system/users; never returned on reads
   kind: 'human' | 'ai';
   is_admin: boolean;
   status: 'active' | 'suspended';
@@ -74,6 +74,7 @@ Fast token checks on every request, instant logout when needed.
 
 ### Routes
 
+- `POST /system/users` & `PATCH /system/users/:id` — accepts a write-only `password` field (`8–256` bytes), hashes it on the server, never returns it on reads, and logs out existing sessions when a user's password changes or account is suspended
 - `POST /system/login` — `{ email, password }` → `{ data: { access_token, refresh_token, expires_in, user } }`
 - `POST /system/refresh` — `{ refresh_token }` → rotates session token, returns `{ data: { access_token, refresh_token, expires_in } }`
 - `POST /system/logout` — `{ refresh_token }` → deletes session row, returns `{ data: { success: true } }`

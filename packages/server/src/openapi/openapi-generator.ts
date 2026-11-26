@@ -1,28 +1,137 @@
-import { INTERNAL_SYSTEM_TABLES, isWriteOnlyColumn } from '../access/access-gate.js';
+import {
+  INTERNAL_SYSTEM_TABLES,
+  isWriteOnlyColumn,
+  type AccessGate,
+} from '../access/access-gate.js';
+import type { RequestActor } from '../auth/request-actor.js';
 import type {
   ColumnSchema,
   SchemaRegistry,
   TableSchema,
 } from '../schema/schema-types.js';
 
+export type OpenApiDocument = Record<string, unknown>;
+
+export interface OpenApiActionPermission {
+  allowed: boolean;
+  allowedFields: ReadonlySet<string> | '*';
+}
+
+export interface OpenApiTablePermissions {
+  read: OpenApiActionPermission;
+  create: OpenApiActionPermission;
+  update: OpenApiActionPermission;
+  delete: OpenApiActionPermission;
+}
+
+export interface OpenApiPermissionsSnapshot {
+  canRefreshSchema: boolean;
+  canBatch: boolean;
+  tables: ReadonlyMap<string, OpenApiTablePermissions>;
+}
+
 export interface OpenApiGeneratorOptions {
   title?: string;
   version?: string;
   description?: string;
   enableSystemTables?: boolean;
+  permissions?: OpenApiPermissionsSnapshot;
+}
+
+const EMPTY_FIELD_SET: ReadonlySet<string> = new Set<string>();
+
+const DENIED_ACTION_PERMISSION: OpenApiActionPermission = {
+  allowed: false,
+  allowedFields: EMPTY_FIELD_SET,
+};
+
+const RESERVED_PLATFORM_PATHS: ReadonlySet<string> = new Set([
+  '/system/health',
+  '/system/openapi.json',
+  '/system/schema/refresh',
+  '/system/batch',
+  '/system/login',
+  '/system/refresh',
+  '/system/logout',
+  '/system/password-reset/request',
+  '/system/password-reset/confirm',
+]);
+
+/**
+ * Resolves caller-specific table, column, and system-action permissions from `AccessGate`
+ * and produces a filtered OpenAPI 3.1.0 specification document for `actor`.
+ */
+export async function generateScopedOpenApiDocument(
+  schemaRegistry: SchemaRegistry,
+  accessGate: AccessGate,
+  actor: RequestActor,
+  options?: Omit<OpenApiGeneratorOptions, 'permissions'>,
+): Promise<OpenApiDocument> {
+  const includeSystemTables = options?.enableSystemTables !== false;
+  const [canRefreshSchema, canBatch] = await Promise.all([
+    accessGate.authorizeSystemAction(actor, 'schema:refresh'),
+    accessGate.authorizeSystemAction(actor, 'batch'),
+  ]);
+
+  const tables = new Map<string, OpenApiTablePermissions>();
+
+  for (const table of schemaRegistry.tables.values()) {
+    if (
+      table.isInternal ||
+      INTERNAL_SYSTEM_TABLES.has(table.name) ||
+      (!includeSystemTables && table.isSystem)
+    ) {
+      continue;
+    }
+
+    if (table.isView) {
+      const read = await accessGate.authorizeTableAction(actor, table.name, 'read');
+      tables.set(table.name, {
+        read,
+        create: DENIED_ACTION_PERMISSION,
+        update: DENIED_ACTION_PERMISSION,
+        delete: DENIED_ACTION_PERMISSION,
+      });
+    } else {
+      const [read, create, update, remove] = await Promise.all([
+        accessGate.authorizeTableAction(actor, table.name, 'read'),
+        accessGate.authorizeTableAction(actor, table.name, 'create'),
+        accessGate.authorizeTableAction(actor, table.name, 'update'),
+        accessGate.authorizeTableAction(actor, table.name, 'delete'),
+      ]);
+      tables.set(table.name, {
+        read,
+        create,
+        update,
+        delete: remove,
+      });
+    }
+  }
+
+  return generateOpenApiDocument(schemaRegistry, {
+    ...options,
+    permissions: {
+      canRefreshSchema,
+      canBatch,
+      tables,
+    },
+  });
 }
 
 /**
  * Generates a live OpenAPI 3.1.0 specification document from the introspected `SchemaRegistry`.
+ * When `options.permissions` is supplied, conceals tables, operations, columns, and system routes
+ * that the caller is not permitted to access.
  */
 export function generateOpenApiDocument(
   schemaRegistry: SchemaRegistry,
   options?: OpenApiGeneratorOptions,
-): Record<string, unknown> {
+): OpenApiDocument {
   const schemas: Record<string, unknown> = buildPlatformComponentSchemas();
-  const platformPaths = buildPlatformPaths();
-  const paths: Record<string, unknown> = {};
   const includeSystemTables = options?.enableSystemTables !== false;
+  const permissions = options?.permissions;
+  const platformPaths = buildPlatformPaths(includeSystemTables, permissions);
+  const paths: Record<string, unknown> = {};
 
   const exposedTables = Array.from(schemaRegistry.tables.values())
     .filter(
@@ -36,7 +145,20 @@ export function generateOpenApiDocument(
   const usedNames = new Set<string>(Object.keys(schemas));
 
   for (const table of exposedTables) {
-    if (Object.hasOwn(platformPaths, table.routePath)) {
+    if (RESERVED_PLATFORM_PATHS.has(table.routePath)) {
+      continue;
+    }
+
+    const tablePerms = permissions?.tables.get(table.name);
+    const canRead = permissions ? tablePerms?.read.allowed === true : true;
+    const canCreate =
+      !table.isView && (permissions ? tablePerms?.create.allowed === true : true);
+    const canUpdate =
+      !table.isView && (permissions ? tablePerms?.update.allowed === true : true);
+    const canDelete =
+      !table.isView && (permissions ? tablePerms?.delete.allowed === true : true);
+
+    if (!canRead && !canCreate && !canUpdate && !canDelete) {
       continue;
     }
 
@@ -44,28 +166,54 @@ export function generateOpenApiDocument(
     const rowSchemaName = `${baseName}Row`;
     const writeSchemaName = `${baseName}WriteInput`;
 
-    usedNames.add(rowSchemaName);
-    schemas[rowSchemaName] = buildTableRowSchema(table);
+    const readAllowedFields: ReadonlySet<string> | '*' = permissions
+      ? (tablePerms?.read.allowedFields ?? EMPTY_FIELD_SET)
+      : '*';
 
-    if (!table.isView) {
+    usedNames.add(rowSchemaName);
+    schemas[rowSchemaName] = buildTableRowSchema(table, canRead, readAllowedFields);
+
+    if (canCreate || canUpdate) {
+      const writeAllowedFields = resolveWriteAllowedFields(
+        permissions,
+        tablePerms,
+        canCreate,
+        canUpdate,
+      );
       usedNames.add(writeSchemaName);
-      schemas[writeSchemaName] = buildTableWriteInputSchema(table);
+      schemas[writeSchemaName] = buildTableWriteInputSchema(table, writeAllowedFields);
     }
 
-    paths[table.routePath] = buildCollectionPathItem(
+    const collectionPathItem = buildCollectionPathItem(
       table,
       rowSchemaName,
       writeSchemaName,
+      {
+        canRead,
+        canCreate,
+        canDelete,
+      },
     );
+    if (Object.keys(collectionPathItem).length > 0) {
+      paths[table.routePath] = collectionPathItem;
+    }
 
     if (table.primaryKey.length === 1) {
       const singleRecordPath = `${table.routePath}/{id}`;
-      if (!Object.hasOwn(platformPaths, singleRecordPath)) {
-        paths[singleRecordPath] = buildSingleRecordPathItem(
+      if (!RESERVED_PLATFORM_PATHS.has(singleRecordPath)) {
+        const singleRecordPathItem = buildSingleRecordPathItem(
           table,
           rowSchemaName,
           writeSchemaName,
+          {
+            canRead,
+            canUpdate,
+            canDelete,
+          },
         );
+        if (Object.keys(singleRecordPathItem).length > 0) {
+          paths[singleRecordPath] = singleRecordPathItem;
+        }
       }
     }
   }
@@ -96,16 +244,56 @@ export function generateOpenApiDocument(
   };
 }
 
-function buildTableRowSchema(table: TableSchema): Record<string, unknown> {
+function resolveWriteAllowedFields(
+  permissions: OpenApiPermissionsSnapshot | undefined,
+  tablePerms: OpenApiTablePermissions | undefined,
+  canCreate: boolean,
+  canUpdate: boolean,
+): ReadonlySet<string> | '*' {
+  if (!permissions) {
+    return '*';
+  }
+
+  const createFields = canCreate ? tablePerms?.create.allowedFields : undefined;
+  const updateFields = canUpdate ? tablePerms?.update.allowedFields : undefined;
+
+  if (createFields === '*' || updateFields === '*') {
+    return '*';
+  }
+
+  const merged = new Set<string>();
+  if (createFields) {
+    for (const field of createFields) {
+      merged.add(field);
+    }
+  }
+  if (updateFields) {
+    for (const field of updateFields) {
+      merged.add(field);
+    }
+  }
+  return merged;
+}
+
+function buildTableRowSchema(
+  table: TableSchema,
+  canRead: boolean,
+  allowedFields: ReadonlySet<string> | '*',
+): Record<string, unknown> {
   const properties: Record<string, unknown> = {};
   const required: string[] = [];
 
-  for (const [colName, colSchema] of table.columns.entries()) {
-    if (isWriteOnlyColumn(table.name, colName)) {
-      continue;
+  if (canRead) {
+    for (const [colName, colSchema] of table.columns.entries()) {
+      if (isWriteOnlyColumn(table.name, colName)) {
+        continue;
+      }
+      if (allowedFields !== '*' && !allowedFields.has(colName)) {
+        continue;
+      }
+      properties[colName] = buildColumnJsonSchema(colSchema);
+      required.push(colName);
     }
-    properties[colName] = buildColumnJsonSchema(colSchema);
-    required.push(colName);
   }
 
   return {
@@ -114,16 +302,36 @@ function buildTableRowSchema(table: TableSchema): Record<string, unknown> {
       ? `Read-only view "${table.name}" record`
       : `Table "${table.name}" record`,
     properties,
-    ...(required.length > 0 ? { required } : {}),
+    required,
     additionalProperties: true,
   };
 }
 
-function buildTableWriteInputSchema(table: TableSchema): Record<string, unknown> {
+function buildTableWriteInputSchema(
+  table: TableSchema,
+  allowedFields: ReadonlySet<string> | '*',
+): Record<string, unknown> {
   const properties: Record<string, unknown> = {};
 
   for (const [colName, colSchema] of table.columns.entries()) {
+    if (allowedFields !== '*' && !allowedFields.has(colName)) {
+      continue;
+    }
     properties[colName] = buildColumnJsonSchema(colSchema);
+  }
+
+  if (
+    table.name === 'system_users' &&
+    (allowedFields === '*' ||
+      allowedFields.has('password') ||
+      allowedFields.has('password_hash'))
+  ) {
+    properties.password = {
+      type: ['string', 'null'],
+      minLength: 8,
+      maxLength: 256,
+      description: 'Plaintext password hashed server-side before saving',
+    };
   }
 
   return {
@@ -216,16 +424,24 @@ function inferArrayItemsSchema(column: ColumnSchema): Record<string, unknown> {
   }
 }
 
+interface CollectionOperationFlags {
+  canRead: boolean;
+  canCreate: boolean;
+  canDelete: boolean;
+}
+
 function buildCollectionPathItem(
   table: TableSchema,
   rowSchemaName: string,
   writeSchemaName: string,
+  ops: CollectionOperationFlags,
 ): Record<string, unknown> {
   const tag = table.isSystem ? 'System Tables' : 'Tables';
   const rowRef = { $ref: `#/components/schemas/${rowSchemaName}` };
+  const pathItem: Record<string, unknown> = {};
 
-  const pathItem: Record<string, unknown> = {
-    get: {
+  if (ops.canRead) {
+    pathItem.get = {
       tags: [tag],
       summary: `List ${table.name} records`,
       parameters: buildCollectionQueryParameters(),
@@ -253,10 +469,10 @@ function buildCollectionPathItem(
         '400': errorResponseRef('Invalid query parameters'),
         '404': errorResponseRef('Table not found or access denied'),
       },
-    },
-  };
+    };
+  }
 
-  if (!table.isView) {
+  if (ops.canCreate) {
     pathItem.post = {
       tags: [tag],
       summary: `Create a ${table.name} record`,
@@ -293,13 +509,65 @@ function buildCollectionPathItem(
     };
   }
 
+  if (ops.canDelete) {
+    pathItem.delete = {
+      tags: [tag],
+      summary: `Delete ${table.name} records matching filter`,
+      parameters: [
+        {
+          name: 'filter',
+          in: 'query',
+          required: true,
+          description: 'Non-empty JSON-encoded filter selecting rows to delete',
+          schema: { type: 'string' },
+        },
+      ],
+      responses: {
+        '200': {
+          description: `Deleted ${table.name} records`,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                required: ['data', 'meta'],
+                properties: {
+                  data: {
+                    type: 'array',
+                    items: rowRef,
+                  },
+                  meta: {
+                    type: 'object',
+                    required: ['deleted_count'],
+                    properties: {
+                      deleted_count: { type: 'integer' },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+        '400': errorResponseRef('Missing or invalid filter query parameter'),
+        '404': errorResponseRef('Table not found or access denied'),
+        '422': errorResponseRef('Record is still referenced by foreign key'),
+      },
+    };
+  }
+
   return pathItem;
+}
+
+interface SingleRecordOperationFlags {
+  canRead: boolean;
+  canUpdate: boolean;
+  canDelete: boolean;
 }
 
 function buildSingleRecordPathItem(
   table: TableSchema,
   rowSchemaName: string,
   writeSchemaName: string,
+  ops: SingleRecordOperationFlags,
 ): Record<string, unknown> {
   const tag = table.isSystem ? 'System Tables' : 'Tables';
   const pkName = table.primaryKey[0] ?? 'id';
@@ -327,8 +595,10 @@ function buildSingleRecordPathItem(
     },
   });
 
-  const pathItem: Record<string, unknown> = {
-    get: {
+  const pathItem: Record<string, unknown> = {};
+
+  if (ops.canRead) {
+    pathItem.get = {
       tags: [tag],
       summary: `Get a single ${table.name} record by ID`,
       parameters: [
@@ -353,10 +623,10 @@ function buildSingleRecordPathItem(
         '400': errorResponseRef('Invalid query parameters'),
         '404': errorResponseRef('Record not found or access denied'),
       },
-    },
-  };
+    };
+  }
 
-  if (!table.isView) {
+  if (ops.canUpdate) {
     pathItem.patch = {
       tags: [tag],
       summary: `Update a ${table.name} record by ID`,
@@ -379,7 +649,9 @@ function buildSingleRecordPathItem(
         '422': errorResponseRef('Validation or policy check failure'),
       },
     };
+  }
 
+  if (ops.canDelete) {
     pathItem.delete = {
       tags: [tag],
       summary: `Delete a ${table.name} record by ID`,
@@ -520,6 +792,10 @@ function buildPlatformComponentSchemas(): Record<string, unknown> {
             },
           ],
         },
+        filter: {
+          type: 'object',
+          additionalProperties: true,
+        },
         data: {
           type: 'object',
           additionalProperties: true,
@@ -553,8 +829,11 @@ function buildPlatformComponentSchemas(): Record<string, unknown> {
   };
 }
 
-function buildPlatformPaths(): Record<string, unknown> {
-  return {
+function buildPlatformPaths(
+  includeSystemTables: boolean,
+  permissions?: OpenApiPermissionsSnapshot,
+): Record<string, unknown> {
+  const paths: Record<string, unknown> = {
     '/system/health': {
       get: {
         tags: ['Platform'],
@@ -608,7 +887,10 @@ function buildPlatformPaths(): Record<string, unknown> {
         },
       },
     },
-    '/system/schema/refresh': {
+  };
+
+  if (!permissions || permissions.canRefreshSchema) {
+    paths['/system/schema/refresh'] = {
       post: {
         tags: ['Platform'],
         summary: 'Re-introspect PostgreSQL schema and refresh routes/OpenAPI',
@@ -627,8 +909,11 @@ function buildPlatformPaths(): Record<string, unknown> {
           '404': errorResponseRef('Access denied'),
         },
       },
-    },
-    '/system/batch': {
+    };
+  }
+
+  if (!permissions || permissions.canBatch) {
+    paths['/system/batch'] = {
       post: {
         tags: ['Platform'],
         summary:
@@ -660,8 +945,11 @@ function buildPlatformPaths(): Record<string, unknown> {
           '422': errorResponseRef('Validation or policy check failure'),
         },
       },
-    },
-    '/system/login': {
+    };
+  }
+
+  if (includeSystemTables) {
+    paths['/system/login'] = {
       post: {
         tags: ['Auth'],
         summary: 'Authenticate with email and password',
@@ -697,8 +985,9 @@ function buildPlatformPaths(): Record<string, unknown> {
           '401': errorResponseRef('Invalid credentials'),
         },
       },
-    },
-    '/system/refresh': {
+    };
+
+    paths['/system/refresh'] = {
       post: {
         tags: ['Auth'],
         summary: 'Rotate refresh token and issue a new access token',
@@ -732,8 +1021,9 @@ function buildPlatformPaths(): Record<string, unknown> {
           '401': errorResponseRef('Invalid or expired refresh token'),
         },
       },
-    },
-    '/system/logout': {
+    };
+
+    paths['/system/logout'] = {
       post: {
         tags: ['Auth'],
         summary: 'Revoke refresh token session',
@@ -766,8 +1056,9 @@ function buildPlatformPaths(): Record<string, unknown> {
           },
         },
       },
-    },
-    '/system/password-reset/request': {
+    };
+
+    paths['/system/password-reset/request'] = {
       post: {
         tags: ['Auth'],
         summary: 'Request a password reset link by email',
@@ -800,8 +1091,9 @@ function buildPlatformPaths(): Record<string, unknown> {
           },
         },
       },
-    },
-    '/system/password-reset/confirm': {
+    };
+
+    paths['/system/password-reset/confirm'] = {
       post: {
         tags: ['Auth'],
         summary: 'Reset password using a valid reset token',
@@ -837,8 +1129,10 @@ function buildPlatformPaths(): Record<string, unknown> {
           '422': errorResponseRef('Password validation error'),
         },
       },
-    },
-  };
+    };
+  }
+
+  return paths;
 }
 
 function errorResponseRef(description: string): Record<string, unknown> {

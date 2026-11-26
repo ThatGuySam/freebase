@@ -143,6 +143,12 @@ Response:
 
 - Checks row access in a transaction. Returns `200` `{ "data": deletedRow }` or `404 NOT_FOUND`.
 
+### Delete by Filter: `DELETE /:table?filter=...`
+
+- Removes every matching row the caller is allowed to delete — including links in two-key join tables like `post_tags` that don't have a single `:id`.
+- Requires a non-empty `filter` (`400 BAD_REQUEST` if missing or `{}`) so a stray call can't wipe a whole table.
+- Returns `200` `{ "data": deletedRows, "meta": { "deleted_count": 2 } }`.
+
 ### Batch Writes: `POST /system/batch`
 
 Runs multiple creates, updates, and deletes in one transaction. If any step fails, nothing is saved.
@@ -155,21 +161,27 @@ Runs multiple creates, updates, and deletes in one transaction. If any step fail
       "action": "create",
       "table": "posts",
       "data": { "title": "Notes", "author_id": { "$ref": "steps[0].id" } }
+    },
+    {
+      "action": "delete",
+      "table": "post_tags",
+      "filter": { "post_id": { "_equals": { "$ref": "steps[1].id" } } }
     }
   ]
 }
 ```
 
+- `delete` steps accept either `id` (one row) or a non-empty `filter` (matching rows, including `$ref` step values inside `filter`).
 - Reuses the exact same validation and permission checks as single writes.
 - On failure, rolls everything back and includes `details.stepIndex` and `details.table`.
 
 ### Schema Refresh: `POST /system/schema/refresh`
 
-- Re-reads live tables, views, keys, and links, swaps in the updated schema and OpenAPI spec without dropping traffic, and returns table count + index warnings.
+- Re-reads live tables, views, keys, and links, swaps in the updated schema without dropping traffic, and returns table count + index warnings.
 
 ### Live OpenAPI: `GET /system/openapi.json`
 
-- OpenAPI 3.1 doc generated from the current schema.
+- OpenAPI 3.1 doc generated from the current schema and filtered to the caller's permissions so callers only see tables, actions, and fields they are allowed to use.
 
 ---
 

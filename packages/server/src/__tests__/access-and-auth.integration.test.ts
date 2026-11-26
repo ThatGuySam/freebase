@@ -55,9 +55,17 @@ interface HealthPayload {
   status: string;
 }
 
+interface OpenApiSchemaObject {
+  properties?: Record<string, Record<string, unknown>>;
+  required?: string[];
+}
+
 interface OpenApiDocument {
   openapi: string;
-  paths: Record<string, unknown>;
+  paths: Record<string, Record<string, unknown>>;
+  components?: {
+    schemas?: Record<string, OpenApiSchemaObject>;
+  };
 }
 
 function readBody<T>(res: { body: T }): T {
@@ -1567,6 +1575,225 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
           });
         });
       }
+    });
+  });
+
+  describe('7. Caller-Scoped OpenAPI & Server-Hashed Passwords on /system/users', () => {
+    it('scopes GET /system/openapi.json paths and component schemas to anonymous, restricted user (Bob), and Admin', async () => {
+      // 1. Anonymous caller sees health and auth routes, and ZERO hidden user/system tables or refresh/batch
+      const anonRes = await request(server.app).get('/system/openapi.json');
+      expect(anonRes.status).toBe(200);
+      const anonDoc = readBody<OpenApiDocument>(anonRes);
+      expect(anonDoc.openapi).toBe('3.1.0');
+      expect(anonDoc.paths['/system/health']?.get).toBeDefined();
+      expect(anonDoc.paths['/system/openapi.json']?.get).toBeDefined();
+      expect(anonDoc.paths['/system/login']?.post).toBeDefined();
+
+      expect(anonDoc.paths['/articles']).toBeUndefined();
+      expect(anonDoc.paths['/articles/{id}']).toBeUndefined();
+      expect(anonDoc.paths['/article_comments']).toBeUndefined();
+      expect(anonDoc.paths['/comments']).toBeUndefined();
+      expect(anonDoc.paths['/authors']).toBeUndefined();
+      expect(anonDoc.paths['/system/users']).toBeUndefined();
+      expect(anonDoc.paths['/system/users/{id}']).toBeUndefined();
+      expect(anonDoc.paths['/system/schema/refresh']).toBeUndefined();
+      expect(anonDoc.paths['/system/batch']).toBeUndefined();
+
+      const anonSchemas = anonDoc.components?.schemas ?? {};
+      expect(anonSchemas.ArticlesRow).toBeUndefined();
+      expect(anonSchemas.ArticlesWriteInput).toBeUndefined();
+      expect(anonSchemas.ArticleCommentsRow).toBeUndefined();
+      expect(anonSchemas.AuthorsRow).toBeUndefined();
+      expect(anonSchemas.SystemUsersRow).toBeUndefined();
+      expect(anonSchemas.SystemUsersWriteInput).toBeUndefined();
+
+      // 2. Restricted user (Bob) sees /articles with ONLY permitted columns (secret_notes omitted)
+      //    and does NOT see /system/users or /system/schema/refresh
+      const bobRes = await request(server.app)
+        .get('/system/openapi.json')
+        .set('Authorization', `Bearer ${bobAccessToken}`);
+      expect(bobRes.status).toBe(200);
+      const bobDoc = readBody<OpenApiDocument>(bobRes);
+      expect(bobDoc.openapi).toBe('3.1.0');
+
+      expect(bobDoc.paths['/articles']?.get).toBeDefined();
+      expect(bobDoc.paths['/articles']?.post).toBeDefined();
+      expect(bobDoc.paths['/articles']?.delete).toBeUndefined();
+      expect(bobDoc.paths['/articles/{id}']?.get).toBeDefined();
+      expect(bobDoc.paths['/articles/{id}']?.patch).toBeDefined();
+      expect(bobDoc.paths['/articles/{id}']?.delete).toBeUndefined();
+
+      expect(bobDoc.paths['/system/users']).toBeUndefined();
+      expect(bobDoc.paths['/system/users/{id}']).toBeUndefined();
+      expect(bobDoc.paths['/system/schema/refresh']).toBeUndefined();
+
+      const bobSchemas = bobDoc.components?.schemas ?? {};
+      expect(bobSchemas.ArticlesRow?.properties?.id).toBeDefined();
+      expect(bobSchemas.ArticlesRow?.properties?.title).toBeDefined();
+      expect(bobSchemas.ArticlesRow?.properties?.body).toBeDefined();
+      expect(bobSchemas.ArticlesRow?.properties?.secret_notes).toBeUndefined();
+      expect(bobSchemas.ArticlesWriteInput?.properties?.title).toBeDefined();
+      expect(bobSchemas.ArticlesWriteInput?.properties?.secret_notes).toBeUndefined();
+      expect(bobSchemas.SystemUsersRow).toBeUndefined();
+      expect(bobSchemas.SystemUsersWriteInput).toBeUndefined();
+
+      // 3. Admin sees /articles (with secret_notes), /system/users (with password in WriteInput,
+      //    and NOT password_hash in Row), and /system/schema/refresh
+      const adminRes = await request(server.app)
+        .get('/system/openapi.json')
+        .set('Authorization', `Bearer ${adminAccessToken}`);
+      expect(adminRes.status).toBe(200);
+      const adminDoc = readBody<OpenApiDocument>(adminRes);
+      expect(adminDoc.openapi).toBe('3.1.0');
+
+      expect(adminDoc.paths['/articles']?.get).toBeDefined();
+      expect(adminDoc.paths['/articles']?.delete).toBeDefined();
+      expect(adminDoc.paths['/system/users']?.get).toBeDefined();
+      expect(adminDoc.paths['/system/users']?.post).toBeDefined();
+      expect(adminDoc.paths['/system/users']?.delete).toBeDefined();
+      expect(adminDoc.paths['/system/schema/refresh']?.post).toBeDefined();
+
+      const adminSchemas = adminDoc.components?.schemas ?? {};
+      expect(adminSchemas.ArticlesRow?.properties?.secret_notes).toBeDefined();
+      expect(adminSchemas.ArticlesWriteInput?.properties?.secret_notes).toBeDefined();
+      expect(adminSchemas.SystemUsersWriteInput?.properties?.password).toMatchObject({
+        minLength: 8,
+        maxLength: 256,
+      });
+      expect(adminSchemas.SystemUsersRow?.properties?.password_hash).toBeUndefined();
+      expect(adminSchemas.SystemUsersRow?.properties?.password).toBeUndefined();
+    });
+
+    it('hashes plaintext password server-side on /system/users, revokes prior refresh sessions on password PATCH, and rejects weak passwords or raw password_hash', async () => {
+      // Remove suspended charlie@example.com from earlier test via collection DELETE /system/users?filter=...
+      const cleanupCharlieRes = await request(server.app)
+        .delete('/system/users')
+        .query({
+          filter: JSON.stringify({ email: { _equals: 'charlie@example.com' } }),
+        })
+        .set('Authorization', `Bearer ${adminAccessToken}`);
+      expect(cleanupCharlieRes.status).toBe(200);
+      expect(readBody<ApiListResponse>(cleanupCharlieRes).meta).toEqual({
+        deleted_count: 1,
+      });
+
+      // 1. Admin POST /system/users with plaintext `password` -> 201 (neither password nor password_hash returned)
+      const createCharlieRes = await request(server.app)
+        .post('/system/users')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          email: 'charlie@example.com',
+          password: 'CharliePlainPassword123!',
+          kind: 'human',
+          status: 'active',
+        });
+      expect(createCharlieRes.status).toBe(201);
+      const createdCharlie =
+        readBody<ApiItemResponse<StringIdRecord>>(createCharlieRes).data;
+      const charlieId = createdCharlie.id;
+      expect(createdCharlie).not.toHaveProperty('password');
+      expect(createdCharlie).not.toHaveProperty('password_hash');
+
+      const storedHashCheck = await pg.pool.query<{ password_hash: string | null }>(
+        `SELECT password_hash FROM system_users WHERE id = $1::uuid`,
+        [charlieId],
+      );
+      expect(storedHashCheck.rows[0]?.password_hash).toMatch(
+        /^scrypt\$[0-9a-f]{32}\$[0-9a-f]{128}$/,
+      );
+
+      // Immediate POST /system/login with plaintext password succeeds
+      const initialLoginRes = await request(server.app).post('/system/login').send({
+        email: 'charlie@example.com',
+        password: 'CharliePlainPassword123!',
+      });
+      expect(initialLoginRes.status).toBe(200);
+      const priorRefreshToken =
+        readBody<ApiItemResponse<LoginPayload>>(initialLoginRes).data.refresh_token;
+
+      // 2. Admin PATCH /system/users/:id with new plaintext password revokes prior refresh_token
+      const patchPasswordRes = await request(server.app)
+        .patch(`/system/users/${charlieId}`)
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          password: 'NewCharliePassword456!',
+        });
+      expect(patchPasswordRes.status).toBe(200);
+      const patchedCharlie =
+        readBody<ApiItemResponse<StringIdRecord>>(patchPasswordRes).data;
+      expect(patchedCharlie).not.toHaveProperty('password');
+      expect(patchedCharlie).not.toHaveProperty('password_hash');
+
+      const revokedRefreshRes = await request(server.app)
+        .post('/system/refresh')
+        .send({ refresh_token: priorRefreshToken });
+      expect(revokedRefreshRes.status).toBe(401);
+      expect(readBody<ApiErrorResponse>(revokedRefreshRes).error.code).toBe(
+        'UNAUTHORIZED',
+      );
+
+      const oldPasswordLoginRes = await request(server.app).post('/system/login').send({
+        email: 'charlie@example.com',
+        password: 'CharliePlainPassword123!',
+      });
+      expect(oldPasswordLoginRes.status).toBe(401);
+
+      const newPasswordLoginRes = await request(server.app).post('/system/login').send({
+        email: 'charlie@example.com',
+        password: 'NewCharliePassword456!',
+      });
+      expect(newPasswordLoginRes.status).toBe(200);
+
+      // 3. Reject short < 8 char password (422 VALIDATION_ERROR) and unhashed raw string in password_hash (422 VALIDATION_ERROR)
+      const shortCreateRes = await request(server.app)
+        .post('/system/users')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          email: 'shortpass@example.com',
+          password: 'short7!',
+          kind: 'human',
+          status: 'active',
+        });
+      expect(shortCreateRes.status).toBe(422);
+      expect(readBody<ApiErrorResponse>(shortCreateRes).error.code).toBe(
+        'VALIDATION_ERROR',
+      );
+
+      const shortPatchRes = await request(server.app)
+        .patch(`/system/users/${charlieId}`)
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          password: 'short7!',
+        });
+      expect(shortPatchRes.status).toBe(422);
+      expect(readBody<ApiErrorResponse>(shortPatchRes).error.code).toBe(
+        'VALIDATION_ERROR',
+      );
+
+      const rawHashCreateRes = await request(server.app)
+        .post('/system/users')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          email: 'rawhash@example.com',
+          password_hash: 'PlaintextPretendingToBeAHash123!',
+          kind: 'human',
+          status: 'active',
+        });
+      expect(rawHashCreateRes.status).toBe(422);
+      expect(readBody<ApiErrorResponse>(rawHashCreateRes).error.code).toBe(
+        'VALIDATION_ERROR',
+      );
+
+      const rawHashPatchRes = await request(server.app)
+        .patch(`/system/users/${charlieId}`)
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          password_hash: 'PlaintextPretendingToBeAHash123!',
+        });
+      expect(rawHashPatchRes.status).toBe(422);
+      expect(readBody<ApiErrorResponse>(rawHashPatchRes).error.code).toBe(
+        'VALIDATION_ERROR',
+      );
     });
   });
 });

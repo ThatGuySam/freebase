@@ -4,10 +4,13 @@
 
 ### Final Production Cleanup
 
+- **Caller-scoped OpenAPI docs:** Filtered `GET /system/openapi.json` to each caller's permissions so callers only see tables, actions, and fields they are allowed to use.
+- **Server-hashed `password` on `/system/users`:** Added a write-only `password` field (`8–256` bytes) when creating or updating users — hashed on the server, never returned on reads, and logs out active sessions when a password changes or an account is suspended.
+- **Filter-based deletes:** Added `DELETE /:table?filter=...` and `filter` support on `POST /system/batch` delete steps (including `$ref` step values) so callers can safely remove matching rows and join-table links.
 - **Closed multi-policy permission leaks:** Enforced per-rule field masking across write responses, filters, sorts, cursor bookmarks, and summaries, and required before-save and after-save rules to match under the same policy rule on updates.
 - **Protected platform tables from wildcards:** Blocked `table: "*"` policies from granting access to `system_*` tables unless named explicitly.
 - **Hardened auth, secrets & cursors:** Capped password size before hashing to prevent CPU spikes, rejected `.env.example` placeholder secrets and short secrets in production, kept reset links out of memory outside dev log mode, and guarded cursor bookmarks on keyless views and hidden primary keys.
-- **Test & CI coverage:** Expanded real-Postgres and unit suite to **113 passing tests**, added `LICENSE` to the Docker image, and added formatting + Docker build checks to CI.
+- **Test & CI coverage:** Expanded real-Postgres and unit suite to **121 passing tests**, added `LICENSE` to the Docker image, and added formatting + Docker build checks to CI.
 
 ### Plain-English Docs & Specs
 

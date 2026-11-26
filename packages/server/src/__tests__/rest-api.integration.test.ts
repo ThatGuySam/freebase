@@ -30,6 +30,13 @@ interface SingleResponse<T = Record<string, unknown>> {
   data: T;
 }
 
+interface FilterDeleteResponse<T = Record<string, unknown>> {
+  data: T[];
+  meta: {
+    deleted_count: number;
+  };
+}
+
 function defined<T>(
   value: T | null | undefined,
   message = 'Expected value to be defined',
@@ -602,6 +609,74 @@ describe('REST API, Query Engine, Cursors, Aggregates & Batch Integration Suite'
       expect((checkViolation.body as ApiErrorResponse).error.code).toBe(
         'VALIDATION_ERROR',
       );
+    });
+
+    it('deletes rows from composite-PK post_tags via DELETE /post_tags?filter=... and rejects missing or empty filter with 400 BAD_REQUEST', async () => {
+      const createPost = await request(server.app).post('/posts').send({
+        id: '2001',
+        title: 'Composite PK Filter Delete Target',
+        status: 'published',
+      });
+      expect(createPost.status).toBe(201);
+
+      const createTag10 = await request(server.app).post('/tags').send({
+        id: '10',
+        slug: 'postgres',
+        label: 'Postgres',
+      });
+      expect(createTag10.status).toBe(201);
+
+      const createTag20 = await request(server.app).post('/tags').send({
+        id: '20',
+        slug: 'typescript',
+        label: 'TypeScript',
+      });
+      expect(createTag20.status).toBe(201);
+
+      const link10 = await request(server.app).post('/post_tags').send({
+        post_id: '2001',
+        tag_id: 10,
+      });
+      expect(link10.status).toBe(201);
+
+      const link20 = await request(server.app).post('/post_tags').send({
+        post_id: '2001',
+        tag_id: 20,
+      });
+      expect(link20.status).toBe(201);
+
+      // Accidental whole-table deletes without filter or with empty filter={} are rejected
+      const missingFilterRes = await request(server.app).delete('/post_tags');
+      expect(missingFilterRes.status).toBe(400);
+      expect((missingFilterRes.body as ApiErrorResponse).error.code).toBe('BAD_REQUEST');
+
+      const emptyFilterRes = await request(server.app).delete(
+        `/post_tags?filter=${encodeURIComponent('{}')}`,
+      );
+      expect(emptyFilterRes.status).toBe(400);
+      expect((emptyFilterRes.body as ApiErrorResponse).error.code).toBe('BAD_REQUEST');
+
+      // Delete a single composite-PK junction row via filter
+      const deleteFilter = JSON.stringify({
+        _and: [{ post_id: { _equals: '2001' } }, { tag_id: { _equals: 10 } }],
+      });
+      const deleteRes = await request(server.app).delete(
+        `/post_tags?filter=${encodeURIComponent(deleteFilter)}`,
+      );
+      expect(deleteRes.status).toBe(200);
+      const deleteBody = deleteRes.body as FilterDeleteResponse;
+      expect(deleteBody.meta.deleted_count).toBe(1);
+      expect(deleteBody.data).toEqual([{ post_id: '2001', tag_id: '10' }]);
+
+      // Verify link to tag 10 is gone while tag 20 remains on GET /posts/2001
+      const postAfterRes = await request(server.app).get(
+        '/posts/2001?fields=id,tags.id,tags.slug,tags.label',
+      );
+      expect(postAfterRes.status).toBe(200);
+      expect((postAfterRes.body as SingleResponse).data).toEqual({
+        id: '2001',
+        tags: [{ id: '20', slug: 'typescript', label: 'TypeScript' }],
+      });
     });
   });
 
@@ -1250,6 +1325,86 @@ describe('REST API, Query Engine, Cursors, Aggregates & Batch Integration Suite'
         'posts:create',
         'posts:update',
       ]);
+    });
+
+    it('executes POST /system/batch with a filter-based delete on composite-PK post_tags using $ref', async () => {
+      await request(server.app).post('/tags').send({
+        id: '10',
+        slug: 'keep-tag',
+        label: 'Keep Tag',
+      });
+      await request(server.app).post('/tags').send({
+        id: '20',
+        slug: 'remove-tag',
+        label: 'Remove Tag',
+      });
+      writeEventBatches.length = 0;
+
+      const batchRes = await request(server.app)
+        .post('/system/batch')
+        .send({
+          operations: [
+            {
+              action: 'create',
+              table: 'posts',
+              data: {
+                title: 'Batch Junction Cleanup Post',
+                status: 'published',
+              },
+            },
+            {
+              action: 'create',
+              table: 'post_tags',
+              data: {
+                post_id: { $ref: 'steps[0].id' },
+                tag_id: 10,
+              },
+            },
+            {
+              action: 'create',
+              table: 'post_tags',
+              data: {
+                post_id: { $ref: 'steps[0].id' },
+                tag_id: 20,
+              },
+            },
+            {
+              action: 'delete',
+              table: 'post_tags',
+              filter: {
+                post_id: { _equals: { $ref: 'steps[0].id' } },
+                tag_id: { _equals: 20 },
+              },
+            },
+          ],
+        });
+
+      expect(batchRes.status).toBe(200);
+      const stepOutputs = (batchRes.body as ListResponse).data;
+      expect(stepOutputs).toHaveLength(4);
+
+      const createdPostId = String(stepOutputs[0]?.id);
+      expect(stepOutputs[3]).toEqual({
+        deleted_count: 1,
+        records: [{ post_id: createdPostId, tag_id: '20' }],
+      });
+
+      expect(writeEventBatches).toHaveLength(1);
+      expect(defined(writeEventBatches[0]).map((e) => `${e.table}:${e.action}`)).toEqual([
+        'posts:create',
+        'post_tags:create',
+        'post_tags:create',
+        'post_tags:delete',
+      ]);
+
+      const verifyPostRes = await request(server.app).get(
+        `/posts/${createdPostId}?fields=id,tags.id,tags.slug`,
+      );
+      expect(verifyPostRes.status).toBe(200);
+      expect((verifyPostRes.body as SingleResponse).data).toEqual({
+        id: createdPostId,
+        tags: [{ id: '10', slug: 'keep-tag' }],
+      });
     });
 
     it('rolls back steps 0 and 1 atomically when step 3 (stepIndex: 2) violates a constraint', async () => {

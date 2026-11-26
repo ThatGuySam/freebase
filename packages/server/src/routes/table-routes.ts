@@ -12,7 +12,7 @@ import {
   executeListQuery,
 } from '../query-engine/index.js';
 import type { SchemaRegistry, TableSchema } from '../schema/schema-types.js';
-import { executeSingleWrite } from '../write-engine/index.js';
+import { executeFilterDelete, executeSingleWrite } from '../write-engine/index.js';
 
 export function createDynamicTableHandlers(deps: TableRouteDependencies): TableHandlers {
   const resolveQueryParams = (req: Request) => {
@@ -216,6 +216,45 @@ export function createDynamicTableHandlers(deps: TableRouteDependencies): TableH
 
       res.status(200).json({ data: record });
     },
+
+    async removeByFilter(req: Request, res: Response, table: TableSchema): Promise<void> {
+      if (req.query.filter !== undefined && typeof req.query.filter !== 'string') {
+        const decision = await deps.accessGate.authorizeTableAction(
+          req.actor,
+          table.name,
+          'delete',
+        );
+        if (!decision.allowed) {
+          throw new AppError('NOT_FOUND');
+        }
+        if (table.isView) {
+          throw new AppError('READ_ONLY_VIEW', `View "${table.name}" is read-only`);
+        }
+      }
+
+      const rawFilter = getOptionalStringQueryParam(req.query.filter, 'filter');
+      const writeCtx = {
+        schemaRegistry: deps.getSchemaRegistry(),
+        accessGate: deps.accessGate,
+        actor: req.actor,
+        compileFilter: compileFilterToSql,
+        maxNestingDepth: deps.config.maxNestingDepth,
+      };
+      const outcome = await executeFilterDelete(
+        deps.dbClient,
+        {
+          table: table.name,
+          filter: rawFilter,
+        },
+        writeCtx,
+        { plugins: deps.plugins },
+      );
+
+      res.status(200).json({
+        data: outcome.records,
+        meta: { deleted_count: outcome.deletedCount },
+      });
+    },
   };
 }
 
@@ -253,6 +292,11 @@ export function createUserTableRouter(
     await handlers.create(req, res, table);
   });
 
+  router.delete('/:table', async (req, res) => {
+    const table = resolveUserTable(req.params.table, 'write');
+    await handlers.removeByFilter(req, res, table);
+  });
+
   router.get('/:table/:id', async (req, res) => {
     const table = resolveUserTable(req.params.table, req.method);
     await handlers.getById(req, res, table, req.params.id);
@@ -269,6 +313,22 @@ export function createUserTableRouter(
   });
 
   return router;
+}
+
+function getOptionalStringQueryParam(
+  raw: unknown,
+  paramName: string,
+): string | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  if (typeof raw === 'string') {
+    return raw;
+  }
+  throw new AppError(
+    'BAD_REQUEST',
+    `Query parameter "${paramName}" must be a single string`,
+  );
 }
 
 function readSingleStringQuery(raw: unknown): string | undefined {
@@ -331,4 +391,5 @@ export interface TableHandlers {
   create: (req: Request, res: Response, table: TableSchema) => Promise<void>;
   update: (req: Request, res: Response, table: TableSchema, id: string) => Promise<void>;
   remove: (req: Request, res: Response, table: TableSchema, id: string) => Promise<void>;
+  removeByFilter: (req: Request, res: Response, table: TableSchema) => Promise<void>;
 }

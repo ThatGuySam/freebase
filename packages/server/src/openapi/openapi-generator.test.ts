@@ -1,10 +1,15 @@
 import { describe, expect, it } from 'vitest';
+import { createAccessGate } from '../access/access-gate.js';
+import { createAnonymousActor, type RequestActor } from '../auth/request-actor.js';
 import type {
   ColumnSchema,
   SchemaRegistry,
   TableSchema,
 } from '../schema/schema-types.js';
-import { generateOpenApiDocument } from './openapi-generator.js';
+import {
+  generateOpenApiDocument,
+  generateScopedOpenApiDocument,
+} from './openapi-generator.js';
 
 function createColumn(
   overrides: Partial<ColumnSchema> & Pick<ColumnSchema, 'name'>,
@@ -526,5 +531,246 @@ describe('generateOpenApiDocument', () => {
     expect(disabledSchemas.SystemUserRolesRow).toBeUndefined();
     expect(disabledSchemas.SystemUserRolesWriteInput).toBeUndefined();
     expect(disabledPaths['/posts']).toBeDefined();
+  });
+
+  it('documents collection DELETE /post_tags (?filter=...) on composite-PK post_tags and password on SystemUsersWriteInput', () => {
+    const doc = generateOpenApiDocument(createFixtureRegistry());
+    const paths = doc.paths as Record<string, Record<string, unknown>>;
+    const schemas = (
+      doc.components as {
+        schemas: Record<
+          string,
+          { properties: Record<string, unknown>; required?: string[] }
+        >;
+      }
+    ).schemas;
+
+    const postTagsCollection = paths['/post_tags'];
+    expect(postTagsCollection?.delete).toBeDefined();
+    expect(paths['/post_tags/{id}']).toBeUndefined();
+
+    const deleteOp = postTagsCollection?.delete as {
+      parameters: Array<{
+        name: string;
+        in: string;
+        required: boolean;
+        schema: Record<string, unknown>;
+      }>;
+      responses: {
+        '200': {
+          content: {
+            'application/json': {
+              schema: {
+                required: string[];
+                properties: {
+                  meta: {
+                    required: string[];
+                    properties: Record<string, unknown>;
+                  };
+                };
+              };
+            };
+          };
+        };
+      };
+    };
+
+    expect(deleteOp.parameters).toEqual([
+      expect.objectContaining({
+        name: 'filter',
+        in: 'query',
+        required: true,
+        schema: { type: 'string' },
+      }),
+    ]);
+    expect(deleteOp.responses['200'].content['application/json'].schema.required).toEqual(
+      ['data', 'meta'],
+    );
+    expect(
+      deleteOp.responses['200'].content['application/json'].schema.properties.meta,
+    ).toMatchObject({
+      required: ['deleted_count'],
+      properties: {
+        deleted_count: { type: 'integer' },
+      },
+    });
+
+    const systemUsersWrite = schemas.SystemUsersWriteInput;
+    expect(systemUsersWrite?.properties.password).toEqual({
+      type: ['string', 'null'],
+      minLength: 8,
+      maxLength: 256,
+      description: 'Plaintext password hashed server-side before saving',
+    });
+    expect(schemas.SystemUsersRow?.properties.password).toBeUndefined();
+    expect(schemas.SystemUsersRow?.properties.password_hash).toBeUndefined();
+  });
+});
+
+describe('generateScopedOpenApiDocument', () => {
+  it('conceals all unpermitted user/system tables, component schemas, /system/schema/refresh, and /system/batch for a zero-grant caller', async () => {
+    const registry = createFixtureRegistry();
+    const accessGate = createAccessGate({
+      bootstrapOpenAccess: false,
+      policyProvider: {
+        getRulesForActor: () => [],
+        canPerformSystemAction: (_actor, action) =>
+          action === 'health' || action === 'openapi',
+      },
+    });
+
+    const doc = await generateScopedOpenApiDocument(
+      registry,
+      accessGate,
+      createAnonymousActor(),
+    );
+
+    expect(doc.openapi).toBe('3.1.0');
+
+    const paths = doc.paths as Record<string, Record<string, unknown>>;
+    expect(paths['/system/health']?.get).toBeDefined();
+    expect(paths['/system/openapi.json']?.get).toBeDefined();
+    expect(paths['/system/login']?.post).toBeDefined();
+    expect(paths['/system/refresh']?.post).toBeDefined();
+    expect(paths['/system/logout']?.post).toBeDefined();
+    expect(paths['/system/password-reset/request']?.post).toBeDefined();
+    expect(paths['/system/password-reset/confirm']?.post).toBeDefined();
+
+    // Hidden user/system tables and restricted platform actions
+    expect(paths['/posts']).toBeUndefined();
+    expect(paths['/posts/{id}']).toBeUndefined();
+    expect(paths['/post_tags']).toBeUndefined();
+    expect(paths['/published_posts_summary']).toBeUndefined();
+    expect(paths['/published_posts_summary/{id}']).toBeUndefined();
+    expect(paths['/system/users']).toBeUndefined();
+    expect(paths['/system/users/{id}']).toBeUndefined();
+    expect(paths['/system/user_roles']).toBeUndefined();
+    expect(paths['/system/user_roles/{id}']).toBeUndefined();
+    expect(paths['/system/schema/refresh']).toBeUndefined();
+    expect(paths['/system/batch']).toBeUndefined();
+
+    // Zero table component schemas leaked
+    const schemas = (doc.components as { schemas: Record<string, unknown> }).schemas;
+    expect(schemas.PostsRow).toBeUndefined();
+    expect(schemas.PostsWriteInput).toBeUndefined();
+    expect(schemas.PostTagsRow).toBeUndefined();
+    expect(schemas.PostTagsWriteInput).toBeUndefined();
+    expect(schemas.PublishedPostsSummaryRow).toBeUndefined();
+    expect(schemas.SystemUsersRow).toBeUndefined();
+    expect(schemas.SystemUsersWriteInput).toBeUndefined();
+    expect(schemas.SystemUserRolesRow).toBeUndefined();
+    expect(schemas.SystemUserRolesWriteInput).toBeUndefined();
+  });
+
+  it('exposes only GET /posts and GET /posts/{id} with PostsRow restricted to ["id", "title"] for a read-only scoped caller', async () => {
+    const registry = createFixtureRegistry();
+    const readerActor: RequestActor = {
+      userId: '00000000-0000-0000-0000-000000000042',
+      isAdmin: false,
+      roleIds: [],
+    };
+
+    const accessGate = createAccessGate({
+      bootstrapOpenAccess: false,
+      policyProvider: {
+        getRulesForActor: (_actor, table, action) => {
+          if (table === 'posts' && action === 'read') {
+            return [{ table: 'posts', action: 'read', fields: ['id', 'title'] }];
+          }
+          return [];
+        },
+        canPerformSystemAction: (_actor, action) =>
+          action === 'health' || action === 'openapi' || action === 'batch',
+      },
+    });
+
+    const doc = await generateScopedOpenApiDocument(registry, accessGate, readerActor);
+    const paths = doc.paths as Record<string, Record<string, unknown>>;
+    const schemas = (
+      doc.components as {
+        schemas: Record<
+          string,
+          { properties: Record<string, unknown>; required?: string[] }
+        >;
+      }
+    ).schemas;
+
+    expect(paths['/posts']?.get).toBeDefined();
+    expect(paths['/posts']?.post).toBeUndefined();
+    expect(paths['/posts']?.delete).toBeUndefined();
+
+    expect(paths['/posts/{id}']?.get).toBeDefined();
+    expect(paths['/posts/{id}']?.patch).toBeUndefined();
+    expect(paths['/posts/{id}']?.delete).toBeUndefined();
+
+    const postsRow = schemas.PostsRow;
+    expect(postsRow).toBeDefined();
+    expect(Object.keys(postsRow?.properties ?? {})).toEqual(['id', 'title']);
+    expect(postsRow?.required).toEqual(['id', 'title']);
+    expect(schemas.PostsWriteInput).toBeUndefined();
+
+    // Unpermitted tables and schema refresh remain concealed
+    expect(paths['/post_tags']).toBeUndefined();
+    expect(paths['/system/users']).toBeUndefined();
+    expect(paths['/system/user_roles']).toBeUndefined();
+    expect(paths['/system/schema/refresh']).toBeUndefined();
+  });
+
+  it('documents DELETE /post_tags (?filter=...) and SystemUsersWriteInput.password for authorized callers', async () => {
+    const registry = createFixtureRegistry();
+    const scopedUserCreator: RequestActor = {
+      userId: '00000000-0000-0000-0000-000000000099',
+      isAdmin: false,
+      roleIds: [],
+    };
+
+    const accessGate = createAccessGate({
+      bootstrapOpenAccess: false,
+      policyProvider: {
+        getRulesForActor: (_actor, table, action) => {
+          if (table === 'post_tags' && (action === 'read' || action === 'delete')) {
+            return [{ table: 'post_tags', action, fields: '*' }];
+          }
+          if (table === 'system_users' && action === 'create') {
+            return [
+              {
+                table: 'system_users',
+                action: 'create',
+                fields: ['email', 'password'],
+              },
+            ];
+          }
+          return [];
+        },
+      },
+    });
+
+    const doc = await generateScopedOpenApiDocument(
+      registry,
+      accessGate,
+      scopedUserCreator,
+    );
+    const paths = doc.paths as Record<string, Record<string, unknown>>;
+    const schemas = (
+      doc.components as {
+        schemas: Record<
+          string,
+          { properties: Record<string, unknown>; required?: string[] }
+        >;
+      }
+    ).schemas;
+
+    expect(paths['/post_tags']?.get).toBeDefined();
+    expect(paths['/post_tags']?.delete).toBeDefined();
+    expect(paths['/post_tags']?.post).toBeUndefined();
+    expect(paths['/post_tags/{id}']).toBeUndefined();
+
+    expect(paths['/system/users']?.post).toBeDefined();
+    expect(paths['/system/users']?.get).toBeUndefined();
+    expect(Object.keys(schemas.SystemUsersWriteInput?.properties ?? {}).sort()).toEqual([
+      'email',
+      'password',
+    ]);
+    expect(schemas.SystemUsersRow?.properties).toEqual({});
   });
 });

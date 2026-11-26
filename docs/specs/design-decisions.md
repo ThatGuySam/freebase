@@ -72,22 +72,22 @@ Full wire details in [`rest-api-and-foundation.md`](rest-api-and-foundation.md) 
 - **Live schema discovery:** Tables, views, columns, keys, and enums read at boot; warns on foreign keys missing an index.
 - **Connection pool:** Configurable pool size, SSL + custom CA cert, boot retries, per-request timeouts, clean shutdown.
 - **Errors & logs:** Secret-free request logs; clean database error mapping (`409` duplicate, `422` invalid data, `504` timeout).
-- **Tested on real Postgres:** 113 unit and integration tests against Postgres 14 and 16+.
+- **Tested on real Postgres:** 121 unit and integration tests against Postgres 14 and 16+.
 
 ### Instant REST API
 
-- **CRUD:** Every table gets list, read, create, update, delete; views stay read-only; unknown fields rejected (`400`); writes return the saved row.
+- **CRUD:** Every table gets list, read, create, update, and delete by ID or `filter` (including two-key join tables); views stay read-only; unknown fields rejected (`400`); writes return the saved row.
 - **Relations:** Parent, child, and join-table links fetched in one SQL query with per-link sort, filter, and limit.
 - **Filtering & sorting:** Full-word operators (`_equals`, `_not_equals`, `_greater_than`, `_contains_insensitive`, `_in`, …), nested filters across links, field selection, multi-column sort.
 - **Paging & summaries:** `offset` + `limit`, signed `after=` bookmarks, optional `meta=total_count`, and `count` / `sum` / `avg` / `min` / `max` with `groupBy`.
 - **Limits:** Caps on page size (`100` default, `1000` max), nesting depth (`5`), fields per call (`100`), filter depth, and `_in` list size.
-- **Batching, docs & reload:** `POST /system/batch` (`$ref` step outputs), `GET /system/openapi.json`, and `POST /system/schema/refresh`.
+- **Batching, docs & reload:** `POST /system/batch` (`$ref` step outputs and filter deletes), caller-scoped `GET /system/openapi.json` (filtered to the caller's permissions), and `POST /system/schema/refresh`.
 
 ### Access & Platform
 
 - **Policies in `system_*` tables:** Field allowlists, row filters, after-save checks with rollback, and write-only secret stripping.
 - **First admin:** Bootstrapped from `ADMIN_EMAIL` and `ADMIN_PASSWORD`.
-- **Sign-in & reset:** Email + password login, 15-minute access tokens, rotating DB refresh sessions, instant logout, emailed reset links (magic links deferred to later).
+- **Sign-in & reset:** Server-hashed write-only `password` field on `/system/users`, email + password login, 15-minute access tokens, rotating DB refresh sessions, instant logout, emailed reset links (magic links deferred to later).
 - **Deploy:** Env-var CORS and email (`smtp`, `webhook`, `log`), non-root Alpine `Dockerfile` with `/system/health` check.
 
 ---

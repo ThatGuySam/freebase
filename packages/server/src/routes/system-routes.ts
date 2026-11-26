@@ -1,5 +1,6 @@
 import { Router as createExpressRouter, type Router } from 'express';
 import type { AccessGate } from '../access/access-gate.js';
+import type { RequestActor } from '../auth/request-actor.js';
 import type { ServerConfig } from '../config/server-config.js';
 import type { DatabaseClient } from '../db/database-types.js';
 import { AppError } from '../errors/app-error.js';
@@ -35,7 +36,8 @@ export function createSystemRouter(deps: SystemRouteDependencies): Router {
       throw new AppError('NOT_FOUND');
     }
 
-    res.status(200).json(deps.getOpenApiDocument());
+    const doc = await deps.getOpenApiDocument(req.actor);
+    res.status(200).json(doc);
   });
 
   router.post('/schema/refresh', async (req, res) => {
@@ -163,6 +165,11 @@ export function createSystemRouter(deps: SystemRouteDependencies): Router {
     await deps.tableHandlers.create(req, res, table);
   });
 
+  router.delete('/:slug', async (req, res) => {
+    const table = resolveSystemTable(req.params.slug);
+    await deps.tableHandlers.removeByFilter(req, res, table);
+  });
+
   router.get('/:slug/:id', async (req, res) => {
     const table = resolveSystemTable(req.params.slug);
     await deps.tableHandlers.getById(req, res, table, req.params.id);
@@ -198,7 +205,9 @@ export interface SystemRouteDependencies {
   config: ServerConfig;
   authService?: AuthService;
   getSchemaRegistry: () => SchemaRegistry;
-  getOpenApiDocument: () => Record<string, unknown>;
+  getOpenApiDocument: (
+    actor: RequestActor,
+  ) => Promise<Record<string, unknown>> | Record<string, unknown>;
   refreshSchema: () => Promise<SchemaRegistry>;
   tableHandlers: TableHandlers;
   plugins: ServerPlugin[];

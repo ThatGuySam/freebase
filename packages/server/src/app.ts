@@ -15,7 +15,10 @@ import {
   createRequestLogger,
   type RequestLogEntry,
 } from './middleware/request-logger.js';
-import { generateOpenApiDocument } from './openapi/index.js';
+import {
+  generateOpenApiDocument,
+  generateScopedOpenApiDocument,
+} from './openapi/index.js';
 import type { ServerPlugin } from './plugins/server-plugin.js';
 import { createSystemRouter } from './routes/system-routes.js';
 import {
@@ -134,7 +137,10 @@ export async function createBaasServer(
       config,
       authService,
       getSchemaRegistry: () => currentSchema,
-      getOpenApiDocument: () => currentOpenApi,
+      getOpenApiDocument: (actor) =>
+        generateScopedOpenApiDocument(currentSchema, accessGate, actor, {
+          enableSystemTables: config.enableSystemTables,
+        }),
       refreshSchema,
       tableHandlers,
       plugins,

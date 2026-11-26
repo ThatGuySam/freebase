@@ -1,6 +1,8 @@
 import {
   combineFiltersWithAnd,
   combineFiltersWithOr,
+  FilterParseError,
+  parseFilterInput,
   type FilterNode,
 } from '@baas/filters';
 import {
@@ -22,18 +24,23 @@ import type { RequestActor } from '../auth/request-actor.js';
 import type { DatabaseClient, DynamicDatabase } from '../db/database-types.js';
 import { AppError, mapDatabaseError } from '../errors/app-error.js';
 import type { ServerPlugin, WriteLifecycleEvent } from '../plugins/server-plugin.js';
+import type { ExtendedCompileFilterContext } from '../query-engine/filter-compiler.js';
 import type {
   ColumnSchema,
   SchemaRegistry,
   TableSchema,
 } from '../schema/schema-types.js';
+import { hashPassword } from '../system-access/password-hash.js';
 
 const DEFAULT_MAX_NESTING_DEPTH = 5;
 const CTID_COLUMN_ALIAS = '__baas_ctid';
+const MIN_PASSWORD_LENGTH = 8;
+const MAX_PASSWORD_BYTE_LENGTH = 256;
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SIGNED_INT_PATTERN = /^-?\d+$/;
 const NUMERIC_PATTERN = /^-?\d+(?:\.\d+)?$/;
+const SCRYPT_PASSWORD_HASH_PATTERN = /^scrypt\$[0-9a-f]{32}\$[0-9a-f]{128}$/;
 
 const INT2_MIN = -32_768n;
 const INT2_MAX = 32_767n;
@@ -63,6 +70,26 @@ export type WriteOperationInput =
 export interface WriteOperationResult {
   record: Record<string, unknown>;
   event: WriteLifecycleEvent;
+}
+
+export interface FilterDeleteParams {
+  table: string;
+  filter: unknown;
+}
+
+export interface FilterDeleteOutcome {
+  records: Array<Record<string, unknown>>;
+  deletedCount: number;
+  events: WriteLifecycleEvent[];
+}
+
+export interface FilterDeleteOptions {
+  plugins?: readonly ServerPlugin[];
+}
+
+export interface FilterDeleteResult {
+  records: Array<Record<string, unknown>>;
+  deletedCount: number;
 }
 
 /**
@@ -125,17 +152,18 @@ export async function executeWriteInTransaction(
   let savedRow: Record<string, unknown>;
   let savedCtid: string;
   let effectiveCheckFilter: FilterNode | null = decision.checkFilter;
+  let revokeSessionsForUserId: string | null = null;
 
   if (op.action === 'create') {
-    const preparedData = validateAndPrepareWriteData(
+    const { preparedData, permissionKeys } = await validateAndPrepareWriteData(
       op.data,
       tableSchema,
       decision.allowedFields,
-      false,
+      'create',
     );
     const scopedFilters = resolveRuleScopedWriteFilters(
       'create',
-      Object.keys(preparedData),
+      permissionKeys,
       decision,
       tableSchema.name,
       ctx.actor.isAdmin,
@@ -175,13 +203,12 @@ export async function executeWriteInTransaction(
       throw new AppError('NOT_FOUND');
     }
 
-    const preparedData = validateAndPrepareWriteData(
+    const { preparedData, permissionKeys } = await validateAndPrepareWriteData(
       op.data,
       tableSchema,
       decision.allowedFields,
-      true,
+      'update',
     );
-    const writtenKeys = Object.keys(preparedData);
     const setAssignments = Object.entries(preparedData).map(
       ([col, val]) => sql`${sql.id(col)} = ${val}`,
     );
@@ -190,7 +217,7 @@ export async function executeWriteInTransaction(
       const rules = decision.rules;
       const preUpdateFilters = resolveRuleScopedWriteFilters(
         'update',
-        writtenKeys,
+        permissionKeys,
         decision,
         tableSchema.name,
         false,
@@ -252,9 +279,9 @@ export async function executeWriteInTransaction(
       }
 
       const perKeyCheckFilters: FilterNode[] = [];
-      for (const key of writtenKeys) {
-        const matchedRulesForKey = matchedRules.filter(
-          (r) => r.fields === '*' || r.fields.has(key),
+      for (const key of permissionKeys) {
+        const matchedRulesForKey = matchedRules.filter((r) =>
+          isFieldAllowedInSet(r.fields, tableSchema.name, key),
         );
         if (matchedRulesForKey.length === 0) {
           throw new AppError('NOT_FOUND');
@@ -319,6 +346,14 @@ export async function executeWriteInTransaction(
       savedRow = extracted.cleanedRow;
       effectiveCheckFilter = decision.checkFilter;
     }
+
+    if (
+      tableSchema.name === 'system_users' &&
+      (Object.prototype.hasOwnProperty.call(preparedData, 'password_hash') ||
+        preparedData.status === 'suspended')
+    ) {
+      revokeSessionsForUserId = op.id;
+    }
   }
 
   if (effectiveCheckFilter !== null) {
@@ -330,6 +365,13 @@ export async function executeWriteInTransaction(
       ctx,
       maxDepth,
     );
+  }
+
+  if (revokeSessionsForUserId !== null) {
+    await sql`DELETE FROM ${sql.id(
+      tableSchema.schemaName,
+      'system_sessions',
+    )} WHERE user_id = ${revokeSessionsForUserId}::uuid`.execute(trx);
   }
 
   const sanitizedRow = normalizeReturnedRow(
@@ -400,6 +442,168 @@ export async function executeSingleWrite(
   return result.record;
 }
 
+/**
+ * Executes a filter-based multi-row delete inside an existing Kysely transaction.
+ */
+export async function executeFilterDeleteInTransaction(
+  trx: Transaction<DynamicDatabase>,
+  params: FilterDeleteParams,
+  ctx: WriteContext,
+): Promise<FilterDeleteOutcome> {
+  if (typeof params.table !== 'string' || params.table.trim().length === 0) {
+    throw new AppError('BAD_REQUEST', 'Table name is required');
+  }
+
+  const tableSchema = ctx.schemaRegistry.tables.get(params.table);
+  if (
+    !tableSchema ||
+    tableSchema.isInternal ||
+    INTERNAL_SYSTEM_TABLES.has(tableSchema.name)
+  ) {
+    throw new AppError('NOT_FOUND');
+  }
+
+  const decision = await ctx.accessGate.authorizeTableAction(
+    ctx.actor,
+    tableSchema.name,
+    'delete',
+    trx,
+  );
+  if (!decision.allowed) {
+    throw new AppError('NOT_FOUND');
+  }
+
+  if (tableSchema.isView) {
+    throw new AppError('READ_ONLY_VIEW', `View "${tableSchema.name}" is read-only`);
+  }
+
+  if (
+    params.filter === undefined ||
+    params.filter === null ||
+    (typeof params.filter === 'string' && params.filter.trim() === '')
+  ) {
+    throw new AppError(
+      'BAD_REQUEST',
+      'Filter delete requires a non-empty "filter" expression',
+    );
+  }
+
+  const maxDepth = ctx.maxNestingDepth ?? DEFAULT_MAX_NESTING_DEPTH;
+
+  let parsedAst: FilterNode | null;
+  try {
+    parsedAst = parseFilterInput(params.filter, { maxDepth });
+  } catch (err) {
+    if (err instanceof FilterParseError) {
+      if (err.message.includes('exceeds maximum')) {
+        throw new AppError('LIMIT_EXCEEDED', err.message, { path: err.path });
+      }
+      throw new AppError('INVALID_FILTER', err.message, { path: err.path });
+    }
+    throw err;
+  }
+
+  if (parsedAst === null) {
+    throw new AppError(
+      'BAD_REQUEST',
+      'Filter delete requires a non-empty "filter" expression',
+    );
+  }
+
+  const clientWhereSql = await compileClientDeleteFilter(
+    parsedAst,
+    tableSchema,
+    ctx,
+    trx,
+    maxDepth,
+  );
+
+  const wherePredicates: Expression<SqlBool>[] = [sql<SqlBool>`(${clientWhereSql})`];
+  if (decision.rowFilter !== null) {
+    const deleteRowExpr = await compilePolicyFilter(
+      decision.rowFilter,
+      tableSchema,
+      ctx,
+      trx,
+      maxDepth,
+    );
+    wherePredicates.push(sql<SqlBool>`(${deleteRowExpr})`);
+  }
+
+  const tableIdent = sql.id(tableSchema.schemaName, tableSchema.name);
+  return executeWhereDeleteInTransaction(
+    trx,
+    tableSchema,
+    tableIdent,
+    wherePredicates,
+    ctx,
+    maxDepth,
+  );
+}
+
+/**
+ * Runs a filter-based delete operation inside a timeout-bounded transaction, maps database errors,
+ * and triggers `onAfterWrite` plugin hooks once the transaction commits when at least one row was deleted.
+ */
+export async function executeFilterDelete(
+  dbClient: DatabaseClient,
+  params: FilterDeleteParams,
+  ctx: WriteContext,
+  pluginsOrOptions?: readonly ServerPlugin[] | FilterDeleteOptions,
+): Promise<FilterDeleteResult> {
+  const plugins = resolveFilterDeletePlugins(pluginsOrOptions);
+  let outcome: FilterDeleteOutcome;
+  try {
+    outcome = await dbClient.withTimeout((trx) =>
+      executeFilterDeleteInTransaction(trx, params, ctx),
+    );
+  } catch (err) {
+    throw mapDatabaseError(err);
+  }
+
+  if (outcome.events.length > 0) {
+    for (const plugin of plugins) {
+      if (plugin.onAfterWrite) {
+        try {
+          await plugin.onAfterWrite(outcome.events);
+        } catch (err) {
+          console.error(
+            JSON.stringify({
+              level: 'error',
+              event: 'plugin.after_write_failed',
+              plugin: plugin.name,
+              message: err instanceof Error ? err.message : 'Unknown plugin error',
+            }),
+          );
+        }
+      }
+    }
+  }
+
+  return {
+    records: outcome.records,
+    deletedCount: outcome.deletedCount,
+  };
+}
+
+function resolveFilterDeletePlugins(
+  pluginsOrOptions?: readonly ServerPlugin[] | FilterDeleteOptions,
+): readonly ServerPlugin[] {
+  if (!pluginsOrOptions) {
+    return [];
+  }
+  if (isReadonlyPluginArray(pluginsOrOptions)) {
+    return pluginsOrOptions;
+  }
+  return pluginsOrOptions.plugins ?? [];
+}
+
+function isReadonlyPluginArray(
+  value: readonly ServerPlugin[] | FilterDeleteOptions,
+): value is readonly ServerPlugin[] {
+  return Array.isArray(value);
+}
+
 async function executeDeleteInTransaction(
   trx: Transaction<DynamicDatabase>,
   id: string,
@@ -417,15 +621,6 @@ async function executeDeleteInTransaction(
     throw new AppError('NOT_FOUND');
   }
 
-  const readDecision = await ctx.accessGate.authorizeTableAction(
-    ctx.actor,
-    tableSchema.name,
-    'read',
-    trx,
-  );
-  const readableColumns = getReadableColumns(tableSchema, readDecision);
-  const eventColumns = getNonWriteOnlyColumns(tableSchema);
-
   const wherePredicates: Expression<SqlBool>[] = [
     sql<SqlBool>`${sql.id('t', pkColumn)} = ${id}`,
   ];
@@ -439,6 +634,44 @@ async function executeDeleteInTransaction(
     );
     wherePredicates.push(sql<SqlBool>`(${deleteRowExpr})`);
   }
+
+  const outcome = await executeWhereDeleteInTransaction(
+    trx,
+    tableSchema,
+    tableIdent,
+    wherePredicates,
+    ctx,
+    maxDepth,
+  );
+
+  const visibleRecord = outcome.records[0];
+  const event = outcome.events[0];
+  if (!visibleRecord || !event) {
+    throw new AppError('NOT_FOUND');
+  }
+
+  return {
+    record: visibleRecord,
+    event,
+  };
+}
+
+async function executeWhereDeleteInTransaction(
+  trx: Transaction<DynamicDatabase>,
+  tableSchema: TableSchema,
+  tableIdent: ReturnType<typeof sql.id>,
+  wherePredicates: readonly Expression<SqlBool>[],
+  ctx: WriteContext,
+  maxDepth: number,
+): Promise<FilterDeleteOutcome> {
+  const readDecision = await ctx.accessGate.authorizeTableAction(
+    ctx.actor,
+    tableSchema.name,
+    'read',
+    trx,
+  );
+  const readableColumns = getReadableColumns(tableSchema, readDecision);
+  const eventColumns = getNonWriteOnlyColumns(tableSchema);
 
   const returningItems: RawBuilder<unknown>[] = [sql`true AS ${sql.id('__deleted')}`];
 
@@ -487,25 +720,28 @@ async function executeDeleteInTransaction(
     sql`, `,
   )}`.execute(trx);
 
-  const deletedRow = deleteResult.rows[0];
-  if (!deletedRow) {
-    throw new AppError('NOT_FOUND');
-  }
+  const records: Array<Record<string, unknown>> = [];
+  const events: WriteLifecycleEvent[] = [];
 
-  const sanitizedRow = normalizeIndexedRow(deletedRow, eventColumns, '__e');
-  const visibleRecord =
-    readDecision.allowed && readableColumns.length > 0 && deletedRow.__readable === true
-      ? normalizeIndexedRow(deletedRow, readableColumns, '__v')
-      : {};
-
-  return {
-    record: visibleRecord,
-    event: {
+  for (const deletedRow of deleteResult.rows) {
+    const sanitizedRow = normalizeIndexedRow(deletedRow, eventColumns, '__e');
+    const visibleRecord =
+      readDecision.allowed && readableColumns.length > 0 && deletedRow.__readable === true
+        ? normalizeIndexedRow(deletedRow, readableColumns, '__v')
+        : {};
+    records.push(visibleRecord);
+    events.push({
       table: tableSchema.name,
       action: 'delete',
       record: sanitizedRow,
       actor: ctx.actor,
-    },
+    });
+  }
+
+  return {
+    records,
+    deletedCount: deleteResult.rows.length,
+    events,
   };
 }
 
@@ -548,14 +784,35 @@ function compilePolicyFilter(
   trx: Transaction<DynamicDatabase>,
   maxDepth: number,
 ): Promise<Expression<SqlBool>> {
-  return ctx.compileFilter(filter, tableSchema, {
+  const compileContext: ExtendedCompileFilterContext = {
     schemaRegistry: ctx.schemaRegistry,
     accessGate: ctx.accessGate,
     actor: ctx.actor,
     alias: 't',
     executor: trx,
     maxDepth,
-  });
+    enforceFieldVisibility: false,
+  };
+  return ctx.compileFilter(filter, tableSchema, compileContext);
+}
+
+function compileClientDeleteFilter(
+  filter: FilterNode,
+  tableSchema: TableSchema,
+  ctx: WriteContext,
+  trx: Transaction<DynamicDatabase>,
+  maxDepth: number,
+): Promise<Expression<SqlBool>> {
+  const compileContext: ExtendedCompileFilterContext = {
+    schemaRegistry: ctx.schemaRegistry,
+    accessGate: ctx.accessGate,
+    actor: ctx.actor,
+    alias: 't',
+    executor: trx,
+    maxDepth,
+    enforceFieldVisibility: true,
+  };
+  return ctx.compileFilter(filter, tableSchema, compileContext);
 }
 
 function validateRecordId(id: unknown): asserts id is string {
@@ -641,7 +898,9 @@ function resolveRuleScopedWriteFilters(
   const perKeyCheckFilters: FilterNode[] = [];
 
   for (const key of writtenKeys) {
-    const rulesForKey = rules.filter((r) => r.fields === '*' || r.fields.has(key));
+    const rulesForKey = rules.filter((r) =>
+      isFieldAllowedInSet(r.fields, tableName, key),
+    );
     if (rulesForKey.length === 0) {
       throw new AppError(
         'VALIDATION_ERROR',
@@ -676,19 +935,94 @@ function resolveRuleScopedWriteFilters(
   };
 }
 
-function validateAndPrepareWriteData(
+interface PreparedWritePayload {
+  preparedData: Record<string, unknown>;
+  permissionKeys: string[];
+}
+
+function isFieldAllowedInSet(
+  fieldSet: ReadonlySet<string> | '*',
+  tableName: string,
+  fieldKey: string,
+): boolean {
+  if (fieldSet === '*') {
+    return true;
+  }
+  if (tableName === 'system_users' && fieldKey === 'password') {
+    return fieldSet.has('password') || fieldSet.has('password_hash');
+  }
+  return fieldSet.has(fieldKey);
+}
+
+async function validateAndPrepareWriteData(
   data: unknown,
   tableSchema: TableSchema,
   allowedFields: ReadonlySet<string> | '*',
-  requireNonEmpty: boolean,
-): Record<string, unknown> {
+  action: 'create' | 'update',
+): Promise<PreparedWritePayload> {
   if (!isPlainObject(data)) {
     throw new AppError('BAD_REQUEST', 'Write payload must be a JSON object');
   }
 
-  const prepared: Record<string, unknown> = {};
+  const isSystemUsers = tableSchema.name === 'system_users';
+  if (isSystemUsers) {
+    const rawPassword = Object.prototype.hasOwnProperty.call(data, 'password')
+      ? data.password
+      : undefined;
+    const rawPasswordHash = Object.prototype.hasOwnProperty.call(data, 'password_hash')
+      ? data.password_hash
+      : undefined;
+    if (rawPassword !== undefined && rawPasswordHash !== undefined) {
+      throw new AppError(
+        'BAD_REQUEST',
+        'Cannot specify both "password" and "password_hash"',
+      );
+    }
+  }
+
+  const preparedData: Record<string, unknown> = {};
+  const permissionKeys: string[] = [];
+  let pendingPlaintextPassword: string | undefined;
 
   for (const [key, rawValue] of Object.entries(data)) {
+    if (isSystemUsers && key === 'password') {
+      if (!isFieldAllowedInSet(allowedFields, tableSchema.name, 'password')) {
+        throw new AppError(
+          'VALIDATION_ERROR',
+          `Field "password" is not writable on table "${tableSchema.name}"`,
+          { table: tableSchema.name, field: 'password' },
+        );
+      }
+
+      if (rawValue === undefined) {
+        continue;
+      }
+
+      if (rawValue === null) {
+        setSafeProperty(preparedData, 'password_hash', null);
+        permissionKeys.push('password');
+        continue;
+      }
+
+      if (typeof rawValue !== 'string') {
+        throw new AppError('VALIDATION_ERROR', 'Password must be a string or null');
+      }
+
+      if (
+        rawValue.length < MIN_PASSWORD_LENGTH ||
+        Buffer.byteLength(rawValue, 'utf8') > MAX_PASSWORD_BYTE_LENGTH
+      ) {
+        throw new AppError(
+          'VALIDATION_ERROR',
+          'Password must be between 8 and 256 bytes',
+        );
+      }
+
+      pendingPlaintextPassword = rawValue;
+      permissionKeys.push('password');
+      continue;
+    }
+
     const column = tableSchema.columns.get(key);
     if (!column) {
       throw new AppError(
@@ -698,7 +1032,7 @@ function validateAndPrepareWriteData(
       );
     }
 
-    const isWritable = allowedFields === '*' || allowedFields.has(key);
+    const isWritable = isFieldAllowedInSet(allowedFields, tableSchema.name, key);
     if (!isWritable) {
       throw new AppError(
         'VALIDATION_ERROR',
@@ -711,18 +1045,48 @@ function validateAndPrepareWriteData(
       continue;
     }
 
+    if (isSystemUsers && key === 'password_hash' && rawValue !== null) {
+      if (typeof rawValue !== 'string' || !SCRYPT_PASSWORD_HASH_PATTERN.test(rawValue)) {
+        throw new AppError(
+          'VALIDATION_ERROR',
+          'password_hash must be a valid scrypt hash; use "password" to hash automatically',
+        );
+      }
+    }
+
     setSafeProperty(
-      prepared,
+      preparedData,
       key,
       prepareColumnValue(column, rawValue, tableSchema.name),
     );
+    permissionKeys.push(key);
   }
 
-  if (requireNonEmpty && Object.keys(prepared).length === 0) {
+  if (
+    action === 'update' &&
+    Object.keys(preparedData).length === 0 &&
+    pendingPlaintextPassword === undefined
+  ) {
     throw new AppError('BAD_REQUEST', 'Update payload cannot be empty');
   }
 
-  return prepared;
+  if (pendingPlaintextPassword !== undefined) {
+    const hashed = await hashPassword(pendingPlaintextPassword);
+    setSafeProperty(preparedData, 'password_hash', hashed);
+  }
+
+  if (
+    isSystemUsers &&
+    action === 'update' &&
+    !Object.prototype.hasOwnProperty.call(preparedData, 'updated_at')
+  ) {
+    setSafeProperty(preparedData, 'updated_at', new Date().toISOString());
+  }
+
+  return {
+    preparedData,
+    permissionKeys,
+  };
 }
 
 function prepareColumnValue(
@@ -793,10 +1157,17 @@ async function verifyAfterSaveCheckFilter(
   }
 }
 
+function isRedactedOutputColumn(tableName: string, columnName: string): boolean {
+  if (isWriteOnlyColumn(tableName, columnName)) {
+    return true;
+  }
+  return tableName === 'system_users' && columnName === 'password';
+}
+
 function getNonWriteOnlyColumns(tableSchema: TableSchema): ColumnSchema[] {
   const cols: ColumnSchema[] = [];
   for (const col of tableSchema.columns.values()) {
-    if (!isWriteOnlyColumn(tableSchema.name, col.name)) {
+    if (!isRedactedOutputColumn(tableSchema.name, col.name)) {
       cols.push(col);
     }
   }
@@ -812,7 +1183,7 @@ function getReadableColumns(
   }
   const cols: ColumnSchema[] = [];
   for (const col of tableSchema.columns.values()) {
-    if (isWriteOnlyColumn(tableSchema.name, col.name)) {
+    if (isRedactedOutputColumn(tableSchema.name, col.name)) {
       continue;
     }
     if (readDecision.allowedFields === '*' || readDecision.allowedFields.has(col.name)) {
