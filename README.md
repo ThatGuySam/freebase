@@ -32,18 +32,16 @@ Client / Admin / AI → HTTP → Sign-in Check → Access Check → Query or Wri
 
 ```text
 /
-├── apps/
-│   └── admin/                 # Planned: spreadsheet-style admin UI & schema viewer
 ├── packages/
-│   ├── server/                # HTTP API, auth, access gate, query & write engines, OpenAPI
+│   ├── server/                # HTTP API, auth, access control, query & write engines, OpenAPI
 │   ├── filters/               # Shared JSON filter parser and validator
-│   ├── test-harness/          # Real-Postgres test runner
-│   ├── cli/                   # Planned: command-line management tool
-│   └── mcp/                   # Planned: AI agent server governed by user policies
+│   └── test-harness/          # Real-Postgres test runner
 ├── docs/
 │   ├── specs/                 # Architecture rules and API / access specs
 │   ├── CHANGELOG.md           # Release history
 │   └── TODO-DONE.md           # Completed milestones
+├── TODO.md                    # Public release checklist & upcoming milestones
+├── .env.example               # Default environment settings
 ├── Dockerfile                 # Production container image
 └── docker-compose.yml         # Local dev Postgres
 ```
