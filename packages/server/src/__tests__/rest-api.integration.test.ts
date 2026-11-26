@@ -157,8 +157,11 @@ describe('REST API, Query Engine, Cursors, Aggregates & Batch Integration Suite'
   }, 60_000);
 
   afterAll(async () => {
-    await server.stop();
-    await pg.stop();
+    try {
+      await (server as BaasServerInstance | undefined)?.stop();
+    } finally {
+      await (pg as TestPostgresInstance | undefined)?.stop();
+    }
   });
 
   beforeEach(async () => {

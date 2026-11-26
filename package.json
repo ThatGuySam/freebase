@@ -14,8 +14,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "lint": "eslint packages",
-    "format": "prettier --write \"packages/**/*.ts\" \"docs/**/*.md\"",
-    "format:check": "prettier --check \"packages/**/*.ts\"",
+    "format": "prettier --write \"packages/**/*.ts\" \"docs/**/*.md\" \"README.md\" \"TODO.md\"",
+    "format:check": "prettier --check \"packages/**/*.ts\" \"docs/**/*.md\" \"README.md\" \"TODO.md\"",
     "dev": "pnpm --filter @baas/server dev",
     "start": "pnpm --filter @baas/server start",
     "db:up": "docker compose up -d postgres",
@@ -32,7 +32,6 @@
     "supertest": "^7.0.0",
     "tsx": "^4.19.3",
     "prettier": "^3.5.2",
-    "@testcontainers/postgresql": "^10.19.0",
     "typescript": "^5.7.3",
     "typescript-eslint": "^8.25.0",
     "vitest": "^3.0.7"

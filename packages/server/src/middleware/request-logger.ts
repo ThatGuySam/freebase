@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type { RequestHandler } from 'express';
+import type { RequestActor } from '../auth/request-actor.js';
 
 export function createRequestLogger(options: RequestLoggerOptions): RequestHandler {
   return (req, res, next) => {
@@ -14,13 +15,14 @@ export function createRequestLogger(options: RequestLoggerOptions): RequestHandl
 
     res.on('finish', () => {
       const durationMs = Number(process.hrtime.bigint() - startedAt) / 1_000_000;
+      const maybeActor = req.actor as RequestActor | undefined;
       const entry: RequestLogEntry = {
         requestId,
         method: req.method,
         route: req.originalUrl.split('?')[0] ?? req.path,
         status: res.statusCode,
         durationMs: Math.round(durationMs * 100) / 100,
-        userId: req.actor.userId,
+        userId: maybeActor ? maybeActor.userId : null,
         timestamp: new Date().toISOString(),
       };
 

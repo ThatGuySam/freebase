@@ -134,8 +134,11 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
   });
 
   afterAll(async () => {
-    await server.stop();
-    await pg.stop();
+    try {
+      await (server as BaasServerInstance | undefined)?.stop();
+    } finally {
+      await (pg as TestPostgresInstance | undefined)?.stop();
+    }
   });
 
   describe('1. System Table Bootstrap, Naming Canon & Internal Concealment', () => {

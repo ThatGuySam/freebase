@@ -9,7 +9,7 @@ describe('startTestPostgres', () => {
   });
 
   afterAll(async () => {
-    await pgInstance.stop();
+    await (pgInstance as TestPostgresInstance | undefined)?.stop();
   });
 
   it('connects to a real Postgres 14+ server and resets public schema cleanly', async () => {

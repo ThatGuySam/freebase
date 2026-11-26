@@ -25,8 +25,11 @@ describe('DatabaseClient & Live Postgres Schema Introspection', () => {
   }, 60_000);
 
   afterAll(async () => {
-    await dbClient.close();
-    await pgInstance.stop();
+    try {
+      await (dbClient as DatabaseClient | undefined)?.close();
+    } finally {
+      await (pgInstance as TestPostgresInstance | undefined)?.stop();
+    }
   });
 
   beforeEach(async () => {
