@@ -492,7 +492,7 @@ describe('REST API, Query Engine, Cursors, Aggregates & Batch Integration Suite'
       const postId = String((createPost.body as SingleResponse).data.id);
 
       const listPosts = await request(server.app).get(
-        `/posts?filter=${encodeURIComponent(JSON.stringify({ id: { _eq: postId } }))}&fields=id,metadata,published_at,author.created_at,author.bio`,
+        `/posts?filter=${encodeURIComponent(JSON.stringify({ id: { _equals: postId } }))}&fields=id,metadata,published_at,author.created_at,author.bio`,
       );
       expect(listPosts.status).toBe(200);
       const fetched = defined((listPosts.body as ListResponse).data[0]);
@@ -560,7 +560,7 @@ describe('REST API, Query Engine, Cursors, Aggregates & Batch Integration Suite'
       expect((badFields.body as ApiErrorResponse).error.code).toBe('UNKNOWN_FIELD');
 
       const badFilter = await request(server.app).get(
-        `/posts?filter=${encodeURIComponent(JSON.stringify({ non_existent_col: { _eq: 'x' } }))}`,
+        `/posts?filter=${encodeURIComponent(JSON.stringify({ non_existent_col: { _equals: 'x' } }))}`,
       );
       expect(badFilter.status).toBe(400);
       expect((badFilter.body as ApiErrorResponse).error.code).toBe('UNKNOWN_FIELD');
@@ -702,12 +702,12 @@ describe('REST API, Query Engine, Cursors, Aggregates & Batch Integration Suite'
         comments: {
           _sort: '-id',
           _limit: 2,
-          _filter: { approved: { _eq: true } },
+          _filter: { approved: { _equals: true } },
         },
       });
 
       const res = await request(server.app).get(
-        `/posts?fields=id,title,comments.id,comments.body&deep=${encodeURIComponent(deepParam)}&filter=${encodeURIComponent(JSON.stringify({ id: { _eq: '9007199254740993' } }))}`,
+        `/posts?fields=id,title,comments.id,comments.body&deep=${encodeURIComponent(deepParam)}&filter=${encodeURIComponent(JSON.stringify({ id: { _equals: '9007199254740993' } }))}`,
       );
 
       expect(res.status).toBe(200);
@@ -756,7 +756,7 @@ describe('REST API, Query Engine, Cursors, Aggregates & Batch Integration Suite'
       await seedRelationalDataset();
     });
 
-    it('evaluates scalar and logical operators (_and, _or, _not, _eq, _neq, _gt, _lte, _in, _nin, _null, _icontains, _starts_with, _ends_with)', async () => {
+    it('evaluates scalar and logical operators (_and, _or, _not, _equals, _not_equals, _greater_than, _less_than_or_equals, _in, _not_in, _is_null, _is_not_null, _contains_insensitive, _starts_with, _ends_with)', async () => {
       const queryPosts = async (filter: Record<string, unknown>) => {
         const res = await request(server.app).get(
           `/posts?filter=${encodeURIComponent(JSON.stringify(filter))}&sort=id`,
@@ -765,45 +765,62 @@ describe('REST API, Query Engine, Cursors, Aggregates & Batch Integration Suite'
         return (res.body as ListResponse).data;
       };
 
-      // _eq & _neq (including nullable column inclusion on _neq)
-      const eqRows = await queryPosts({ status: { _eq: 'published' } });
-      expect(eqRows.map((r) => r.id)).toEqual(['2003', '9007199254740993']);
+      // _equals & _not_equals (including nullable column inclusion on _not_equals)
+      const equalsRows = await queryPosts({ status: { _equals: 'published' } });
+      expect(equalsRows.map((r) => r.id)).toEqual(['2003', '9007199254740993']);
 
-      const neqScoreRows = await queryPosts({ score: { _neq: 95 } });
-      expect(neqScoreRows.map((r) => r.id)).toEqual(['2003', '2004', '9007199254740995']);
+      const notEqualsScoreRows = await queryPosts({ score: { _not_equals: 95 } });
+      expect(notEqualsScoreRows.map((r) => r.id)).toEqual([
+        '2003',
+        '2004',
+        '9007199254740995',
+      ]);
 
-      // _gt & _lte
+      // _greater_than & _less_than_or_equals
       const rangeRows = await queryPosts({
-        _and: [{ views: { _gt: 10 } }, { views: { _lte: 120 } }],
+        _and: [
+          { views: { _greater_than: 10 } },
+          { views: { _less_than_or_equals: 120 } },
+        ],
       });
       expect(rangeRows.map((r) => r.id)).toEqual([
         '9007199254740993',
         '9007199254740995',
       ]);
 
-      // _in & _nin
+      // _in & _not_in
       const inRows = await queryPosts({ views: { _in: [5, 300] } });
       expect(inRows.map((r) => r.id)).toEqual(['2003', '2004']);
 
-      const ninRows = await queryPosts({ views: { _nin: [5, 300] } });
-      expect(ninRows.map((r) => r.id)).toEqual(['9007199254740993', '9007199254740995']);
+      const notInRows = await queryPosts({ views: { _not_in: [5, 300] } });
+      expect(notInRows.map((r) => r.id)).toEqual([
+        '9007199254740993',
+        '9007199254740995',
+      ]);
 
-      // _null (true and false)
-      const nullScoreRows = await queryPosts({ score: { _null: true } });
+      // _is_null (true and false) & _is_not_null
+      const nullScoreRows = await queryPosts({ score: { _is_null: true } });
       expect(nullScoreRows.map((r) => r.id)).toEqual(['9007199254740995']);
 
-      const nonNullScoreRows = await queryPosts({ score: { _null: false } });
+      const nonNullScoreRows = await queryPosts({ score: { _is_null: false } });
       expect(nonNullScoreRows.map((r) => r.id)).toEqual([
         '2003',
         '2004',
         '9007199254740993',
       ]);
 
-      // _icontains, _starts_with, _ends_with
-      const icontainsRows = await queryPosts({
-        title: { _icontains: 'ENGINES' },
+      const isNotNullScoreRows = await queryPosts({ score: { _is_not_null: true } });
+      expect(isNotNullScoreRows.map((r) => r.id)).toEqual([
+        '2003',
+        '2004',
+        '9007199254740993',
+      ]);
+
+      // _contains_insensitive, _starts_with, _ends_with
+      const containsInsensitiveRows = await queryPosts({
+        title: { _contains_insensitive: 'ENGINES' },
       });
-      expect(icontainsRows.map((r) => r.id)).toEqual(['9007199254740993']);
+      expect(containsInsensitiveRows.map((r) => r.id)).toEqual(['9007199254740993']);
 
       const startsWithRows = await queryPosts({
         title: { _starts_with: 'Linux' },
@@ -819,10 +836,10 @@ describe('REST API, Query Engine, Cursors, Aggregates & Batch Integration Suite'
       const complexLogical = await queryPosts({
         _and: [
           {
-            _or: [{ views: { _gt: 200 } }, { status: { _eq: 'draft' } }],
+            _or: [{ views: { _greater_than: 200 } }, { status: { _equals: 'draft' } }],
           },
           {
-            _not: { title: { _icontains: 'orphan' } },
+            _not: { title: { _contains_insensitive: 'orphan' } },
           },
         ],
       });
@@ -832,7 +849,7 @@ describe('REST API, Query Engine, Cursors, Aggregates & Batch Integration Suite'
     it('filters across nested M2O, 2-hop M2O, O2M, and M2M relations', async () => {
       // 1-hop M2O: posts by author.name
       const byAuthorName = await request(server.app).get(
-        `/posts?filter=${encodeURIComponent(JSON.stringify({ author: { name: { _eq: 'Ada Lovelace' } } }))}&sort=id`,
+        `/posts?filter=${encodeURIComponent(JSON.stringify({ author: { name: { _equals: 'Ada Lovelace' } } }))}&sort=id`,
       );
       expect(byAuthorName.status).toBe(200);
       expect((byAuthorName.body as ListResponse).data.map((p) => p.id)).toEqual([
@@ -842,7 +859,7 @@ describe('REST API, Query Engine, Cursors, Aggregates & Batch Integration Suite'
 
       // 2-hop M2O: posts by author.org.country
       const byAuthorCountry = await request(server.app).get(
-        `/posts?filter=${encodeURIComponent(JSON.stringify({ author: { org: { country: { _eq: 'SE' } } } }))}&sort=id`,
+        `/posts?filter=${encodeURIComponent(JSON.stringify({ author: { org: { country: { _equals: 'SE' } } } }))}&sort=id`,
       );
       expect(byAuthorCountry.status).toBe(200);
       expect((byAuthorCountry.body as ListResponse).data.map((p) => p.id)).toEqual([
@@ -851,7 +868,7 @@ describe('REST API, Query Engine, Cursors, Aggregates & Batch Integration Suite'
 
       // O2M: authors with at least one published post (Grace Hopper has none)
       const authorsWithPublished = await request(server.app).get(
-        `/authors?filter=${encodeURIComponent(JSON.stringify({ posts: { status: { _eq: 'published' } } }))}&sort=id`,
+        `/authors?filter=${encodeURIComponent(JSON.stringify({ posts: { status: { _equals: 'published' } } }))}&sort=id`,
       );
       expect(authorsWithPublished.status).toBe(200);
       expect((authorsWithPublished.body as ListResponse).data.map((a) => a.name)).toEqual(
@@ -860,7 +877,7 @@ describe('REST API, Query Engine, Cursors, Aggregates & Batch Integration Suite'
 
       // M2M: posts tagged with 'featured'
       const featuredPosts = await request(server.app).get(
-        `/posts?filter=${encodeURIComponent(JSON.stringify({ tags: { slug: { _eq: 'featured' } } }))}&sort=id`,
+        `/posts?filter=${encodeURIComponent(JSON.stringify({ tags: { slug: { _equals: 'featured' } } }))}&sort=id`,
       );
       expect(featuredPosts.status).toBe(200);
       expect((featuredPosts.body as ListResponse).data.map((p) => p.id)).toEqual([
@@ -871,7 +888,7 @@ describe('REST API, Query Engine, Cursors, Aggregates & Batch Integration Suite'
 
     it('safely parameterizes SQL injection payloads returning 0 rows and leaving tables intact', async () => {
       const injectionFilter = {
-        title: { _eq: "' OR 1=1; DROP TABLE posts; --" },
+        title: { _equals: "' OR 1=1; DROP TABLE posts; --" },
       };
       const injectionRes = await request(server.app).get(
         `/posts?filter=${encodeURIComponent(JSON.stringify(injectionFilter))}`,
@@ -1021,7 +1038,7 @@ describe('REST API, Query Engine, Cursors, Aggregates & Batch Integration Suite'
 
       // Obtain an authentic server-signed cursor right at row 4,900
       const seedCursorRes = await request(server.app).get(
-        `/bulk_cursor_items?filter=${encodeURIComponent(JSON.stringify({ id: { _gte: '4900' } }))}&sort=sort_num,id&limit=1&meta=cursor`,
+        `/bulk_cursor_items?filter=${encodeURIComponent(JSON.stringify({ id: { _greater_than_or_equals: '4900' } }))}&sort=sort_num,id&limit=1&meta=cursor`,
       );
       expect(seedCursorRes.status).toBe(200);
       const deepCursor = (seedCursorRes.body as ListResponse).meta?.next_cursor;
@@ -1333,7 +1350,7 @@ describe('REST API, Query Engine, Cursors, Aggregates & Batch Integration Suite'
       expect(createdIds.size).toBe(20);
 
       const persistedComments = await request(server.app).get(
-        `/comments?filter=${encodeURIComponent(JSON.stringify({ post_id: { _eq: '2003' } }))}&limit=50`,
+        `/comments?filter=${encodeURIComponent(JSON.stringify({ post_id: { _equals: '2003' } }))}&limit=50`,
       );
       expect(persistedComments.status).toBe(200);
       // 1 seeded comment on post 2003 + 20 concurrent inserts = 21

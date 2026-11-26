@@ -2,6 +2,10 @@
 
 ## 2026-11-26
 
+### Filter Operator Naming
+
+- Standardized filter comparison operators to explicit full-word names (`_equals`, `_not_equals`, `_less_than`, `_less_than_or_equals`, `_greater_than`, `_greater_than_or_equals`, `_in`, `_not_in`, `_is_null`, `_is_not_null`, `_contains`, `_not_contains`, `_contains_insensitive`, `_starts_with`, `_ends_with`) across `@baas/filters`, `@baas/server`, OpenAPI schemas, policies, and documentation.
+
 ### Security & Production Cleanup Pass
 
 - Eliminated connection-pool re-entrancy deadlocks by propagating the active Kysely transaction executor through `AccessGate`, `PolicyProvider`, and nested query/filter compilers, and added `connectionTimeoutMillis` to `pg.Pool`.

@@ -788,7 +788,7 @@ describe('Filter Compiler & Query Executor', () => {
               action: 'read',
               // Note: `owner_id` is hidden from client `allowedFields`!
               fields: ['id', 'title', 'score', 'author_id', 'created_at'],
-              rowFilter: { owner_id: { _eq: '$CURRENT_USER' } },
+              rowFilter: { owner_id: { _equals: '$CURRENT_USER' } },
             },
           ];
         }
@@ -798,7 +798,7 @@ describe('Filter Compiler & Query Executor', () => {
               table: 'users',
               action: 'read',
               fields: ['id', 'name', 'country'],
-              rowFilter: { is_active: { _eq: true } },
+              rowFilter: { is_active: { _equals: true } },
             },
           ];
         }
@@ -818,7 +818,9 @@ describe('Filter Compiler & Query Executor', () => {
     });
 
     // 1. Policy rowFilter CAN filter on hidden `owner_id` when enforceFieldVisibility is false
-    const policyAst = defined(parseFilterInput({ owner_id: { _eq: '$CURRENT_USER' } }));
+    const policyAst = defined(
+      parseFilterInput({ owner_id: { _equals: '$CURRENT_USER' } }),
+    );
     const policyExpr = await compileFilterToSql(policyAst, postsTable, {
       schemaRegistry: registry,
       accessGate,
@@ -844,8 +846,8 @@ describe('Filter Compiler & Query Executor', () => {
     const clientAst = defined(
       parseFilterInput({
         _and: [
-          { title: { _icontains: '100%_real\\test' } },
-          { score: { _neq: 5 } },
+          { title: { _contains_insensitive: '100%_real\\test' } },
+          { score: { _not_equals: 5 } },
           { author: { name: { _starts_with: 'Ada' } } },
           { tags: { label: { _in: ['ts', 'sql'] } } },
         ],
@@ -1006,7 +1008,7 @@ describe('Filter Compiler & Query Executor', () => {
     ]);
   });
 
-  it('handles empty _in/_nin, null operators, $NOW, O2M subqueries, final-page null cursor, and request limits', async () => {
+  it('handles empty _in/_not_in, null operators, $NOW, O2M subqueries, final-page null cursor, and request limits', async () => {
     const compileDb = createCompileOnlyDb();
     const { registry, usersTable, postsTable } = buildBlogRegistry();
     const accessGate = createAccessGate({ bootstrapOpenAccess: true });
@@ -1016,12 +1018,12 @@ describe('Filter Compiler & Query Executor', () => {
       parseFilterInput({
         _and: [
           { score: { _in: [] } },
-          { title: { _nin: [] } },
-          { author_id: { _eq: null } },
-          { name: { _neq: null } },
-          { score: { _null: false } },
-          { name: { _nnull: false } },
-          { created_at: { _lte: '$NOW' } },
+          { title: { _not_in: [] } },
+          { author_id: { _equals: null } },
+          { name: { _not_equals: null } },
+          { score: { _is_null: false } },
+          { name: { _is_not_null: false } },
+          { created_at: { _less_than_or_equals: '$NOW' } },
         ],
       }),
     );
@@ -1066,7 +1068,7 @@ describe('Filter Compiler & Query Executor', () => {
         posts: {
           _sort: '-created_at',
           _limit: 5,
-          _filter: { score: { _gte: 10 } },
+          _filter: { score: { _greater_than_or_equals: 10 } },
         },
       },
       limit: 5,
@@ -1122,7 +1124,14 @@ describe('Filter Compiler & Query Executor', () => {
     const accessGate = createAccessGate({ bootstrapOpenAccess: true });
     const anonActor: RequestActor = { userId: null, isAdmin: false, roleIds: [] };
 
-    for (const op of ['_eq', '_neq', '_lt', '_lte', '_gt', '_gte'] as const) {
+    for (const op of [
+      '_equals',
+      '_not_equals',
+      '_less_than',
+      '_less_than_or_equals',
+      '_greater_than',
+      '_greater_than_or_equals',
+    ] as const) {
       const ast = defined(parseFilterInput({ owner_id: { [op]: '$CURRENT_USER' } }));
       const expr = await compileFilterToSql(ast, postsTable, {
         schemaRegistry: registry,
@@ -1181,7 +1190,9 @@ describe('Filter Compiler & Query Executor', () => {
       },
     });
 
-    const m2mFilterAst = defined(parseFilterInput({ tags: { label: { _eq: 'ts' } } }));
+    const m2mFilterAst = defined(
+      parseFilterInput({ tags: { label: { _equals: 'ts' } } }),
+    );
 
     // Client filter throws UNKNOWN_FIELD when junction table is denied
     await expect(
@@ -1234,7 +1245,7 @@ describe('Filter Compiler & Query Executor', () => {
                 table: 'post_tags',
                 action: 'read',
                 fields: '*',
-                rowFilter: { tag_id: { _gte: 10 } },
+                rowFilter: { tag_id: { _greater_than_or_equals: 10 } },
               },
             ];
           }
@@ -1294,13 +1305,13 @@ describe('Filter Compiler & Query Executor', () => {
                 table: 'posts',
                 action: 'read',
                 fields: ['id', 'title'],
-                rowFilter: { name: { _eq: 'published' } },
+                rowFilter: { name: { _equals: 'published' } },
               },
               {
                 table: 'posts',
                 action: 'read',
                 fields: ['id', 'title', 'owner_id'],
-                rowFilter: { author_id: { _eq: '$CURRENT_USER' } },
+                rowFilter: { author_id: { _equals: '$CURRENT_USER' } },
               },
             ];
           }

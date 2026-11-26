@@ -8,7 +8,7 @@ Backend-in-a-Box introspects your live Postgres schema at startup—tables, view
 
 - **Zero-install Postgres introspection:** Connects to any Postgres 14+ instance (`pg` + Kysely).
 - **Instant CRUD & relational reads:** CRUD on every table (read-only views). M2O, O2M, and M2M relations in a single query.
-- **Filter Engine:** Structured filter AST (`_and`, `_or`, `_not`, `_eq`, `_in`, `_icontains`, etc.), nested relation filters, and server-bound variables (`$CURRENT_USER`, `$NOW`).
+- **Filter Engine:** Structured filter AST (`_and`, `_or`, `_not`, `_equals`, `_in`, `_contains_insensitive`, etc.), nested relation filters, and server-bound variables (`$CURRENT_USER`, `$NOW`).
 - **Offset & signed cursor pagination:** Standard `limit`/`offset` or HMAC-SHA256 signed `after` cursors with deterministic primary-key tiebreakers and index-friendly bounds.
 - **Aggregates & grouping:** `count`, `sum`, `avg`, `min`, `max`, and `groupBy` across own columns or many-to-one relations.
 - **Transactional batch writes:** `POST /system/batch` runs multi-step creates, updates, and deletes in one transaction with `$ref` step output interpolation (`steps[0].id`).

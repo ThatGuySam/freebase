@@ -137,12 +137,12 @@ export interface TableSchema {
 Query parameters:
 
 - `fields`: comma-separated field & nested relation paths, e.g. `id,title,author.id,author.name,comments.id,comments.body` or `*` (all allowed scalar columns at current level).
-- `filter`: JSON string format, e.g. `{"_and":[{"published":{"_eq":true}},{"author":{"name":{"_icontains":"ada"}}}]}`.
+- `filter`: JSON string format, e.g. `{"_and":[{"published":{"_equals":true}},{"author":{"name":{"_contains_insensitive":"ada"}}}]}`.
 - `sort`: comma-separated fields, `-` prefix for `DESC`, e.g. `-created_at,id`.
 - `limit`: integer (`0..MAX_PAGE_LIMIT`, default `DEFAULT_PAGE_LIMIT`).
 - `offset`: integer (`>= 0`, mutually exclusive with `after`).
 - `after`: signed bookmark string returned in `meta.next_cursor`.
-- `deep`: JSON object for per-relation options, e.g. `{"comments":{"_sort":"-created_at","_limit":3,"_filter":{"approved":{"_eq":true}}}}`.
+- `deep`: JSON object for per-relation options, e.g. `{"comments":{"_sort":"-created_at","_limit":3,"_filter":{"approved":{"_equals":true}}}}`.
 - `meta`: comma-separated `total_count`, `cursor`.
 - `aggregate`: JSON object, e.g. `{"count":["*"],"sum":["views"],"avg":["score"]}` with optional `groupBy=status,author_id`.
 

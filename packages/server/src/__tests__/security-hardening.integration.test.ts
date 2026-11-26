@@ -556,7 +556,7 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
         });
       expect(bobOwnedRes.status).toBe(201);
 
-      // Attach policy to 'public' role with rowFilter: { owner_user_id: { _eq: '$CURRENT_USER' } }
+      // Attach policy to 'public' role with rowFilter: { owner_user_id: { _equals: '$CURRENT_USER' } }
       const publicRoleRes = await request(server.app)
         .post('/system/roles')
         .set('Authorization', `Bearer ${adminAccessToken}`)
@@ -576,7 +576,7 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
               table: 'projects',
               action: 'read',
               fields: ['id', 'name', 'title', 'owner_user_id'],
-              rowFilter: { owner_user_id: { _eq: '$CURRENT_USER' } },
+              rowFilter: { owner_user_id: { _equals: '$CURRENT_USER' } },
             },
           ],
         });
@@ -684,7 +684,7 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
               table: 'projects',
               action: 'update',
               fields: ['pinned'],
-              rowFilter: { status: { _eq: 'published' } },
+              rowFilter: { status: { _equals: 'published' } },
               checkFilter: null,
             },
           ],
@@ -702,8 +702,8 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
               table: 'projects',
               action: 'update',
               fields: ['title'],
-              rowFilter: { owner_user_id: { _eq: '$CURRENT_USER' } },
-              checkFilter: { status: { _eq: 'draft' } },
+              rowFilter: { owner_user_id: { _equals: '$CURRENT_USER' } },
+              checkFilter: { status: { _equals: 'draft' } },
             },
           ],
         });
@@ -720,7 +720,7 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
               table: 'projects',
               action: 'read',
               fields: ['id', 'title'],
-              rowFilter: { status: { _eq: 'published' } },
+              rowFilter: { status: { _equals: 'published' } },
             },
           ],
         });
@@ -737,7 +737,7 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
               table: 'projects',
               action: 'read',
               fields: ['id', 'title', 'internal_budget'],
-              rowFilter: { owner_user_id: { _eq: '$CURRENT_USER' } },
+              rowFilter: { owner_user_id: { _equals: '$CURRENT_USER' } },
             },
           ],
         });
@@ -942,7 +942,7 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
         .get('/projects')
         .query({
           filter: JSON.stringify({
-            tags: { name: { _eq: 'secret' } },
+            tags: { name: { _equals: 'secret' } },
           }),
         })
         .set('Authorization', `Bearer ${bobAccessToken}`);
@@ -993,7 +993,7 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
         .get('/projects')
         .query({
           filter: JSON.stringify({
-            tags: { name: { _eq: 'secret' } },
+            tags: { name: { _equals: 'secret' } },
           }),
         })
         .set('Authorization', `Bearer ${bobAccessToken}`);

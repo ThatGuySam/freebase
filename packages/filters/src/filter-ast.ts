@@ -4,37 +4,37 @@
  */
 
 export const COMPARISON_OPERATORS = new Set([
-  '_eq',
-  '_neq',
-  '_lt',
-  '_lte',
-  '_gt',
-  '_gte',
+  '_equals',
+  '_not_equals',
+  '_less_than',
+  '_less_than_or_equals',
+  '_greater_than',
+  '_greater_than_or_equals',
   '_in',
-  '_nin',
-  '_null',
-  '_nnull',
+  '_not_in',
+  '_is_null',
+  '_is_not_null',
   '_contains',
-  '_ncontains',
-  '_icontains',
+  '_not_contains',
+  '_contains_insensitive',
   '_starts_with',
   '_ends_with',
 ] as const);
 
 export type ComparisonOperator =
-  | '_eq'
-  | '_neq'
-  | '_lt'
-  | '_lte'
-  | '_gt'
-  | '_gte'
+  | '_equals'
+  | '_not_equals'
+  | '_less_than'
+  | '_less_than_or_equals'
+  | '_greater_than'
+  | '_greater_than_or_equals'
   | '_in'
-  | '_nin'
-  | '_null'
-  | '_nnull'
+  | '_not_in'
+  | '_is_null'
+  | '_is_not_null'
   | '_contains'
-  | '_ncontains'
-  | '_icontains'
+  | '_not_contains'
+  | '_contains_insensitive'
   | '_starts_with'
   | '_ends_with';
 
@@ -317,20 +317,20 @@ function validateOperatorOperand(
   value: unknown,
   path: string,
 ): void {
-  if (operator === '_in' || operator === '_nin') {
+  if (operator === '_in' || operator === '_not_in') {
     if (!Array.isArray(value)) {
       throw new FilterParseError(`${operator} requires an array value`, path);
     }
     if (value.length > MAX_IN_ARRAY_LENGTH) {
       throw new FilterParseError(
-        `_in/_nin array exceeds maximum length of ${MAX_IN_ARRAY_LENGTH}`,
+        `_in/_not_in array exceeds maximum length of ${MAX_IN_ARRAY_LENGTH}`,
         path,
       );
     }
     return;
   }
 
-  if (operator === '_null' || operator === '_nnull') {
+  if (operator === '_is_null' || operator === '_is_not_null') {
     if (typeof value !== 'boolean') {
       throw new FilterParseError(`${operator} requires a boolean value`, path);
     }
@@ -339,8 +339,8 @@ function validateOperatorOperand(
 
   if (
     operator === '_contains' ||
-    operator === '_ncontains' ||
-    operator === '_icontains' ||
+    operator === '_not_contains' ||
+    operator === '_contains_insensitive' ||
     operator === '_starts_with' ||
     operator === '_ends_with'
   ) {

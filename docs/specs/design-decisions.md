@@ -48,7 +48,7 @@ The bare minimum to release publicly and run for real.
 - **Write responses:** writes return the saved row.
 - **Default row limit:** `100` rows on lists, max `1000` per page (configurable via env).
 - **Relations:** many-to-one, one-to-many, many-to-many.
-- **Filters:** JSON filter format (`_and`, `_or`, `_not`, `_eq`, `_gt`, `_lt`, `_in`, `_icontains`, …) on every list request.
+- **Filters:** JSON filter format (`_and`, `_or`, `_not`, `_equals`, `_greater_than`, `_less_than`, `_in`, `_contains_insensitive`, …) on every list request.
 - **Nested filters:** filter on linked tables (e.g. posts by author name).
 - **Field selection:** choose which fields come back (`fields=id,title,author.name`).
 - **Nested reads:** follow relations in a single database query using nested JSON subqueries.
@@ -148,8 +148,8 @@ The bare minimum to release publicly and run for real.
 
 ### Filters
 
-- One JSON format everywhere: `_and`, `_or`, `_not`, `_eq`, `_neq`, `_lt`, `_lte`, `_gt`, `_gte`, `_in`, `_nin`, `_null`, `_nnull`, `_contains`, `_ncontains`, `_starts_with`, `_ends_with`, `_icontains`.
-- Nested relation filters (`{ "author": { "name": { "_eq": "Ada" } } }`) compile to parameterized `EXISTS` subqueries respecting target-table read policies.
+- One JSON format everywhere: `_and`, `_or`, `_not`, `_equals`, `_not_equals`, `_less_than`, `_less_than_or_equals`, `_greater_than`, `_greater_than_or_equals`, `_in`, `_not_in`, `_is_null`, `_is_not_null`, `_contains`, `_not_contains`, `_starts_with`, `_ends_with`, `_contains_insensitive`.
+- Nested relation filters (`{ "author": { "name": { "_equals": "Ada" } } }`) compile to parameterized `EXISTS` subqueries respecting target-table read policies.
 - Variables (`$CURRENT_USER`, `$NOW`) are resolved on the server and bound strictly as SQL parameters.
 
 ### Relations

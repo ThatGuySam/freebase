@@ -687,7 +687,7 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
               table: 'articles',
               action: 'read',
               fields: ['id', 'title', 'status', 'author_user_id'],
-              rowFilter: { status: { _eq: 'published' } },
+              rowFilter: { status: { _equals: 'published' } },
             },
           ],
         });
@@ -724,7 +724,7 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
               table: 'articles',
               action: 'read',
               fields: ['id', 'title', 'body', 'status', 'author_user_id'],
-              rowFilter: { author_user_id: { _eq: '$CURRENT_USER' } },
+              rowFilter: { author_user_id: { _equals: '$CURRENT_USER' } },
             },
           ],
         });
@@ -890,7 +890,7 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
               table: 'article_comments',
               action: 'read',
               fields: ['id', 'article_id', 'body'],
-              rowFilter: { is_public: { _eq: true } },
+              rowFilter: { is_public: { _equals: true } },
             },
           ],
         });
@@ -952,7 +952,7 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
         .query({
           filter: JSON.stringify({
             article_comments: {
-              body: { _icontains: 'top-secret-private-comment' },
+              body: { _contains_insensitive: 'top-secret-private-comment' },
             },
           }),
         })
@@ -967,7 +967,7 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
         .query({
           filter: JSON.stringify({
             article_comments: {
-              body: { _icontains: 'Visible public applause' },
+              body: { _contains_insensitive: 'Visible public applause' },
             },
           }),
         })
@@ -1024,11 +1024,11 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
               table: 'articles',
               action: 'create',
               fields: ['title', 'body', 'status', 'author_user_id'],
-              rowFilter: { author_user_id: { _eq: '$CURRENT_USER' } },
+              rowFilter: { author_user_id: { _equals: '$CURRENT_USER' } },
               checkFilter: {
                 _and: [
-                  { author_user_id: { _eq: '$CURRENT_USER' } },
-                  { status: { _eq: 'draft' } },
+                  { author_user_id: { _equals: '$CURRENT_USER' } },
+                  { status: { _equals: 'draft' } },
                 ],
               },
             },
@@ -1036,11 +1036,11 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
               table: 'articles',
               action: 'update',
               fields: ['title', 'body', 'status', 'author_user_id'],
-              rowFilter: { author_user_id: { _eq: '$CURRENT_USER' } },
+              rowFilter: { author_user_id: { _equals: '$CURRENT_USER' } },
               checkFilter: {
                 _and: [
-                  { author_user_id: { _eq: '$CURRENT_USER' } },
-                  { status: { _eq: 'draft' } },
+                  { author_user_id: { _equals: '$CURRENT_USER' } },
+                  { status: { _equals: 'draft' } },
                 ],
               },
             },

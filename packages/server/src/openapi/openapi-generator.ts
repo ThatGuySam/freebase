@@ -399,7 +399,8 @@ function buildCollectionQueryParameters(): Array<Record<string, unknown>> {
       name: 'filter',
       in: 'query',
       required: false,
-      description: 'JSON-encoded filter expression',
+      description:
+        'JSON-encoded filter expression (e.g. {"status":{"_equals":"published"}})',
       schema: { type: 'string' },
     },
     {

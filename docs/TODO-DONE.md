@@ -55,7 +55,7 @@
 > goal: Let clients filter, sort, join related tables in a single SQL query, paginate deeply at speed, and run aggregates.
 
 - [x] Write querying, relations & pagination spec (`docs/specs/rest-api-and-foundation.md`)
-- [x] Compile JSON filters (`_and`, `_or`, `_not`, `_eq`, `_in`, `_icontains`, etc.) and server variables (`$CURRENT_USER`, `$NOW`) strictly as SQL parameters
+- [x] Compile JSON filters (`_and`, `_or`, `_not`, `_equals`, `_in`, `_contains_insensitive`, etc.) and server variables (`$CURRENT_USER`, `$NOW`) strictly as SQL parameters
 - [x] Support nested filters across related tables (`posts` filtered by `author.name`)
 - [x] Detect many-to-one, one-to-many, and many-to-many (junction table) relations and fetch nested reads (`author.name`, `comments`) in one SQL query with per-link sort/limit and wide-table support (60+ columns via chunked `jsonb_build_object`)
 - [x] Support field selection (`fields=`) and multi-column sorting (`sort=`)
