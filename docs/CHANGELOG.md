@@ -2,39 +2,41 @@
 
 ## 2026-11-26
 
+### Plain-English Docs & Specs
+
+- Rewrote `README.md`, specs, changelog, and completed TODOs in plain whiteboard English — focused on user jobs, system-level pieces, and real-world tradeoffs.
+
 ### Filter Operator Naming
 
-- Standardized filter comparison operators to explicit full-word names (`_equals`, `_not_equals`, `_less_than`, `_less_than_or_equals`, `_greater_than`, `_greater_than_or_equals`, `_in`, `_not_in`, `_is_null`, `_is_not_null`, `_contains`, `_not_contains`, `_contains_insensitive`, `_starts_with`, `_ends_with`) across `@baas/filters`, `@baas/server`, OpenAPI schemas, policies, and documentation.
+- Switched all filter operators to clear, full-word names (`_equals`, `_not_equals`, `_less_than`, `_less_than_or_equals`, `_greater_than`, `_greater_than_or_equals`, `_in`, `_not_in`, `_is_null`, `_is_not_null`, `_contains`, `_not_contains`, `_contains_insensitive`, `_starts_with`, `_ends_with`) across the filter parser, server, live OpenAPI docs, policies, and specs.
 
-### Security & Production Cleanup Pass
+### Security & Production Hardening
 
-- Eliminated connection-pool re-entrancy deadlocks by propagating the active Kysely transaction executor through `AccessGate`, `PolicyProvider`, and nested query/filter compilers, and added `connectionTimeoutMillis` to `pg.Pool`.
-- Redacted write-only credentials (`system_users.password_hash`) from all read projections, nested relations, client filters/sorts/aggregates, write responses, plugin lifecycle events, and OpenAPI read schemas.
-- Enforced rule-scoped field permissions on multi-policy reads (`CASE WHEN` SQL masking) and writes (per-field `rowFilter` + `checkFilter` intersection) plus M2M junction table read permissions and `rowFilter` predicates.
-- Hardened `$CURRENT_USER` handling for anonymous callers (fail-closed `false` instead of `IS NULL`), canonical base64url cursor verification, logical AST depth (`32`) and `_in` array (`5000`) caps, production secret validation (`JWT_SECRET`, `CURSOR_SECRET`), PK syntax concealment (`404 NOT_FOUND` on malformed IDs), case-insensitive unique email indexing, and automatic `.env` loading in `cli.ts`.
-- Expanded real-Postgres automated test suite to **100 passing tests** across 9 test files.
+- **No pool deadlocks under load:** Shared the active database transaction across access checks and nested queries so heavy traffic never starves the connection pool.
+- **Strict secret stripping:** Blocked `password_hash` and write-only secrets from ever appearing in reads, linked records, filters, sorts, summaries, write responses, post-write hooks, or OpenAPI schemas.
+- **Tighter field and join-table permissions:** Scoped field access strictly to the rows each policy rule matches — on both reads and writes — and enforced read rules on join tables in many-to-many queries.
+- **Safer edge cases:** Anonymous requests fail closed on `$CURRENT_USER` filters; malformed IDs return `404` instead of leaking column types; production startup rejects weak default secrets (`JWT_SECRET`, `CURSOR_SECRET`); added safety caps on filter depth and `_in` list size; enforced case-insensitive unique user emails; auto-loaded `.env` on CLI startup.
+- **Test coverage:** Expanded real-Postgres test suite to **100 passing tests** across 9 test suites.
 
-### V1 Core Backend Complete (`@baas/server`, `@baas/filters`, `@baas/test-harness`)
+### V1 Core Backend Complete
 
-- **Server Foundation:** Built Express 5 request pipeline (`CORS → Auth → Request Logger → Access Gate → Query/Write Engine → Error Handler`), `GET /system/health`, structured error catalog & SQLSTATE mapping (`409` duplicate, `422` constraint/type validation, `504` timeout), and `ServerPlugin` hooks (`onServerStart`, `onSchemaRefresh`, `onAfterWrite`, `onServerStop`).
-- **Database & Schema Introspection:** Implemented `pg` + Kysely client with SSL/CA support, startup retries, graceful shutdown, PgBouncer-safe transaction-local `statement_timeout`, lossless `int8` string & ISO 8601 UTC date parsers, live table/view/PK/FK/enum introspection, M2O/O2M/M2M relation discovery, `MISSING_FK_INDEX` warnings, and `POST /system/schema/refresh`.
-- **Instant REST API (CRUD, Querying, Cursors, Aggregates, Batch & OpenAPI):**
-  - Dynamic CRUD routes at `/<table>` and `/system/<table>` (underscores preserved; internal tables concealed; views read-only).
-  - Parameterized filter compiler (`_and`, `_or`, `_not`, 15 comparison/null/LIKE ops, `$CURRENT_USER`, `$NOW`, nested M2O/O2M/M2M `EXISTS` subqueries).
-  - Single-SQL-query nested relation reads with per-link `deep` (`_sort`, `_limit`, `_filter`) and chunked `jsonb_build_object` supporting 60+ column wide tables.
-  - Offset/limit pagination, conditional `meta=total_count`, and HMAC-SHA256 signed keyset `after=` cursors with PK tiebreakers, mixed sort directions, null handling, and first-column index hints.
-  - Grouped aggregates (`count`, `sum`, `avg`, `min`, `max` + M2O `groupBy`), `POST /system/batch` all-or-nothing transactions with `$ref` step outputs, and live OpenAPI 3.1 spec at `GET /system/openapi.json`.
-- **Access Control, Auth, Email & Docker:**
-  - Bootstrapped `system_users`, `system_roles`, `system_policies`, `system_role_policies`, `system_user_roles`, `system_user_policies`, `system_sessions`, and `system_password_resets` with indexed FKs and first-admin bootstrap (`ADMIN_EMAIL` / `ADMIN_PASSWORD`).
-  - Live per-request allow-only additive policy evaluation (field allowlists, row filters, after-save `checkFilter` rollback, write-only field redaction, and `404` indistinguishability).
-  - Pluggable sign-in (`scrypt` password hashing), HS256 JWTs holding only `sub` (`userId`), DB refresh session rotation & logout, single-use password reset tokens with email delivery (`smtp`, `webhook`, `log`), and verified multi-stage Alpine `Dockerfile`.
-- **Integration Suite:** 83 automated tests passing against real Postgres 14 and Postgres 16 containers.
+- **Server foundation:** Built request pipeline (CORS → sign-in → request log → access check → query/write → clean error JSON), `/system/health`, friendly database constraint errors (`409` duplicate, `422` invalid data, `504` timeout), and post-write hooks for future features.
+- **Database & live schema discovery:** Connected to Postgres 14+ with SSL, startup retries, pooler-safe request timeouts, string-formatted 64-bit IDs, automatic table/view/key/relation discovery, missing foreign-key index warnings, and live reload via `POST /system/schema/refresh`.
+- **Instant REST API:**
+  - Dynamic CRUD routes at `/:table` and `/system/:table` (views read-only; internal tables hidden).
+  - Parameterized JSON filtering across columns, linked tables, and server values (`$CURRENT_USER`, `$NOW`).
+  - Single-query related reads (parent, child, and join tables) with per-link sort, filter, and limit — tested on wide 60+ column tables.
+  - `offset`/`limit` paging, optional `meta=total_count`, and tamper-proof `after=` bookmarks for fast deep paging.
+  - Math summaries (`count`, `sum`, `avg`, `min`, `max` + `groupBy`), all-or-nothing `POST /system/batch` writes with `$ref` step references, and live OpenAPI 3.1 docs at `GET /system/openapi.json`.
+- **Access control, sign-in & Docker:**
+  - `system_*` tables for users, roles, and policies, plus automatic first-admin creation from `ADMIN_EMAIL` / `ADMIN_PASSWORD`.
+  - Live per-request allow-only permissions (field allowlists, row filters, after-save checks with rollback, and `404` privacy on unauthorized rows).
+  - Email + password login, 15-minute access tokens, revocable DB refresh sessions, password reset emails (`smtp`, `webhook`, `log`), and multi-stage Alpine `Dockerfile`.
 
 ## 2026-11-25
 
-### Project & Specifications
+### Project Setup & Initial Specs
 
-- Added Apache-2.0 `LICENSE` and converted the master design document into `docs/specs/design-decisions.md`.
-- Resolved login milestone conflict by deferring magic links to Future Milestones.
-- Authored workspace layout (`README.md`) and technical specifications in `docs/specs/rest-api-and-foundation.md` and `docs/specs/access-and-platform.md`.
-- Scaffolded `pnpm` monorepo with strict TypeScript, ESLint, Prettier, Vitest, GitHub Actions CI matrix (Postgres 14 + 17), `@baas/filters`, and `@baas/test-harness`.
+- Added Apache-2.0 `LICENSE` and captured core architecture rules in `docs/specs/design-decisions.md` (deferring magic links to Future Milestones).
+- Wrote initial `README.md` and feature specs (`rest-api-and-foundation.md`, `access-and-platform.md`).
+- Set up `pnpm` workspace, strict TypeScript, linting, formatting, GitHub Actions CI (Postgres 14 + 17), filter package, and real-Postgres test runner.

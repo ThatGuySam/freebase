@@ -1,152 +1,125 @@
-# Foundation, Database & Instant REST API Specification
+# Foundation, Database & Instant REST API Spec
 
-> Status: Current Implementation (✅ V1 Core) · Reference: `docs/specs/design-decisions.md`
+> Status: Current Implementation (✅ Built) · Architecture overview: [`design-decisions.md`](design-decisions.md)
 
-## 1. Request Pipeline & Plugin Hooks
+## 1. Request Path & Extension Hooks
 
-Every HTTP request flows through one deterministic pipeline in `@baas/server`:
+> **Job:** Give every HTTP call the same predictable safety checks, timeouts, and error format before touching Postgres.
 
-1. **Request ID & Logger (`requestLogger`):** records `method`, `route`, `status`, `durationMs`, `requestId`, and `userId`. Never logs tokens, passwords, or raw SQL parameters.
-2. **CORS (`corsMiddleware`):** configured via `CORS_ORIGINS` (`*` or comma-separated origins).
-3. **Auth (`authenticateRequest`):** resolves `RequestActor` (user ID, roles, or anonymous/admin bootstrap context).
-4. **Access Gate (`AccessGate`):** EVERY table or `/system/*` data operation calls `accessGate.authorize(...)` before touching the query or write engine. No route bypasses this layer.
-5. **Query / Write Engine:** executes parameterized SQL via Kysely under a per-request timeout (`QUERY_TIMEOUT_MS`, default `10000` ms).
-6. **Plugin Hooks (`ServerPlugin`):** `onAfterWrite` hook receives committed write events so realtime, workflows, and file storage attach cleanly without modifying core CRUD logic.
-7. **Error Boundary (`errorHandler`):** maps `AppError` and Postgres `DatabaseError` codes into a single JSON response shape.
+1. **Request logging:** Records method, route, status, duration, request ID, and user ID. Never logs tokens, passwords, or query values.
+2. **Browser access (CORS):** Controlled by `CORS_ORIGINS` (`*` or comma-separated allowed origins).
+3. **Sign-in check:** Identifies who is calling (logged-in user, admin, or anonymous visitor).
+4. **Access gate:** Checks table, action, field, and row rules before any query or write runs. Zero bypass routes.
+5. **Query or write engine:** Runs parameterized SQL under a per-request timeout (`QUERY_TIMEOUT_MS`, default `10s`).
+6. **Post-write hooks:** Fires after a write commits so future pieces (realtime, workflows, storage) can react without changing core CRUD logic.
+7. **Error handler:** Turns server and database errors into one clean JSON response shape.
 
-### Core Interfaces
+### Error Response Shape
+
+Every failed request returns the same JSON envelope:
 
 ```typescript
-export interface RequestActor {
-  userId: string | null;
-  isAdmin: boolean;
-  roleIds: string[];
-}
-
-export interface AccessDecision {
-  allowed: boolean;
-  allowedFields: ReadonlySet<string> | '*';
-  rowFilter: FilterNode | null;
-  checkFilter: FilterNode | null;
-}
-
 export interface ApiErrorResponse {
   error: {
-    code: ErrorCode;
+    code: string;
     message: string;
     details?: Record<string, unknown>;
   };
 }
 ```
 
-### Error Code Catalog
+### Error Codes
 
-| HTTP  | Code                   | Meaning                                                                                                                    |
-| ----- | ---------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| `400` | `BAD_REQUEST`          | Malformed query param, invalid JSON, or invalid batch reference                                                            |
-| `400` | `UNKNOWN_FIELD`        | Column or relation name does not exist on the target table                                                                 |
-| `400` | `INVALID_FILTER`       | Unsupported filter operator or malformed filter tree                                                                       |
-| `400` | `INVALID_CURSOR`       | Tampered, expired, or mismatched `after` bookmark                                                                          |
-| `400` | `LIMIT_EXCEEDED`       | Nesting depth, field count, or page size exceeds server cap                                                                |
-| `401` | `UNAUTHORIZED`         | Invalid or expired credentials                                                                                             |
-| `403` | `READ_ONLY_VIEW`       | Write attempted against a Postgres view                                                                                    |
-| `403` | `RESERVED_TABLE`       | Attempt to create or mutate reserved `system_` table illegally                                                             |
-| `404` | `NOT_FOUND`            | Table or record does not exist OR caller lacks permission                                                                  |
-| `409` | `CONFLICT`             | Unique constraint violation (`23505`)                                                                                      |
-| `422` | `VALIDATION_ERROR`     | Foreign key (`23503`), not-null (`23502`), check (`23514`), invalid text representation (`22P02`), or policy check failure |
-| `503` | `DATABASE_UNAVAILABLE` | Database unreachable or health check failed                                                                                |
-| `504` | `QUERY_TIMEOUT`        | Statement exceeded `QUERY_TIMEOUT_MS` (`57014`)                                                                            |
-| `500` | `INTERNAL_ERROR`       | Unexpected server failure                                                                                                  |
-
----
-
-## 2. Database Connection & Schema Introspection
-
-### Environment Configuration
-
-| Variable                   | Default                                  | Description                                                                                       |
-| -------------------------- | ---------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `PORT`                     | `3000`                                   | HTTP server port                                                                                  |
-| `DATABASE_URL`             | _(required)_                             | Postgres 14+ connection string                                                                    |
-| `DATABASE_SSL`             | `false`                                  | Enable TLS (`true` / `false`)                                                                     |
-| `DATABASE_SSL_CA`          | _(optional)_                             | PEM-encoded CA cert or path                                                                       |
-| `DATABASE_POOL_MAX`        | `20`                                     | Max connections in `pg.Pool`                                                                      |
-| `DATABASE_IDLE_TIMEOUT_MS` | `30000`                                  | Pool idle client timeout                                                                          |
-| `DATABASE_SCHEMA`          | `public`                                 | Target Postgres schema                                                                            |
-| `QUERY_TIMEOUT_MS`         | `10000`                                  | Per-request SQL timeout                                                                           |
-| `STARTUP_MAX_RETRIES`      | `5`                                      | Startup DB connection retries                                                                     |
-| `STARTUP_RETRY_DELAY_MS`   | `500`                                    | Initial retry delay (exponential backoff)                                                         |
-| `CURSOR_SECRET`            | `dev-cursor-secret-change-in-production` | HMAC secret used to sign `after` bookmarks (explicit strong secret required in `production`)      |
-| `JWT_SECRET`               | `dev-jwt-secret-change-in-production`    | HS256 secret used to sign JWT access tokens (explicit strong secret required in `production`)     |
-| `DEFAULT_PAGE_LIMIT`       | `100`                                    | Default `limit` on list requests                                                                  |
-| `MAX_PAGE_LIMIT`           | `1000`                                   | Maximum `limit` on list requests                                                                  |
-| `MAX_NESTING_DEPTH`        | `5`                                      | Max relation depth in `fields` or `filter`                                                        |
-| `MAX_FIELDS_PER_REQUEST`   | `100`                                    | Max total selected fields across query                                                            |
-| `CORS_ORIGINS`             | `*`                                      | Allowed CORS origins                                                                              |
-| `BOOTSTRAP_OPEN_ACCESS`    | `false`                                  | Allow-only access enforced by default (`true` opens table routes when `system_policies` disabled) |
-
-### Type Serialization Rules
-
-- `pg` type parsers configured cleanly so:
-  - `int8` (OID `20`) and `int8[]` → serialized as `string` so JavaScript clients never lose 64-bit integer precision.
-  - `timestamptz` (OID `1184`) and `timestamp` (OID `1114`) → ISO 8601 UTC string (`YYYY-MM-DDTHH:mm:ss.sssZ`).
-  - `json` / `jsonb` → passed through as structured JSON.
-  - User-defined Postgres `ENUM` → string.
-  - PostGIS `geometry` / `geography` or `point` → GeoJSON / text representation.
-  - Unknown Postgres types → string fallback.
-
-### Introspected Schema Model
-
-```typescript
-export interface SchemaRegistry {
-  schemaName: string;
-  tables: ReadonlyMap<string, TableSchema>;
-  warnings: SchemaWarning[];
-  refreshedAt: string;
-}
-
-export interface TableSchema {
-  name: string;
-  routePath: string; // e.g. "/posts" or "/system/users"
-  isSystem: boolean;
-  isView: boolean;
-  isInternal: boolean; // system_sessions, system_jobs -> never routed
-  primaryKey: string[];
-  columns: ReadonlyMap<string, ColumnSchema>;
-  relations: ReadonlyMap<string, RelationSchema>;
-}
-```
-
-### Relation Naming Rules
-
-1. **Many-to-one (M2O):**
-   - For FK column `author_id` referencing `users(id)`: exposes virtual relation field `author` (stripping `_id` when unambiguous, or `<table>_<column>` on collision) while keeping raw scalar `author_id`.
-2. **One-to-many (O2M):**
-   - On `users`, reverse of `posts.author_id` exposes `posts` (or `posts_by_author_id` if multiple FKs from `posts` point to `users`).
-3. **Many-to-many (M2M):**
-   - A table with two FKs connecting `posts` and `tags` (e.g. `post_tags`) exposes `tags` on `posts` and `posts` on `tags` (in addition to direct O2M access to `post_tags`).
-4. **Missing Index Warning:**
-   - Every FK column list is checked against `pg_index` leading columns; if unindexed, a `MISSING_FK_INDEX` warning is recorded and logged.
+| HTTP  | Code                   | When Callers See It                                                                                |
+| ----- | ---------------------- | -------------------------------------------------------------------------------------------------- |
+| `400` | `BAD_REQUEST`          | Malformed query parameter, broken JSON body, or invalid batch `$ref`                               |
+| `400` | `UNKNOWN_FIELD`        | Column or relation name does not exist on the table                                                |
+| `400` | `INVALID_FILTER`       | Unknown filter operator or invalid filter structure                                                |
+| `400` | `INVALID_CURSOR`       | Tampered, malformed, or sort-mismatched `after` bookmark                                           |
+| `400` | `LIMIT_EXCEEDED`       | Request exceeds max page size, nesting depth, or field count                                       |
+| `401` | `UNAUTHORIZED`         | Missing, invalid, or expired sign-in token                                                         |
+| `403` | `READ_ONLY_VIEW`       | Attempted write against a read-only database view                                                  |
+| `403` | `RESERVED_TABLE`       | Illegal attempt to create or alter a reserved `system_` table                                      |
+| `404` | `NOT_FOUND`            | Table or row does not exist — or caller is not allowed to see it                                   |
+| `409` | `CONFLICT`             | Duplicate value violates a unique constraint                                                       |
+| `422` | `VALIDATION_ERROR`     | Missing required value, broken foreign key/check rule, bad type, or failed after-save policy check |
+| `503` | `DATABASE_UNAVAILABLE` | Postgres unreachable or health check failed                                                        |
+| `504` | `QUERY_TIMEOUT`        | Request took longer than `QUERY_TIMEOUT_MS`                                                        |
+| `500` | `INTERNAL_ERROR`       | Unexpected server error                                                                            |
 
 ---
 
-## 3. Instant REST API Endpoints
+## 2. Database Connection & Schema Discovery
 
-### List Records: `GET /:table` (or `GET /system/:table`)
+> **Job:** Connect to any Postgres 14+ database and learn its tables, views, keys, and relationships automatically.
+
+### Runtime Settings
+
+| Variable                   | Default                            | Job                                                                           |
+| -------------------------- | ---------------------------------- | ----------------------------------------------------------------------------- |
+| `PORT`                     | `3000`                             | HTTP port                                                                     |
+| `DATABASE_URL`             | _(required)_                       | Postgres 14+ connection URL                                                   |
+| `DATABASE_SSL`             | `false`                            | Turn on TLS for database connections                                          |
+| `DATABASE_SSL_CA`          | _(optional)_                       | Custom CA cert text or file path                                              |
+| `DATABASE_POOL_MAX`        | `20`                               | Max open connections in pool                                                  |
+| `DATABASE_IDLE_TIMEOUT_MS` | `30000`                            | Close idle connections after this time (ms)                                   |
+| `DATABASE_SCHEMA`          | `public`                           | Target Postgres schema                                                        |
+| `QUERY_TIMEOUT_MS`         | `10000`                            | Max runtime per request query (ms)                                            |
+| `STARTUP_MAX_RETRIES`      | `5`                                | Connection retries on boot before failing                                     |
+| `STARTUP_RETRY_DELAY_MS`   | `500`                              | Starting backoff delay between boot retries (ms)                              |
+| `CURSOR_SECRET`            | _(dev fallback; required in prod)_ | Signs `after` bookmarks so callers cannot tamper with them                    |
+| `JWT_SECRET`               | _(dev fallback; required in prod)_ | Signs short-lived access tokens                                               |
+| `DEFAULT_PAGE_LIMIT`       | `100`                              | Default row count when `limit` is omitted                                     |
+| `MAX_PAGE_LIMIT`           | `1000`                             | Hard ceiling on `limit`                                                       |
+| `MAX_NESTING_DEPTH`        | `5`                                | Max relation hops in `fields` or `filter`                                     |
+| `MAX_FIELDS_PER_REQUEST`   | `100`                              | Max total columns selected in one call                                        |
+| `CORS_ORIGINS`             | `*`                                | Allowed browser origins                                                       |
+| `BOOTSTRAP_OPEN_ACCESS`    | `false`                            | Keep `false` in prod; `true` opens tables during local setup without policies |
+
+### Safe Value Formatting
+
+- **Large 64-bit integers (`bigint`):** Returned as strings so JavaScript clients never round IDs.
+- **Timestamps:** Returned as UTC ISO 8601 strings (`YYYY-MM-DDTHH:mm:ss.sssZ`).
+- **JSON columns:** Passed straight through as structured JSON.
+- **Enums, spatial types, and custom types:** Returned safely as strings or GeoJSON/text.
+
+### What Schema Discovery Tracks
+
+For every table and view in the target schema, startup discovery builds an in-memory map of:
+
+- **Route & visibility:** User table (`/posts`), exposed system table (`/system/users`), or hidden internal table (`system_sessions`).
+- **Write safety:** Regular table (read/write) vs database view (read-only).
+- **Keys & columns:** Primary keys, column types, nullability, and defaults.
+- **Links & warnings:** Outgoing and incoming foreign keys, join tables, and unindexed foreign keys.
+
+### How Table Links Are Named
+
+- **Parent link (many-to-one):** Foreign key `author_id` → `users(id)` adds relation field `author` (keeps `author_id` too; falls back to `<table>_<column>` if names collide).
+- **Child list (one-to-many):** Reverse of `posts.author_id` adds `posts` on `users` (or `posts_by_author_id` if `posts` points to `users` twice).
+- **Join table (many-to-many):** A join table connecting `posts` and `tags` (like `post_tags`) adds `tags` on `posts` and `posts` on `tags`.
+- **Missing index warning:** Logs a warning at startup/refresh if a foreign key column has no matching index, catching slow joins early.
+
+---
+
+## 3. HTTP Endpoints
+
+### List Rows or Summarize: `GET /:table` (or `GET /system/:table`)
+
+> **Job:** Fetch filtered, sorted, paged rows — including linked records or grouped totals — in one call.
 
 Query parameters:
 
-- `fields`: comma-separated field & nested relation paths, e.g. `id,title,author.id,author.name,comments.id,comments.body` or `*` (all allowed scalar columns at current level).
-- `filter`: JSON string format, e.g. `{"_and":[{"published":{"_equals":true}},{"author":{"name":{"_contains_insensitive":"ada"}}}]}`.
-- `sort`: comma-separated fields, `-` prefix for `DESC`, e.g. `-created_at,id`.
-- `limit`: integer (`0..MAX_PAGE_LIMIT`, default `DEFAULT_PAGE_LIMIT`).
-- `offset`: integer (`>= 0`, mutually exclusive with `after`).
-- `after`: signed bookmark string returned in `meta.next_cursor`.
-- `deep`: JSON object for per-relation options, e.g. `{"comments":{"_sort":"-created_at","_limit":3,"_filter":{"approved":{"_equals":true}}}}`.
-- `meta`: comma-separated `total_count`, `cursor`.
-- `aggregate`: JSON object, e.g. `{"count":["*"],"sum":["views"],"avg":["score"]}` with optional `groupBy=status,author_id`.
+- `fields` — columns and linked paths to return, e.g. `id,title,author.name,comments.body` or `*` (all allowed columns on the current table).
+- `filter` — JSON filter object, e.g. `{"_and":[{"published":{"_equals":true}},{"author":{"name":{"_contains_insensitive":"ada"}}}]}`.
+- `sort` — comma-separated columns, `-` prefix for descending, e.g. `-created_at,id`.
+- `limit` — rows per page (`0..MAX_PAGE_LIMIT`, defaults to `DEFAULT_PAGE_LIMIT`).
+- `offset` — rows to skip (cannot combine with `after`).
+- `after` — signed bookmark from `meta.next_cursor` for fast deep paging.
+- `deep` — per-relation sort, limit, or filter, e.g. `{"comments":{"_sort":"-created_at","_limit":3,"_filter":{"approved":{"_equals":true}}}}`.
+- `meta` — comma-separated extras: `total_count`, `cursor`.
+- `aggregate` — math summaries (`count`, `sum`, `avg`, `min`, `max`), e.g. `{"count":["*"],"sum":["views"]}`, with optional `groupBy=status,author_id`.
 
-Response shape:
+Response:
 
 ```json
 {
@@ -158,28 +131,28 @@ Response shape:
 }
 ```
 
-### Read Single Record: `GET /:table/:id`
+### Read One Row: `GET /:table/:id`
 
 - Supports `fields` and `deep`.
 - Returns `{ "data": { ... } }` or `404 NOT_FOUND`.
 
-### Create Record: `POST /:table`
+### Create a Row: `POST /:table`
 
 - Body: JSON object of column values.
-- Validates columns, enforces create access + after-save check inside a transaction, returns `201` `{ "data": savedRow }`.
+- Checks allowed fields and after-save rules inside a transaction. Returns `201` `{ "data": savedRow }`.
 
-### Update Record: `PATCH /:table/:id`
+### Update a Row: `PATCH /:table/:id`
 
-- Body: partial JSON object of column values.
-- Enforces row filter + allowed fields + after-save check inside a transaction, returns `200` `{ "data": savedRow }` or `404 NOT_FOUND`.
+- Body: JSON object of changed columns.
+- Checks row access, allowed fields, and after-save rules inside a transaction. Returns `200` `{ "data": savedRow }` or `404 NOT_FOUND`.
 
-### Delete Record: `DELETE /:table/:id`
+### Delete a Row: `DELETE /:table/:id`
 
-- Enforces row filter inside a transaction, returns `200` `{ "data": deletedRow }` or `404 NOT_FOUND`.
+- Checks row access inside a transaction. Returns `200` `{ "data": deletedRow }` or `404 NOT_FOUND`.
 
-### Batch Writes: `POST /system/batch`
+### Multi-Step Batch Write: `POST /system/batch`
 
-- Body:
+> **Job:** Save several linked creates, updates, and deletes together — if any step fails, nothing is saved.
 
 ```json
 {
@@ -194,13 +167,20 @@ Response shape:
 }
 ```
 
-- Runs all operations sequentially inside **one Postgres transaction** reusing `executeWrite`.
-- Any failure rolls back the entire transaction and includes `details.stepIndex` and `details.table` in the error payload.
+- Every step runs through the exact same validation and permission rules as a single write.
+- On failure, rolls back the whole batch and reports `details.stepIndex` and `details.table`.
 
-### Schema Refresh: `POST /system/schema/refresh`
+### Reload Live Schema: `POST /system/schema/refresh`
 
-- Re-runs Postgres introspection, atomically swaps the in-memory `SchemaRegistry` and cached OpenAPI document, and returns table count + warnings.
+- Re-reads Postgres tables, views, keys, and links, swaps in the updated schema and OpenAPI spec with zero downtime, and returns table count + index warnings.
 
-### OpenAPI Spec: `GET /system/openapi.json`
+### Live API Docs: `GET /system/openapi.json`
 
-- Returns OpenAPI 3.1 JSON describing all currently exposed user and `/system/*` tables, column schemas, query parameters, batch endpoint, and health endpoint.
+- Returns an up-to-date OpenAPI 3.1 document covering all exposed tables, query options, batching, and health routes.
+
+---
+
+## Planned Next
+
+- Many-to-any polymorphic links
+- Nested create/update payloads compiled into transactional batches
