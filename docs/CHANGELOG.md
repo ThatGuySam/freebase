@@ -1,8 +1,27 @@
 # Changelog
 
+## 2026-11-26
+
+### V1 Core Backend Complete (`@baas/server`, `@baas/filters`, `@baas/test-harness`)
+
+- **Server Foundation:** Built Express 5 request pipeline (`CORS → Auth → Request Logger → Access Gate → Query/Write Engine → Error Handler`), `GET /system/health`, structured error catalog & SQLSTATE mapping (`409` duplicate, `422` constraint/type validation, `504` timeout), and `ServerPlugin` hooks (`onServerStart`, `onSchemaRefresh`, `onAfterWrite`, `onServerStop`).
+- **Database & Schema Introspection:** Implemented `pg` + Kysely client with SSL/CA support, startup retries, graceful shutdown, PgBouncer-safe transaction-local `statement_timeout`, lossless `int8` string & ISO 8601 UTC date parsers, live table/view/PK/FK/enum introspection, M2O/O2M/M2M relation discovery, `MISSING_FK_INDEX` warnings, and `POST /system/schema/refresh`.
+- **Instant REST API (CRUD, Querying, Cursors, Aggregates, Batch & OpenAPI):**
+  - Dynamic CRUD routes at `/<table>` and `/system/<table>` (underscores preserved; internal tables concealed; views read-only).
+  - Parameterized filter compiler (`_and`, `_or`, `_not`, 15 comparison/null/LIKE ops, `$CURRENT_USER`, `$NOW`, nested M2O/O2M/M2M `EXISTS` subqueries).
+  - Single-SQL-query nested relation reads with per-link `deep` (`_sort`, `_limit`, `_filter`) and chunked `jsonb_build_object` supporting 60+ column wide tables.
+  - Offset/limit pagination, conditional `meta=total_count`, and HMAC-SHA256 signed keyset `after=` cursors with PK tiebreakers, mixed sort directions, null handling, and first-column index hints.
+  - Grouped aggregates (`count`, `sum`, `avg`, `min`, `max` + M2O `groupBy`), `POST /system/batch` all-or-nothing transactions with `$ref` step outputs, and live OpenAPI 3.1 spec at `GET /system/openapi.json`.
+- **Access Control, Auth, Email & Docker:**
+  - Bootstrapped `system_users`, `system_roles`, `system_policies`, `system_role_policies`, `system_user_roles`, `system_user_policies`, `system_sessions`, and `system_password_resets` with indexed FKs and first-admin bootstrap (`ADMIN_EMAIL` / `ADMIN_PASSWORD`).
+  - Live per-request allow-only additive policy evaluation (field allowlists, row filters, after-save `checkFilter` rollback, write-only field redaction, and `404` indistinguishability).
+  - Pluggable sign-in (`scrypt` password hashing), HS256 JWTs holding only `sub` (`userId`), DB refresh session rotation & logout, single-use password reset tokens with email delivery (`smtp`, `webhook`, `log`), and verified multi-stage Alpine `Dockerfile`.
+- **Integration Suite:** 83 automated tests passing against real Postgres 14 and Postgres 16 containers.
+
 ## 2026-11-25
 
 ### Project & Specifications
+
 - Added Apache-2.0 `LICENSE` and converted the master design document into `docs/specs/design-decisions.md`.
 - Resolved login milestone conflict by deferring magic links to Future Milestones.
 - Authored technical specifications in `docs/specs/repo-layout.md`, `docs/specs/rest-api-and-foundation.md`, and `docs/specs/access-and-platform.md`.
