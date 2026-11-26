@@ -30,8 +30,11 @@ describe('password-hash (scrypt)', () => {
   it('safely returns false on malformed or tampered stored hashes', async () => {
     const valid = await hashPassword('hunter22');
     const [prefix, saltHex, derivedHex] = valid.split('$');
+    if (!prefix || !saltHex || !derivedHex) {
+      throw new Error('Expected 3-segment scrypt hash');
+    }
     const flippedLastChar =
-      derivedHex!.slice(0, -1) + (derivedHex!.endsWith('0') ? '1' : '0');
+      derivedHex.slice(0, -1) + (derivedHex.endsWith('0') ? '1' : '0');
     const tampered = `${prefix}$${saltHex}$${flippedLastChar}`;
 
     await expect(verifyPassword('hunter22', tampered)).resolves.toBe(false);
@@ -54,12 +57,16 @@ describe('jwt (RFC 7519 HS256)', () => {
 
     const segments = token.split('.');
     expect(segments).toHaveLength(3);
+    const [headerB64, payloadB64] = segments;
+    if (!headerB64 || !payloadB64) {
+      throw new Error('Expected JWT header and payload segments');
+    }
 
     const decodedHeader = JSON.parse(
-      Buffer.from(segments[0]!, 'base64url').toString('utf8'),
+      Buffer.from(headerB64, 'base64url').toString('utf8'),
     ) as Record<string, unknown>;
     const decodedPayload = JSON.parse(
-      Buffer.from(segments[1]!, 'base64url').toString('utf8'),
+      Buffer.from(payloadB64, 'base64url').toString('utf8'),
     ) as Record<string, unknown>;
 
     expect(decodedHeader).toEqual({ alg: 'HS256', typ: 'JWT' });
@@ -83,12 +90,18 @@ describe('jwt (RFC 7519 HS256)', () => {
     const token = signAccessToken(userId, secret, 900, now);
 
     expect(() => verifyAccessToken(token, secret, now + 900)).toThrowError(AppError);
-    expect(() => verifyAccessToken(token, secret, now + 901)).toThrow(
-      expect.objectContaining({
-        code: 'UNAUTHORIZED',
-        status: 401,
-      }),
-    );
+
+    let expiredErr: unknown;
+    try {
+      verifyAccessToken(token, secret, now + 901);
+    } catch (err) {
+      expiredErr = err;
+    }
+    expect(expiredErr).toBeInstanceOf(AppError);
+    expect(expiredErr).toMatchObject({
+      code: 'UNAUTHORIZED',
+      status: 401,
+    });
   });
 
   it('rejects tampered payloads, wrong secrets, alg=none attacks, and malformed tokens', () => {

@@ -379,7 +379,12 @@ describe('generateOpenApiDocument', () => {
       }
     ).schemas;
 
-    const postsProps = schemas.PostsRow!.properties;
+    const postsRow = schemas.PostsRow;
+    expect(postsRow).toBeDefined();
+    if (!postsRow) {
+      throw new Error('Expected PostsRow schema');
+    }
+    const postsProps = postsRow.properties;
 
     // int8 / bigint serialized as string with explicit description
     expect(postsProps.id).toMatchObject({

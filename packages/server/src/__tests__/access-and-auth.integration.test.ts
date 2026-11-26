@@ -4,6 +4,66 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { startTestPostgres, type TestPostgresInstance } from '@baas/test-harness';
 import { createBaasServer, hashPassword, type BaasServerInstance } from '../index.js';
 
+interface ApiItemResponse<T = Record<string, unknown>> {
+  data: T;
+}
+
+interface ApiListResponse<T = Record<string, unknown>> {
+  data: T[];
+  meta?: Record<string, unknown>;
+}
+
+interface ApiErrorResponse {
+  error: {
+    code: string;
+    message: string;
+    details?: unknown;
+  };
+}
+
+interface LoginPayload {
+  access_token: string;
+  refresh_token: string;
+  user: {
+    id: string;
+    email: string;
+    kind: string;
+    is_admin: boolean;
+  };
+}
+
+interface RefreshPayload {
+  access_token: string;
+  refresh_token: string;
+}
+
+interface StringIdRecord {
+  id: string;
+  [key: string]: unknown;
+}
+
+interface IdRecord {
+  id: string | number;
+  [key: string]: unknown;
+}
+
+interface SuccessPayload {
+  success: boolean;
+}
+
+interface HealthPayload {
+  status: string;
+}
+
+interface OpenApiDocument {
+  openapi: string;
+  paths: Record<string, unknown>;
+}
+
+function readBody<T>(res: { body: T }): T {
+  return res.body;
+}
+
 describe('Access Control, Auth & Email End-to-End Integration', () => {
   let pg: TestPostgresInstance;
   let server: BaasServerInstance;
@@ -74,12 +134,8 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
   });
 
   afterAll(async () => {
-    if (server) {
-      await server.stop();
-    }
-    if (pg) {
-      await pg.stop();
-    }
+    await server.stop();
+    await pg.stop();
   });
 
   describe('1. System Table Bootstrap, Naming Canon & Internal Concealment', () => {
@@ -90,25 +146,30 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
       });
 
       expect(res.status).toBe(200);
-      expect(typeof res.body.data.access_token).toBe('string');
-      expect(res.body.data.access_token.length).toBeGreaterThan(20);
-      expect(typeof res.body.data.refresh_token).toBe('string');
-      expect(res.body.data.refresh_token.length).toBeGreaterThan(20);
-      expect(res.body.data.user).toMatchObject({
+      const loginData = readBody<ApiItemResponse<LoginPayload>>(res).data;
+      expect(typeof loginData.access_token).toBe('string');
+      expect(loginData.access_token.length).toBeGreaterThan(20);
+      expect(typeof loginData.refresh_token).toBe('string');
+      expect(loginData.refresh_token.length).toBeGreaterThan(20);
+      expect(loginData.user).toMatchObject({
         email: 'boss@example.com',
         kind: 'human',
         is_admin: true,
       });
-      expect(typeof res.body.data.user.id).toBe('string');
+      expect(typeof loginData.user.id).toBe('string');
 
-      adminAccessToken = res.body.data.access_token as string;
-      adminUserId = res.body.data.user.id as string;
+      adminAccessToken = loginData.access_token;
+      adminUserId = loginData.user.id;
 
       const segments = adminAccessToken.split('.');
       expect(segments).toHaveLength(3);
+      const payloadSegment = segments[1];
+      if (payloadSegment === undefined) {
+        throw new Error('Expected JWT payload segment');
+      }
 
       const payload = JSON.parse(
-        Buffer.from(segments[1]!, 'base64url').toString('utf8'),
+        Buffer.from(payloadSegment, 'base64url').toString('utf8'),
       ) as Record<string, unknown>;
 
       expect(Object.keys(payload).sort()).toEqual(['exp', 'iat', 'sub']);
@@ -127,10 +188,10 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
       expect(refreshRes.status).toBe(200);
 
       const registry = server.getSchemaRegistry();
-      const systemFkWarnings = registry.warnings.filter(
-        (warning) =>
-          warning.code === 'MISSING_FK_INDEX' && warning.table.startsWith('system_'),
-      );
+      const systemFkWarnings = registry.warnings.filter((warning) => {
+        const code: string = warning.code;
+        return code === 'MISSING_FK_INDEX' && warning.table.startsWith('system_');
+      });
       expect(systemFkWarnings).toEqual([]);
 
       const expectedBootstrappedTables = [
@@ -147,7 +208,10 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
       for (const tableName of expectedBootstrappedTables) {
         const tableSchema = registry.tables.get(tableName);
         expect(tableSchema).toBeDefined();
-        for (const fk of tableSchema!.foreignKeys) {
+        if (!tableSchema) {
+          throw new Error(`Expected table schema for ${tableName}`);
+        }
+        for (const fk of tableSchema.foreignKeys) {
           expect(fk.hasCoveringIndex).toBe(true);
         }
       }
@@ -169,14 +233,14 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
           .set('Authorization', `Bearer ${adminAccessToken}`);
 
         expect(res.status).toBe(200);
-        expect(Array.isArray(res.body.data)).toBe(true);
+        expect(Array.isArray(readBody<ApiListResponse>(res).data)).toBe(true);
       }
 
       const usersRes = await request(server.app)
         .get('/system/users')
         .set('Authorization', `Bearer ${adminAccessToken}`);
       expect(usersRes.status).toBe(200);
-      expect(usersRes.body.data).toEqual(
+      expect(readBody<ApiListResponse>(usersRes).data).toEqual(
         expect.arrayContaining([
           expect.objectContaining({
             id: adminUserId,
@@ -192,7 +256,7 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
           .get(`/system/${hyphenSlug}`)
           .set('Authorization', `Bearer ${adminAccessToken}`);
         expect(res.status).toBe(404);
-        expect(res.body.error.code).toBe('NOT_FOUND');
+        expect(readBody<ApiErrorResponse>(res).error.code).toBe('NOT_FOUND');
       }
     });
 
@@ -208,27 +272,27 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
           .get(`/system/${slug}`)
           .set('Authorization', `Bearer ${adminAccessToken}`);
         expect(listRes.status).toBe(404);
-        expect(listRes.body.error.code).toBe('NOT_FOUND');
+        expect(readBody<ApiErrorResponse>(listRes).error.code).toBe('NOT_FOUND');
 
         const createRes = await request(server.app)
           .post(`/system/${slug}`)
           .set('Authorization', `Bearer ${adminAccessToken}`)
           .send({});
         expect(createRes.status).toBe(404);
-        expect(createRes.body.error.code).toBe('NOT_FOUND');
+        expect(readBody<ApiErrorResponse>(createRes).error.code).toBe('NOT_FOUND');
 
         const getByIdRes = await request(server.app)
           .get(`/system/${slug}/00000000-0000-0000-0000-000000000001`)
           .set('Authorization', `Bearer ${adminAccessToken}`);
         expect(getByIdRes.status).toBe(404);
-        expect(getByIdRes.body.error.code).toBe('NOT_FOUND');
+        expect(readBody<ApiErrorResponse>(getByIdRes).error.code).toBe('NOT_FOUND');
       }
 
       const openApiRes = await request(server.app)
         .get('/system/openapi.json')
         .set('Authorization', `Bearer ${adminAccessToken}`);
       expect(openApiRes.status).toBe(200);
-      const paths = Object.keys(openApiRes.body.paths as Record<string, unknown>);
+      const paths = Object.keys(readBody<OpenApiDocument>(openApiRes).paths);
       expect(paths).not.toContain('/system/sessions');
       expect(paths).not.toContain('/system/password_resets');
       expect(paths).not.toContain('/system/jobs');
@@ -242,14 +306,16 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
         password: 'definitely-wrong-password',
       });
       expect(wrongPasswordRes.status).toBe(401);
-      expect(wrongPasswordRes.body.error.code).toBe('UNAUTHORIZED');
+      expect(readBody<ApiErrorResponse>(wrongPasswordRes).error.code).toBe(
+        'UNAUTHORIZED',
+      );
 
       const missingEmailRes = await request(server.app).post('/system/login').send({
         email: 'ghost@example.com',
         password: 'super-secret-password',
       });
       expect(missingEmailRes.status).toBe(401);
-      expect(missingEmailRes.body.error.code).toBe('UNAUTHORIZED');
+      expect(readBody<ApiErrorResponse>(missingEmailRes).error.code).toBe('UNAUTHORIZED');
     });
 
     it('rotates refresh tokens on /system/refresh, rejects replaying old tokens, and revokes sessions on /system/logout', async () => {
@@ -258,7 +324,8 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
         password: 'super-secret-password',
       });
       expect(loginRes.status).toBe(200);
-      const initialRefreshToken = loginRes.body.data.refresh_token as string;
+      const initialRefreshToken =
+        readBody<ApiItemResponse<LoginPayload>>(loginRes).data.refresh_token;
 
       // Rotate refresh token
       const rotateRes = await request(server.app)
@@ -266,8 +333,9 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
         .send({ refresh_token: initialRefreshToken });
       expect(rotateRes.status).toBe(200);
 
-      const rotatedAccessToken = rotateRes.body.data.access_token as string;
-      const rotatedRefreshToken = rotateRes.body.data.refresh_token as string;
+      const rotateData = readBody<ApiItemResponse<RefreshPayload>>(rotateRes).data;
+      const rotatedAccessToken = rotateData.access_token;
+      const rotatedRefreshToken = rotateData.refresh_token;
       expect(rotatedRefreshToken).not.toBe(initialRefreshToken);
 
       // New access token works
@@ -281,28 +349,33 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
         .post('/system/refresh')
         .send({ refresh_token: initialRefreshToken });
       expect(replayOldRes.status).toBe(401);
-      expect(replayOldRes.body.error.code).toBe('UNAUTHORIZED');
+      expect(readBody<ApiErrorResponse>(replayOldRes).error.code).toBe('UNAUTHORIZED');
 
       // Rotating again with the newly issued refresh token works
       const secondRotateRes = await request(server.app)
         .post('/system/refresh')
         .send({ refresh_token: rotatedRefreshToken });
       expect(secondRotateRes.status).toBe(200);
-      const activeRefreshToken = secondRotateRes.body.data.refresh_token as string;
+      const activeRefreshToken =
+        readBody<ApiItemResponse<RefreshPayload>>(secondRotateRes).data.refresh_token;
 
       // Logout deletes the session in system_sessions
       const logoutRes = await request(server.app)
         .post('/system/logout')
         .send({ refresh_token: activeRefreshToken });
       expect(logoutRes.status).toBe(200);
-      expect(logoutRes.body.data).toEqual({ success: true });
+      expect(readBody<ApiItemResponse<SuccessPayload>>(logoutRes).data).toEqual({
+        success: true,
+      });
 
       // Subsequent /system/refresh with logged-out token fails with 401 UNAUTHORIZED
       const afterLogoutRefreshRes = await request(server.app)
         .post('/system/refresh')
         .send({ refresh_token: activeRefreshToken });
       expect(afterLogoutRefreshRes.status).toBe(401);
-      expect(afterLogoutRefreshRes.body.error.code).toBe('UNAUTHORIZED');
+      expect(readBody<ApiErrorResponse>(afterLogoutRefreshRes).error.code).toBe(
+        'UNAUTHORIZED',
+      );
     });
 
     it('executes password reset end-to-end via mailer, invalidating active sessions and preventing token reuse', async () => {
@@ -318,7 +391,7 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
           status: 'active',
         });
       expect(createAliceRes.status).toBe(201);
-      const aliceId = createAliceRes.body.data.id as string;
+      const aliceId = readBody<ApiItemResponse<StringIdRecord>>(createAliceRes).data.id;
 
       // Nonexistent email returns 200 without sending email (no enumeration leak)
       const messagesBefore = server.mailer.sentMessages.length;
@@ -326,7 +399,11 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
         .post('/system/password-reset/request')
         .send({ email: 'does-not-exist@example.com' });
       expect(nonexistentResetRes.status).toBe(200);
-      expect(nonexistentResetRes.body.data).toEqual({ success: true });
+      expect(readBody<ApiItemResponse<SuccessPayload>>(nonexistentResetRes).data).toEqual(
+        {
+          success: true,
+        },
+      );
       expect(server.mailer.sentMessages).toHaveLength(messagesBefore);
 
       // Login as Alice first so she has an active refresh session
@@ -335,7 +412,8 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
         password: 'alice-initial-password',
       });
       expect(aliceLoginBefore.status).toBe(200);
-      const aliceOldRefreshToken = aliceLoginBefore.body.data.refresh_token as string;
+      const aliceOldRefreshToken =
+        readBody<ApiItemResponse<LoginPayload>>(aliceLoginBefore).data.refresh_token;
 
       const sessionCountBefore = await pg.pool.query<{ cnt: number }>(
         `SELECT count(*)::int AS cnt FROM system_sessions WHERE user_id = $1::uuid`,
@@ -348,17 +426,24 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
         .post('/system/password-reset/request')
         .send({ email: 'alice@example.com' });
       expect(aliceResetReqRes.status).toBe(200);
-      expect(aliceResetReqRes.body.data).toEqual({ success: true });
+      expect(readBody<ApiItemResponse<SuccessPayload>>(aliceResetReqRes).data).toEqual({
+        success: true,
+      });
 
       expect(server.mailer.sentMessages).toHaveLength(messagesBefore + 1);
-      const sentEmail =
-        server.mailer.sentMessages[server.mailer.sentMessages.length - 1]!;
+      const sentEmail = server.mailer.sentMessages[server.mailer.sentMessages.length - 1];
+      if (!sentEmail) {
+        throw new Error('Expected password reset email to be sent');
+      }
       expect(sentEmail.to).toBe('alice@example.com');
       expect(sentEmail.subject).toBe('Reset your password');
 
-      const urlMatch = sentEmail.text.match(/https?:\/\/\S+/);
+      const urlMatch = /https?:\/\/\S+/.exec(sentEmail.text);
       expect(urlMatch).not.toBeNull();
-      const resetUrl = new URL(urlMatch![0]);
+      if (!urlMatch) {
+        throw new Error('Expected reset URL in email text');
+      }
+      const resetUrl = new URL(urlMatch[0]);
       const resetToken = resetUrl.searchParams.get('token');
       expect(resetToken).toBeTruthy();
 
@@ -370,14 +455,18 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
           new_password: 'alice-brand-new-password',
         });
       expect(confirmRes.status).toBe(200);
-      expect(confirmRes.body.data).toEqual({ success: true });
+      expect(readBody<ApiItemResponse<SuccessPayload>>(confirmRes).data).toEqual({
+        success: true,
+      });
 
       // Old refresh token is invalidated (401) and session rows deleted
       const oldSessionRefreshRes = await request(server.app)
         .post('/system/refresh')
         .send({ refresh_token: aliceOldRefreshToken });
       expect(oldSessionRefreshRes.status).toBe(401);
-      expect(oldSessionRefreshRes.body.error.code).toBe('UNAUTHORIZED');
+      expect(readBody<ApiErrorResponse>(oldSessionRefreshRes).error.code).toBe(
+        'UNAUTHORIZED',
+      );
 
       const sessionCountAfter = await pg.pool.query<{ cnt: number }>(
         `SELECT count(*)::int AS cnt FROM system_sessions WHERE user_id = $1::uuid`,
@@ -393,7 +482,7 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
           new_password: 'alice-third-password-attempt',
         });
       expect(reuseTokenRes.status).toBe(400);
-      expect(reuseTokenRes.body.error.code).toBe('BAD_REQUEST');
+      expect(readBody<ApiErrorResponse>(reuseTokenRes).error.code).toBe('BAD_REQUEST');
 
       // Old password no longer works; new_password succeeds
       const loginWithOldPassRes = await request(server.app).post('/system/login').send({
@@ -401,14 +490,18 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
         password: 'alice-initial-password',
       });
       expect(loginWithOldPassRes.status).toBe(401);
-      expect(loginWithOldPassRes.body.error.code).toBe('UNAUTHORIZED');
+      expect(readBody<ApiErrorResponse>(loginWithOldPassRes).error.code).toBe(
+        'UNAUTHORIZED',
+      );
 
       const loginWithNewPassRes = await request(server.app).post('/system/login').send({
         email: 'alice@example.com',
         password: 'alice-brand-new-password',
       });
       expect(loginWithNewPassRes.status).toBe(200);
-      expect(loginWithNewPassRes.body.data.user.id).toBe(aliceId);
+      expect(
+        readBody<ApiItemResponse<LoginPayload>>(loginWithNewPassRes).data.user.id,
+      ).toBe(aliceId);
     });
   });
 
@@ -429,14 +522,15 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
           status: 'active',
         });
       expect(createBobRes.status).toBe(201);
-      bobUserId = createBobRes.body.data.id as string;
+      bobUserId = readBody<ApiItemResponse<StringIdRecord>>(createBobRes).data.id;
 
       const bobLoginRes = await request(server.app).post('/system/login').send({
         email: 'bob@example.com',
         password: 'bob-secure-password',
       });
       expect(bobLoginRes.status).toBe(200);
-      bobAccessToken = bobLoginRes.body.data.access_token as string;
+      bobAccessToken =
+        readBody<ApiItemResponse<LoginPayload>>(bobLoginRes).data.access_token;
 
       // Seed authors & articles via Admin REST API
       await request(server.app)
@@ -460,7 +554,9 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
           status: 'published',
         });
       expect(adminPubRes.status).toBe(201);
-      adminPublishedArticleId = String(adminPubRes.body.data.id);
+      adminPublishedArticleId = String(
+        readBody<ApiItemResponse<IdRecord>>(adminPubRes).data.id,
+      );
 
       const adminDraftRes = await request(server.app)
         .post('/articles')
@@ -473,7 +569,9 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
           status: 'draft',
         });
       expect(adminDraftRes.status).toBe(201);
-      adminDraftArticleId = String(adminDraftRes.body.data.id);
+      adminDraftArticleId = String(
+        readBody<ApiItemResponse<IdRecord>>(adminDraftRes).data.id,
+      );
 
       const bobPubRes = await request(server.app)
         .post('/articles')
@@ -486,7 +584,9 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
           status: 'published',
         });
       expect(bobPubRes.status).toBe(201);
-      bobPublishedArticleId = String(bobPubRes.body.data.id);
+      bobPublishedArticleId = String(
+        readBody<ApiItemResponse<IdRecord>>(bobPubRes).data.id,
+      );
 
       const bobDraftRes = await request(server.app)
         .post('/articles')
@@ -499,7 +599,9 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
           status: 'draft',
         });
       expect(bobDraftRes.status).toBe(201);
-      bobDraftArticleId = String(bobDraftRes.body.data.id);
+      bobDraftArticleId = String(
+        readBody<ApiItemResponse<IdRecord>>(bobDraftRes).data.id,
+      );
     });
 
     it('denies unauthenticated callers and zero-grant users with 404 NOT_FOUND while keeping health and openapi public', async () => {
@@ -511,22 +613,22 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
       ]) {
         const res = await request(server.app).get(path);
         expect(res.status).toBe(404);
-        expect(res.body.error.code).toBe('NOT_FOUND');
+        expect(readBody<ApiErrorResponse>(res).error.code).toBe('NOT_FOUND');
       }
 
       const anonRefreshSchema = await request(server.app)
         .post('/system/schema/refresh')
         .send({});
       expect(anonRefreshSchema.status).toBe(404);
-      expect(anonRefreshSchema.body.error.code).toBe('NOT_FOUND');
+      expect(readBody<ApiErrorResponse>(anonRefreshSchema).error.code).toBe('NOT_FOUND');
 
       const anonHealth = await request(server.app).get('/system/health');
       expect(anonHealth.status).toBe(200);
-      expect(anonHealth.body.data.status).toBe('ok');
+      expect(readBody<ApiItemResponse<HealthPayload>>(anonHealth).data.status).toBe('ok');
 
       const anonOpenApi = await request(server.app).get('/system/openapi.json');
       expect(anonOpenApi.status).toBe(200);
-      expect(anonOpenApi.body.openapi).toBe('3.1.0');
+      expect(readBody<OpenApiDocument>(anonOpenApi).openapi).toBe('3.1.0');
 
       // Newly created user Bob (0 roles, 0 policies)
       for (const path of [
@@ -538,7 +640,7 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
           .get(path)
           .set('Authorization', `Bearer ${bobAccessToken}`);
         expect(res.status).toBe(404);
-        expect(res.body.error.code).toBe('NOT_FOUND');
+        expect(readBody<ApiErrorResponse>(res).error.code).toBe('NOT_FOUND');
       }
 
       const bobRefreshSchema = await request(server.app)
@@ -546,7 +648,7 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
         .set('Authorization', `Bearer ${bobAccessToken}`)
         .send({});
       expect(bobRefreshSchema.status).toBe(404);
-      expect(bobRefreshSchema.body.error.code).toBe('NOT_FOUND');
+      expect(readBody<ApiErrorResponse>(bobRefreshSchema).error.code).toBe('NOT_FOUND');
 
       const bobHealth = await request(server.app)
         .get('/system/health')
@@ -569,7 +671,7 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
           description: 'Reads published article headlines',
         });
       expect(roleRes.status).toBe(201);
-      readerRoleId = roleRes.body.data.id as string;
+      readerRoleId = readBody<ApiItemResponse<StringIdRecord>>(roleRes).data.id;
 
       // 2. Create policy for published articles (excludes body & secret_notes)
       const pubPolicyRes = await request(server.app)
@@ -587,7 +689,7 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
           ],
         });
       expect(pubPolicyRes.status).toBe(201);
-      const pubPolicyId = pubPolicyRes.body.data.id as string;
+      const pubPolicyId = readBody<ApiItemResponse<StringIdRecord>>(pubPolicyRes).data.id;
 
       // 3. Link policy -> role and role -> Bob
       const rolePolicyRes = await request(server.app)
@@ -624,7 +726,7 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
           ],
         });
       expect(ownPolicyRes.status).toBe(201);
-      const ownPolicyId = ownPolicyRes.body.data.id as string;
+      const ownPolicyId = readBody<ApiItemResponse<StringIdRecord>>(ownPolicyRes).data.id;
 
       const userPolicyRes = await request(server.app)
         .post('/system/user_policies')
@@ -634,7 +736,8 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
           policy_id: ownPolicyId,
         });
       expect(userPolicyRes.status).toBe(201);
-      directUserPolicyGrantId = userPolicyRes.body.data.id as string;
+      directUserPolicyGrantId =
+        readBody<ApiItemResponse<StringIdRecord>>(userPolicyRes).data.id;
 
       // 5. Verify additive union on wildcard `*`
       const listRes = await request(server.app)
@@ -643,7 +746,7 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
         .set('Authorization', `Bearer ${bobAccessToken}`);
 
       expect(listRes.status).toBe(200);
-      const rows = listRes.body.data as Array<Record<string, unknown>>;
+      const rows = readBody<ApiListResponse<IdRecord>>(listRes).data;
       const returnedIds = rows.map((r) => String(r.id));
 
       // Bob sees Admin's published article, his own published article, AND his own draft article,
@@ -671,7 +774,9 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
         .query({ fields: 'id,secret_notes' })
         .set('Authorization', `Bearer ${bobAccessToken}`);
       expect(forbiddenFieldRes.status).toBe(400);
-      expect(forbiddenFieldRes.body.error.code).toBe('UNKNOWN_FIELD');
+      expect(readBody<ApiErrorResponse>(forbiddenFieldRes).error.code).toBe(
+        'UNKNOWN_FIELD',
+      );
     });
 
     it('enforces immediate revocation on the very next request with the same JWT while preserving role grants', async () => {
@@ -687,7 +792,7 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
         .set('Authorization', `Bearer ${bobAccessToken}`);
 
       expect(listAfterRevokeRes.status).toBe(200);
-      const rows = listAfterRevokeRes.body.data as Array<Record<string, unknown>>;
+      const rows = readBody<ApiListResponse<IdRecord>>(listAfterRevokeRes).data;
       const returnedIds = rows.map((r) => String(r.id));
 
       // Bob's draft is immediately hidden; his `reader` role still grants published articles
@@ -711,14 +816,14 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
         .query({ fields: 'id,body' })
         .set('Authorization', `Bearer ${bobAccessToken}`);
       expect(bodyFieldRes.status).toBe(400);
-      expect(bodyFieldRes.body.error.code).toBe('UNKNOWN_FIELD');
+      expect(readBody<ApiErrorResponse>(bodyFieldRes).error.code).toBe('UNKNOWN_FIELD');
 
       // Direct GET on Bob's draft now returns 404 NOT_FOUND
       const bobDraftGetRes = await request(server.app)
         .get(`/articles/${bobDraftArticleId}`)
         .set('Authorization', `Bearer ${bobAccessToken}`);
       expect(bobDraftGetRes.status).toBe(404);
-      expect(bobDraftGetRes.body.error.code).toBe('NOT_FOUND');
+      expect(readBody<ApiErrorResponse>(bobDraftGetRes).error.code).toBe('NOT_FOUND');
     });
   });
 
@@ -736,7 +841,9 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
           status: 'published',
         });
       expect(privOnlyArticleRes.status).toBe(201);
-      adminPrivateCommentOnlyArticleId = String(privOnlyArticleRes.body.data.id);
+      adminPrivateCommentOnlyArticleId = String(
+        readBody<ApiItemResponse<IdRecord>>(privOnlyArticleRes).data.id,
+      );
 
       // Seed public and private comments
       const pubCommentRes = await request(server.app)
@@ -791,7 +898,7 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
         .set('Authorization', `Bearer ${adminAccessToken}`)
         .send({
           role_id: readerRoleId,
-          policy_id: commentsPolicyRes.body.data.id as string,
+          policy_id: readBody<ApiItemResponse<StringIdRecord>>(commentsPolicyRes).data.id,
         });
       expect(attachCommentsPolicyRes.status).toBe(201);
     });
@@ -806,22 +913,24 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
         .set('Authorization', `Bearer ${bobAccessToken}`);
 
       expect(nestedRes.status).toBe(200);
-      const articles = nestedRes.body.data as Array<{
-        id: string;
-        title: string;
-        article_comments: Array<{ id: string; body: string }>;
-      }>;
+      const articles = readBody<
+        ApiListResponse<{
+          id: string;
+          title: string;
+          article_comments: Array<{ id: string; body: string }>;
+        }>
+      >(nestedRes).data;
 
-      const announcement = articles.find((a) => String(a.id) === adminPublishedArticleId);
+      const announcement = articles.find((a) => a.id === adminPublishedArticleId);
       expect(announcement).toBeDefined();
-      expect(announcement!.article_comments).toHaveLength(1);
-      expect(announcement!.article_comments[0]?.body).toBe('Visible public applause!');
+      expect(announcement?.article_comments).toHaveLength(1);
+      expect(announcement?.article_comments[0]?.body).toBe('Visible public applause!');
 
       const privOnlyArticle = articles.find(
-        (a) => String(a.id) === adminPrivateCommentOnlyArticleId,
+        (a) => a.id === adminPrivateCommentOnlyArticleId,
       );
       expect(privOnlyArticle).toBeDefined();
-      expect(privOnlyArticle!.article_comments).toEqual([]);
+      expect(privOnlyArticle?.article_comments).toEqual([]);
 
       // Requesting unpermitted nested column `is_public` fails with 400 UNKNOWN_FIELD
       const unpermittedNestedColRes = await request(server.app)
@@ -829,7 +938,9 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
         .query({ fields: 'id,article_comments.is_public' })
         .set('Authorization', `Bearer ${bobAccessToken}`);
       expect(unpermittedNestedColRes.status).toBe(400);
-      expect(unpermittedNestedColRes.body.error.code).toBe('UNKNOWN_FIELD');
+      expect(readBody<ApiErrorResponse>(unpermittedNestedColRes).error.code).toBe(
+        'UNKNOWN_FIELD',
+      );
     });
 
     it('prevents linked relational filters from matching or leaking existence of private comments', async () => {
@@ -845,7 +956,7 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
         .set('Authorization', `Bearer ${bobAccessToken}`);
 
       expect(privateSearchRes.status).toBe(200);
-      expect(privateSearchRes.body.data).toEqual([]);
+      expect(readBody<ApiListResponse>(privateSearchRes).data).toEqual([]);
 
       // Sanity check: filtering on public comment content DOES match
       const publicSearchRes = await request(server.app)
@@ -860,8 +971,9 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
         .set('Authorization', `Bearer ${bobAccessToken}`);
 
       expect(publicSearchRes.status).toBe(200);
-      expect(publicSearchRes.body.data).toHaveLength(1);
-      expect(String(publicSearchRes.body.data[0].id)).toBe(adminPublishedArticleId);
+      const publicSearchRows = readBody<ApiListResponse<IdRecord>>(publicSearchRes).data;
+      expect(publicSearchRows).toHaveLength(1);
+      expect(String(publicSearchRows[0]?.id)).toBe(adminPublishedArticleId);
     });
 
     it('returns the exact same 404 NOT_FOUND status and error code on another user draft as on a nonexistent ID', async () => {
@@ -869,31 +981,29 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
         .get('/articles/999999')
         .set('Authorization', `Bearer ${bobAccessToken}`);
       expect(missingRes.status).toBe(404);
-      expect(missingRes.body).toEqual({
-        error: {
-          code: 'NOT_FOUND',
-          message: expect.any(String),
-        },
-      });
+      const missingBody = readBody<ApiErrorResponse>(missingRes);
+      expect(missingBody.error.code).toBe('NOT_FOUND');
+      expect(typeof missingBody.error.message).toBe('string');
+      expect(Object.keys(missingBody)).toEqual(['error']);
 
       const getOtherDraftRes = await request(server.app)
         .get(`/articles/${adminDraftArticleId}`)
         .set('Authorization', `Bearer ${bobAccessToken}`);
       expect(getOtherDraftRes.status).toBe(missingRes.status);
-      expect(getOtherDraftRes.body).toEqual(missingRes.body);
+      expect(readBody<ApiErrorResponse>(getOtherDraftRes)).toEqual(missingBody);
 
       const patchOtherDraftRes = await request(server.app)
         .patch(`/articles/${adminDraftArticleId}`)
         .set('Authorization', `Bearer ${bobAccessToken}`)
         .send({ title: 'Unauthorized Edit' });
       expect(patchOtherDraftRes.status).toBe(missingRes.status);
-      expect(patchOtherDraftRes.body).toEqual(missingRes.body);
+      expect(readBody<ApiErrorResponse>(patchOtherDraftRes)).toEqual(missingBody);
 
       const deleteOtherDraftRes = await request(server.app)
         .delete(`/articles/${adminDraftArticleId}`)
         .set('Authorization', `Bearer ${bobAccessToken}`);
       expect(deleteOtherDraftRes.status).toBe(missingRes.status);
-      expect(deleteOtherDraftRes.body).toEqual(missingRes.body);
+      expect(readBody<ApiErrorResponse>(deleteOtherDraftRes)).toEqual(missingBody);
     });
   });
 
@@ -940,7 +1050,7 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
         .set('Authorization', `Bearer ${adminAccessToken}`)
         .send({
           user_id: bobUserId,
-          policy_id: writePolicyRes.body.data.id as string,
+          policy_id: readBody<ApiItemResponse<StringIdRecord>>(writePolicyRes).data.id,
         });
       expect(grantWriteRes.status).toBe(201);
     });
@@ -957,12 +1067,13 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
         });
 
       expect(createRes.status).toBe(201);
-      expect(createRes.body.data).toMatchObject({
+      const createdArticle = readBody<ApiItemResponse<IdRecord>>(createRes).data;
+      expect(createdArticle).toMatchObject({
         author_user_id: bobUserId,
         title: 'Bob Freshly Authored Draft',
         status: 'draft',
       });
-      bobCreatedDraftId = String(createRes.body.data.id);
+      bobCreatedDraftId = String(createdArticle.id);
 
       const dbRow = await pg.pool.query<{
         title: string;
@@ -985,7 +1096,8 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
       const beforeCountRes = await pg.pool.query<{ cnt: number }>(
         `SELECT count(*)::int AS cnt FROM articles`,
       );
-      const beforeCount = beforeCountRes.rows[0]!.cnt;
+      const beforeCount = beforeCountRes.rows[0]?.cnt;
+      expect(typeof beforeCount).toBe('number');
 
       // Attempt 1: status = 'published' violates checkFilter
       const createPublishedRes = await request(server.app)
@@ -998,7 +1110,9 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
           status: 'published',
         });
       expect(createPublishedRes.status).toBe(422);
-      expect(createPublishedRes.body.error.code).toBe('VALIDATION_ERROR');
+      expect(readBody<ApiErrorResponse>(createPublishedRes).error.code).toBe(
+        'VALIDATION_ERROR',
+      );
 
       // Attempt 2: author_user_id = adminUserId violates checkFilter
       const createSpoofedAuthorRes = await request(server.app)
@@ -1011,12 +1125,14 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
           status: 'draft',
         });
       expect(createSpoofedAuthorRes.status).toBe(422);
-      expect(createSpoofedAuthorRes.body.error.code).toBe('VALIDATION_ERROR');
+      expect(readBody<ApiErrorResponse>(createSpoofedAuthorRes).error.code).toBe(
+        'VALIDATION_ERROR',
+      );
 
       const afterCountRes = await pg.pool.query<{ cnt: number }>(
         `SELECT count(*)::int AS cnt FROM articles`,
       );
-      expect(afterCountRes.rows[0]!.cnt).toBe(beforeCount);
+      expect(afterCountRes.rows[0]?.cnt).toBe(beforeCount);
     });
 
     it('rolls back with 422 VALIDATION_ERROR when Bob PATCHes his own draft to status="published", leaving it as "draft" in Postgres', async () => {
@@ -1028,7 +1144,9 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
           title: 'Bob Revised Draft Title',
         });
       expect(validPatchRes.status).toBe(200);
-      expect(validPatchRes.body.data.title).toBe('Bob Revised Draft Title');
+      expect(readBody<ApiItemResponse<{ title: string }>>(validPatchRes).data.title).toBe(
+        'Bob Revised Draft Title',
+      );
 
       // Promoting status to 'published' violates after-save checkFilter and rolls back
       const publishPatchRes = await request(server.app)
@@ -1038,7 +1156,9 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
           status: 'published',
         });
       expect(publishPatchRes.status).toBe(422);
-      expect(publishPatchRes.body.error.code).toBe('VALIDATION_ERROR');
+      expect(readBody<ApiErrorResponse>(publishPatchRes).error.code).toBe(
+        'VALIDATION_ERROR',
+      );
 
       const dbCheck = await pg.pool.query<{ status: string; title: string }>(
         `SELECT status, title FROM articles WHERE id = $1::bigint`,
@@ -1055,14 +1175,15 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
         .set('Authorization', `Bearer ${bobAccessToken}`)
         .send({ title: 'Still Hidden By Row Filter' });
       expect(patchAdminDraftRes.status).toBe(404);
-      expect(patchAdminDraftRes.body.error.code).toBe('NOT_FOUND');
+      expect(readBody<ApiErrorResponse>(patchAdminDraftRes).error.code).toBe('NOT_FOUND');
     });
 
     it('rejects writing disallowed column secret_notes on both POST and PATCH with 422 VALIDATION_ERROR', async () => {
       const beforeCountRes = await pg.pool.query<{ cnt: number }>(
         `SELECT count(*)::int AS cnt FROM articles`,
       );
-      const beforeCount = beforeCountRes.rows[0]!.cnt;
+      const beforeCount = beforeCountRes.rows[0]?.cnt;
+      expect(typeof beforeCount).toBe('number');
 
       const createDisallowedColRes = await request(server.app)
         .post('/articles')
@@ -1074,7 +1195,9 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
           secret_notes: 'Unauthorized secret',
         });
       expect(createDisallowedColRes.status).toBe(422);
-      expect(createDisallowedColRes.body.error.code).toBe('VALIDATION_ERROR');
+      expect(readBody<ApiErrorResponse>(createDisallowedColRes).error.code).toBe(
+        'VALIDATION_ERROR',
+      );
 
       const patchDisallowedColRes = await request(server.app)
         .patch(`/articles/${bobCreatedDraftId}`)
@@ -1083,12 +1206,14 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
           secret_notes: 'Unauthorized secret patch',
         });
       expect(patchDisallowedColRes.status).toBe(422);
-      expect(patchDisallowedColRes.body.error.code).toBe('VALIDATION_ERROR');
+      expect(readBody<ApiErrorResponse>(patchDisallowedColRes).error.code).toBe(
+        'VALIDATION_ERROR',
+      );
 
       const afterCheck = await pg.pool.query<{
         cnt: number;
       }>(`SELECT count(*)::int AS cnt FROM articles`);
-      expect(afterCheck.rows[0]!.cnt).toBe(beforeCount);
+      expect(afterCheck.rows[0]?.cnt).toBe(beforeCount);
 
       const secretNotesCheck = await pg.pool.query<{
         secret_notes: string | null;
@@ -1100,7 +1225,8 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
       const beforeCountRes = await pg.pool.query<{ cnt: number }>(
         `SELECT count(*)::int AS cnt FROM articles`,
       );
-      const beforeCount = beforeCountRes.rows[0]!.cnt;
+      const beforeCount = beforeCountRes.rows[0]?.cnt;
+      expect(typeof beforeCount).toBe('number');
 
       const batchRes = await request(server.app)
         .post('/system/batch')
@@ -1131,12 +1257,12 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
         });
 
       expect(batchRes.status).toBe(422);
-      expect(batchRes.body.error.code).toBe('VALIDATION_ERROR');
+      expect(readBody<ApiErrorResponse>(batchRes).error.code).toBe('VALIDATION_ERROR');
 
       const afterCountRes = await pg.pool.query<{ cnt: number }>(
         `SELECT count(*)::int AS cnt FROM articles`,
       );
-      expect(afterCountRes.rows[0]!.cnt).toBe(beforeCount);
+      expect(afterCountRes.rows[0]?.cnt).toBe(beforeCount);
 
       const leakedStep0 = await pg.pool.query(
         `SELECT id FROM articles WHERE title = 'Valid Step 0 Draft'`,
@@ -1151,9 +1277,9 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
         .get('/articles')
         .set('Authorization', 'Bearer not-a-valid-jwt');
       expect(malformedRes.status).toBe(401);
-      expect(malformedRes.body.error.code).toBe('UNAUTHORIZED');
+      expect(readBody<ApiErrorResponse>(malformedRes).error.code).toBe('UNAUTHORIZED');
 
-      const [h, _p, s] = bobAccessToken.split('.');
+      const [h = '', _p, s = ''] = bobAccessToken.split('.');
       const forgedPayload = Buffer.from(
         JSON.stringify({
           sub: adminUserId,
@@ -1167,7 +1293,7 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
         .get('/system/users')
         .set('Authorization', `Bearer ${h}.${forgedPayload}.${s}`);
       expect(tamperedRes.status).toBe(401);
-      expect(tamperedRes.body.error.code).toBe('UNAUTHORIZED');
+      expect(readBody<ApiErrorResponse>(tamperedRes).error.code).toBe('UNAUTHORIZED');
     });
 
     it('immediately locks out suspended users on existing JWTs, refresh tokens, and login, and blocks AI password login', async () => {
@@ -1183,15 +1309,18 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
           status: 'active',
         });
       expect(createCharlieRes.status).toBe(201);
-      const charlieId = createCharlieRes.body.data.id as string;
+      const charlieId =
+        readBody<ApiItemResponse<StringIdRecord>>(createCharlieRes).data.id;
 
       const charlieLoginRes = await request(server.app).post('/system/login').send({
         email: 'charlie@example.com',
         password: 'charlie-password-123',
       });
       expect(charlieLoginRes.status).toBe(200);
-      const charlieJwt = charlieLoginRes.body.data.access_token as string;
-      const charlieRefresh = charlieLoginRes.body.data.refresh_token as string;
+      const charlieLoginData =
+        readBody<ApiItemResponse<LoginPayload>>(charlieLoginRes).data;
+      const charlieJwt = charlieLoginData.access_token;
+      const charlieRefresh = charlieLoginData.refresh_token;
 
       // Suspend Charlie via Admin REST API
       const suspendRes = await request(server.app)
@@ -1205,14 +1334,18 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
         .get('/system/health')
         .set('Authorization', `Bearer ${charlieJwt}`);
       expect(jwtAfterSuspendRes.status).toBe(401);
-      expect(jwtAfterSuspendRes.body.error.code).toBe('UNAUTHORIZED');
+      expect(readBody<ApiErrorResponse>(jwtAfterSuspendRes).error.code).toBe(
+        'UNAUTHORIZED',
+      );
 
       // Refresh token rotation is rejected for suspended user
       const refreshAfterSuspendRes = await request(server.app)
         .post('/system/refresh')
         .send({ refresh_token: charlieRefresh });
       expect(refreshAfterSuspendRes.status).toBe(401);
-      expect(refreshAfterSuspendRes.body.error.code).toBe('UNAUTHORIZED');
+      expect(readBody<ApiErrorResponse>(refreshAfterSuspendRes).error.code).toBe(
+        'UNAUTHORIZED',
+      );
 
       // Login is rejected for suspended user
       const loginAfterSuspendRes = await request(server.app).post('/system/login').send({
@@ -1220,7 +1353,9 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
         password: 'charlie-password-123',
       });
       expect(loginAfterSuspendRes.status).toBe(401);
-      expect(loginAfterSuspendRes.body.error.code).toBe('UNAUTHORIZED');
+      expect(readBody<ApiErrorResponse>(loginAfterSuspendRes).error.code).toBe(
+        'UNAUTHORIZED',
+      );
 
       // AI principal (`kind: 'ai'`) cannot authenticate via password login or trigger password reset emails
       const aiHash = await hashPassword('ai-agent-secret-123');
@@ -1241,7 +1376,7 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
         password: 'ai-agent-secret-123',
       });
       expect(aiLoginRes.status).toBe(401);
-      expect(aiLoginRes.body.error.code).toBe('UNAUTHORIZED');
+      expect(readBody<ApiErrorResponse>(aiLoginRes).error.code).toBe('UNAUTHORIZED');
 
       const sentBefore = server.mailer.sentMessages.length;
       const aiResetRes = await request(server.app)
@@ -1261,7 +1396,7 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
         .set('Authorization', `Bearer ${adminAccessToken}`)
         .send({ name: 'public', description: 'Unauthenticated & baseline access' });
       expect(pubRoleRes.status).toBe(201);
-      const publicRoleId = pubRoleRes.body.data.id as string;
+      const publicRoleId = readBody<ApiItemResponse<StringIdRecord>>(pubRoleRes).data.id;
 
       const authorsPolicyRes = await request(server.app)
         .post('/system/policies')
@@ -1283,22 +1418,25 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
         .set('Authorization', `Bearer ${adminAccessToken}`)
         .send({
           role_id: publicRoleId,
-          policy_id: authorsPolicyRes.body.data.id as string,
+          policy_id: readBody<ApiItemResponse<StringIdRecord>>(authorsPolicyRes).data.id,
         });
       expect(linkRes.status).toBe(201);
-      const rolePolicyLinkId = linkRes.body.data.id as string;
+      const rolePolicyLinkId = readBody<ApiItemResponse<StringIdRecord>>(linkRes).data.id;
 
       // Both anonymous and Bob now see /authors (with user_id hidden)
       const anonAfterRes = await request(server.app).get('/authors');
       expect(anonAfterRes.status).toBe(200);
-      expect(anonAfterRes.body.data.length).toBeGreaterThanOrEqual(2);
-      expect(anonAfterRes.body.data[0]).not.toHaveProperty('user_id');
+      const anonAuthors = readBody<ApiListResponse>(anonAfterRes).data;
+      expect(anonAuthors.length).toBeGreaterThanOrEqual(2);
+      expect(anonAuthors[0]).not.toHaveProperty('user_id');
 
       const bobAuthorsRes = await request(server.app)
         .get('/authors')
         .set('Authorization', `Bearer ${bobAccessToken}`);
       expect(bobAuthorsRes.status).toBe(200);
-      expect(bobAuthorsRes.body.data.length).toBeGreaterThanOrEqual(2);
+      expect(readBody<ApiListResponse>(bobAuthorsRes).data.length).toBeGreaterThanOrEqual(
+        2,
+      );
 
       // Revoking the role_policies link immediately restores 404 NOT_FOUND
       const unlinkRes = await request(server.app)
@@ -1308,7 +1446,7 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
 
       const anonRevokedRes = await request(server.app).get('/authors');
       expect(anonRevokedRes.status).toBe(404);
-      expect(anonRevokedRes.body.error.code).toBe('NOT_FOUND');
+      expect(readBody<ApiErrorResponse>(anonRevokedRes).error.code).toBe('NOT_FOUND');
     });
 
     it('never leaks unreadable columns when a user has a write-only policy without read permission', async () => {
@@ -1326,14 +1464,15 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
           ],
         });
       expect(writeOnlyPolicyRes.status).toBe(201);
-      const policyId = writeOnlyPolicyRes.body.data.id as string;
+      const policyId =
+        readBody<ApiItemResponse<StringIdRecord>>(writeOnlyPolicyRes).data.id;
 
       const grantRes = await request(server.app)
         .post('/system/user_policies')
         .set('Authorization', `Bearer ${adminAccessToken}`)
         .send({ user_id: bobUserId, policy_id: policyId });
       expect(grantRes.status).toBe(201);
-      const grantId = grantRes.body.data.id as string;
+      const grantId = readBody<ApiItemResponse<StringIdRecord>>(grantRes).data.id;
 
       try {
         const createAuthorRes = await request(server.app)
@@ -1342,7 +1481,7 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
           .send({ user_id: bobUserId, display_name: 'Write Only Author' });
 
         expect(createAuthorRes.status).toBe(201);
-        expect(createAuthorRes.body.data).toEqual({});
+        expect(readBody<ApiItemResponse>(createAuthorRes).data).toEqual({});
       } finally {
         await request(server.app)
           .delete(`/system/user_policies/${grantId}`)
@@ -1355,7 +1494,9 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
 
       const webhookServer = createServer((req: IncomingMessage, res: ServerResponse) => {
         const chunks: Buffer[] = [];
-        req.on('data', (chunk: Buffer) => chunks.push(chunk));
+        req.on('data', (chunk: Buffer) => {
+          chunks.push(chunk);
+        });
         req.on('end', () => {
           const raw = Buffer.concat(chunks).toString('utf8');
           receivedPayloads.push(JSON.parse(raw) as Record<string, unknown>);
@@ -1365,7 +1506,9 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
       });
 
       await new Promise<void>((resolve) => {
-        webhookServer.listen(0, '127.0.0.1', () => resolve());
+        webhookServer.listen(0, '127.0.0.1', () => {
+          resolve();
+        });
       });
 
       const addr = webhookServer.address();
@@ -1390,20 +1533,28 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
           .send({ email: 'bob@example.com' });
 
         expect(resetRes.status).toBe(200);
-        expect(resetRes.body.data).toEqual({ success: true });
+        expect(readBody<ApiItemResponse<SuccessPayload>>(resetRes).data).toEqual({
+          success: true,
+        });
         expect(receivedPayloads).toHaveLength(1);
-        expect(receivedPayloads[0]).toMatchObject({
+        const firstPayload = receivedPayloads[0];
+        expect(firstPayload).toMatchObject({
           from: 'security@baas.example',
           to: 'bob@example.com',
           subject: 'Reset your password',
         });
-        expect(String(receivedPayloads[0]?.text)).toContain(
-          'https://app.baas.example/reset?token=',
-        );
+        expect(typeof firstPayload?.text).toBe('string');
+        expect(firstPayload?.text).toContain('https://app.baas.example/reset?token=');
       } finally {
         await webhookBaas.stop();
         await new Promise<void>((resolve, reject) => {
-          webhookServer.close((err) => (err ? reject(err) : resolve()));
+          webhookServer.close((err) => {
+            if (err) {
+              reject(err);
+            } else {
+              resolve();
+            }
+          });
         });
       }
     });

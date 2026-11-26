@@ -9,7 +9,7 @@ describe('startTestPostgres', () => {
   });
 
   afterAll(async () => {
-    await pgInstance?.stop();
+    await pgInstance.stop();
   });
 
   it('connects to a real Postgres 14+ server and resets public schema cleanly', async () => {
@@ -23,11 +23,13 @@ describe('startTestPostgres', () => {
       'CREATE TABLE smoke_items (id bigserial PRIMARY KEY, name text)',
     );
     await pgInstance.pool.query("INSERT INTO smoke_items (name) VALUES ('hello')");
-    const rows = await pgInstance.pool.query('SELECT name FROM smoke_items');
+    const rows = await pgInstance.pool.query<{ name: string }>(
+      'SELECT name FROM smoke_items',
+    );
     expect(rows.rows).toEqual([{ name: 'hello' }]);
 
     await pgInstance.resetSchema();
-    const afterReset = await pgInstance.pool.query(
+    const afterReset = await pgInstance.pool.query<{ reg: string | null }>(
       "SELECT to_regclass('public.smoke_items') AS reg",
     );
     expect(afterReset.rows[0]?.reg).toBeNull();

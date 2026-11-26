@@ -10,6 +10,48 @@ import {
   type WriteLifecycleEvent,
 } from '../index.js';
 
+interface ApiItemResponse<T = Record<string, unknown>> {
+  data: T;
+}
+
+interface ApiListResponse<T = Record<string, unknown>> {
+  data: T[];
+  meta?: Record<string, unknown>;
+}
+
+interface ApiErrorResponse {
+  error: {
+    code: string;
+    message: string;
+    details?: unknown;
+  };
+}
+
+interface LoginPayload {
+  access_token: string;
+  refresh_token: string;
+  user: {
+    id: string;
+    email: string;
+    kind: string;
+    is_admin: boolean;
+  };
+}
+
+interface StringIdRecord {
+  id: string;
+  [key: string]: unknown;
+}
+
+interface IdRecord {
+  id: string | number;
+  [key: string]: unknown;
+}
+
+function readBody<T>(res: { body: T }): T {
+  return res.body;
+}
+
 describe('Security & Cleanup Hardening End-to-End Integration', () => {
   let pg: TestPostgresInstance;
   let server: BaasServerInstance;
@@ -104,8 +146,9 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
       password: 'super-secret-password',
     });
     expect(adminLoginRes.status).toBe(200);
-    adminAccessToken = adminLoginRes.body.data.access_token as string;
-    adminUserId = adminLoginRes.body.data.user.id as string;
+    const adminLoginData = readBody<ApiItemResponse<LoginPayload>>(adminLoginRes).data;
+    adminAccessToken = adminLoginData.access_token;
+    adminUserId = adminLoginData.user.id;
 
     const bobPasswordHash = await hashPassword('bob-hardening-password');
     const createBobRes = await request(server.app)
@@ -119,23 +162,20 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
         status: 'active',
       });
     expect(createBobRes.status).toBe(201);
-    bobId = createBobRes.body.data.id as string;
+    bobId = readBody<ApiItemResponse<StringIdRecord>>(createBobRes).data.id;
 
     const bobLoginRes = await request(server.app).post('/system/login').send({
       email: 'bob@example.com',
       password: 'bob-hardening-password',
     });
     expect(bobLoginRes.status).toBe(200);
-    bobAccessToken = bobLoginRes.body.data.access_token as string;
+    bobAccessToken =
+      readBody<ApiItemResponse<LoginPayload>>(bobLoginRes).data.access_token;
   });
 
   afterAll(async () => {
-    if (server) {
-      await server.stop();
-    }
-    if (pg) {
-      await pg.stop();
-    }
+    await server.stop();
+    await pg.stop();
   });
 
   describe('1. Pool Re-Entrancy Under Tiny Pool (databasePoolMax: 2)', () => {
@@ -193,7 +233,7 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
         .set('Authorization', `Bearer ${adminAccessToken}`)
         .send({
           user_id: bobId,
-          policy_id: policyRes.body.data.id as string,
+          policy_id: readBody<ApiItemResponse<StringIdRecord>>(policyRes).data.id,
         });
       expect(grantRes.status).toBe(201);
 
@@ -209,7 +249,7 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
             owner_user_id: bobId,
           });
         expect(projRes.status).toBe(201);
-        const projectId = String(projRes.body.data.id);
+        const projectId = String(readBody<ApiItemResponse<IdRecord>>(projRes).data.id);
         seedProjectIds.push(projectId);
 
         const taskRes = await request(server.app)
@@ -305,16 +345,25 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
       expect(elapsedMs).toBeLessThan(3000);
 
       responses.forEach((res, idx) => {
-        expect(res.status).toBe(concurrentSpecs[idx]!.expectedStatus);
+        const spec = concurrentSpecs[idx];
+        expect(spec).toBeDefined();
+        expect(res.status).toBe(spec?.expectedStatus);
       });
 
       // Verify nested GET responses include tasks arrays cleanly
       for (const getIdx of [11, 12, 13, 14]) {
-        const bodyData = responses[getIdx]!.body.data as Array<{
-          id: string;
-          name: string;
-          tasks: Array<{ id: string; title: string }>;
-        }>;
+        const getRes = responses[getIdx];
+        expect(getRes).toBeDefined();
+        if (!getRes) {
+          throw new Error(`Missing response at index ${getIdx}`);
+        }
+        const bodyData = readBody<
+          ApiListResponse<{
+            id: string;
+            name: string;
+            tasks: Array<{ id: string; title: string }>;
+          }>
+        >(getRes).data;
         expect(Array.isArray(bodyData)).toBe(true);
         expect(bodyData.length).toBeGreaterThanOrEqual(4);
         expect(Array.isArray(bodyData[0]?.tasks)).toBe(true);
@@ -342,7 +391,7 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
         .get('/system/users')
         .set('Authorization', `Bearer ${adminAccessToken}`);
       expect(listRes.status).toBe(200);
-      const users = listRes.body.data as Array<Record<string, unknown>>;
+      const users = readBody<ApiListResponse>(listRes).data;
       expect(users.length).toBeGreaterThanOrEqual(2);
       for (const user of users) {
         expect(user).not.toHaveProperty('password_hash');
@@ -353,8 +402,9 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
         .get(`/system/users/${adminUserId}`)
         .set('Authorization', `Bearer ${adminAccessToken}`);
       expect(byIdRes.status).toBe(200);
-      expect(byIdRes.body.data.id).toBe(adminUserId);
-      expect(byIdRes.body.data).not.toHaveProperty('password_hash');
+      const adminUser = readBody<ApiItemResponse<StringIdRecord>>(byIdRes).data;
+      expect(adminUser.id).toBe(adminUserId);
+      expect(adminUser).not.toHaveProperty('password_hash');
     });
 
     it('rejects explicit fields, filter, and sort referencing password_hash with 400 UNKNOWN_FIELD even for Admin', async () => {
@@ -363,7 +413,7 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
         .query({ fields: 'id,password_hash' })
         .set('Authorization', `Bearer ${adminAccessToken}`);
       expect(fieldsRes.status).toBe(400);
-      expect(fieldsRes.body.error.code).toBe('UNKNOWN_FIELD');
+      expect(readBody<ApiErrorResponse>(fieldsRes).error.code).toBe('UNKNOWN_FIELD');
 
       const filterRes = await request(server.app)
         .get('/system/users')
@@ -374,14 +424,14 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
         })
         .set('Authorization', `Bearer ${adminAccessToken}`);
       expect(filterRes.status).toBe(400);
-      expect(filterRes.body.error.code).toBe('UNKNOWN_FIELD');
+      expect(readBody<ApiErrorResponse>(filterRes).error.code).toBe('UNKNOWN_FIELD');
 
       const sortRes = await request(server.app)
         .get('/system/users')
         .query({ sort: 'password_hash' })
         .set('Authorization', `Bearer ${adminAccessToken}`);
       expect(sortRes.status).toBe(400);
-      expect(sortRes.body.error.code).toBe('UNKNOWN_FIELD');
+      expect(readBody<ApiErrorResponse>(sortRes).error.code).toBe('UNKNOWN_FIELD');
     });
 
     it('accepts password_hash on POST /system/users (201) while redacting it from res.body.data and ServerPlugin.onAfterWrite', async () => {
@@ -400,15 +450,16 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
         });
 
       expect(createRes.status).toBe(201);
-      expect(createRes.body.data).toMatchObject({
+      const createdUser = readBody<ApiItemResponse<StringIdRecord>>(createRes).data;
+      expect(createdUser).toMatchObject({
         email: 'test-redact@example.com',
         kind: 'human',
         is_admin: false,
         status: 'active',
       });
-      expect(createRes.body.data).not.toHaveProperty('password_hash');
+      expect(createdUser).not.toHaveProperty('password_hash');
 
-      const createdId = createRes.body.data.id as string;
+      const createdId = createdUser.id;
 
       // Confirm hash was genuinely persisted in Postgres
       const dbUser = await pg.pool.query<{ password_hash: string | null }>(
@@ -422,9 +473,11 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
         (ev) => ev.table === 'system_users' && ev.record.id === createdId,
       );
       expect(matchingEvents).toHaveLength(1);
-      expect(matchingEvents[0]!.action).toBe('create');
-      expect(matchingEvents[0]!.record.email).toBe('test-redact@example.com');
-      expect(matchingEvents[0]!.record).not.toHaveProperty('password_hash');
+      const createdEvent = matchingEvents[0];
+      expect(createdEvent).toBeDefined();
+      expect(createdEvent?.action).toBe('create');
+      expect(createdEvent?.record.email).toBe('test-redact@example.com');
+      expect(createdEvent?.record).not.toHaveProperty('password_hash');
     });
 
     it('omits password_hash on nested relation reads (projects.owner_id -> system_users.id via GET /projects?fields=id,owner.*)', async () => {
@@ -438,7 +491,7 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
           owner_id: adminUserId,
         });
       expect(createProjRes.status).toBe(201);
-      const projId = String(createProjRes.body.data.id);
+      const projId = String(readBody<ApiItemResponse<IdRecord>>(createProjRes).data.id);
 
       const nestedRes = await request(server.app)
         .get('/projects')
@@ -446,18 +499,20 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
         .set('Authorization', `Bearer ${adminAccessToken}`);
 
       expect(nestedRes.status).toBe(200);
-      const rows = nestedRes.body.data as Array<{
-        id: string;
-        owner: Record<string, unknown> | null;
-      }>;
-      const target = rows.find((r) => String(r.id) === projId);
+      const rows = readBody<
+        ApiListResponse<{
+          id: string;
+          owner: Record<string, unknown> | null;
+        }>
+      >(nestedRes).data;
+      const target = rows.find((r) => r.id === projId);
       expect(target).toBeDefined();
-      expect(target!.owner).toMatchObject({
+      expect(target?.owner).toMatchObject({
         id: adminUserId,
         email: 'boss@example.com',
         is_admin: true,
       });
-      expect(target!.owner).not.toHaveProperty('password_hash');
+      expect(target?.owner).not.toHaveProperty('password_hash');
 
       // Explicit nested selection of owner.password_hash also returns 400 UNKNOWN_FIELD
       const explicitNestedHashRes = await request(server.app)
@@ -465,7 +520,9 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
         .query({ fields: 'id,owner.password_hash' })
         .set('Authorization', `Bearer ${adminAccessToken}`);
       expect(explicitNestedHashRes.status).toBe(400);
-      expect(explicitNestedHashRes.body.error.code).toBe('UNKNOWN_FIELD');
+      expect(readBody<ApiErrorResponse>(explicitNestedHashRes).error.code).toBe(
+        'UNKNOWN_FIELD',
+      );
     });
   });
 
@@ -526,8 +583,8 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
         .post('/system/role_policies')
         .set('Authorization', `Bearer ${adminAccessToken}`)
         .send({
-          role_id: publicRoleRes.body.data.id as string,
-          policy_id: policyRes.body.data.id as string,
+          role_id: readBody<ApiItemResponse<StringIdRecord>>(publicRoleRes).data.id,
+          policy_id: readBody<ApiItemResponse<StringIdRecord>>(policyRes).data.id,
         });
       expect(linkRes.status).toBe(201);
     });
@@ -539,15 +596,17 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
     it('returns [] (0 rows) for unauthenticated GET /projects and never matches owner_user_id IS NULL rows', async () => {
       const anonRes = await request(server.app).get('/projects');
       expect(anonRes.status).toBe(200);
-      expect(anonRes.body.data).toEqual([]);
+      expect(readBody<ApiListResponse>(anonRes).data).toEqual([]);
 
       // Sanity check: authenticated Bob only sees his own row (and still never sees NULL row)
       const bobRes = await request(server.app)
         .get('/projects')
         .set('Authorization', `Bearer ${bobAccessToken}`);
       expect(bobRes.status).toBe(200);
-      expect(bobRes.body.data).toHaveLength(1);
-      expect(bobRes.body.data[0]?.owner_user_id).toBe(bobId);
+      const bobProjects =
+        readBody<ApiListResponse<{ owner_user_id: string | null }>>(bobRes).data;
+      expect(bobProjects).toHaveLength(1);
+      expect(bobProjects[0]?.owner_user_id).toBe(bobId);
     });
   });
 
@@ -573,7 +632,9 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
           owner_user_id: adminUserId,
         });
       expect(otherPubRes.status).toBe(201);
-      otherPublishedProjectId = String(otherPubRes.body.data.id);
+      otherPublishedProjectId = String(
+        readBody<ApiItemResponse<IdRecord>>(otherPubRes).data.id,
+      );
 
       // 2) Bob's already-published project with Bob's internal_budget
       const bobPubRes = await request(server.app)
@@ -588,7 +649,9 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
           owner_user_id: bobId,
         });
       expect(bobPubRes.status).toBe(201);
-      bobPublishedProjectId = String(bobPubRes.body.data.id);
+      bobPublishedProjectId = String(
+        readBody<ApiItemResponse<IdRecord>>(bobPubRes).data.id,
+      );
 
       // 3) Bob's draft project with Bob's internal_budget
       const bobDraftRes = await request(server.app)
@@ -603,7 +666,9 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
           owner_user_id: bobId,
         });
       expect(bobDraftRes.status).toBe(201);
-      bobDraftProjectId = String(bobDraftRes.body.data.id);
+      bobDraftProjectId = String(
+        readBody<ApiItemResponse<IdRecord>>(bobDraftRes).data.id,
+      );
 
       // Update Policy A: fields ['pinned'], rowFilter status='published', checkFilter null
       const policyARes = await request(server.app)
@@ -676,10 +741,10 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
       expect(policyR2Res.status).toBe(201);
 
       for (const policyId of [
-        policyARes.body.data.id as string,
-        policyBRes.body.data.id as string,
-        policyR1Res.body.data.id as string,
-        policyR2Res.body.data.id as string,
+        readBody<ApiItemResponse<StringIdRecord>>(policyARes).data.id,
+        readBody<ApiItemResponse<StringIdRecord>>(policyBRes).data.id,
+        readBody<ApiItemResponse<StringIdRecord>>(policyR1Res).data.id,
+        readBody<ApiItemResponse<StringIdRecord>>(policyR2Res).data.id,
       ]) {
         const grantRes = await request(server.app)
           .post('/system/user_policies')
@@ -719,7 +784,7 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
         .set('Authorization', `Bearer ${bobAccessToken}`)
         .send({ title: 'Hijacked' });
       expect(hijackTitleRes.status).toBe(404);
-      expect(hijackTitleRes.body.error.code).toBe('NOT_FOUND');
+      expect(readBody<ApiErrorResponse>(hijackTitleRes).error.code).toBe('NOT_FOUND');
 
       // 3. Bob CANNOT PATCH title: 'Edit' on his own already-published project (422 VALIDATION_ERROR due to Policy B's checkFilter)
       const editOwnPublishedRes = await request(server.app)
@@ -727,7 +792,9 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
         .set('Authorization', `Bearer ${bobAccessToken}`)
         .send({ title: 'Edit' });
       expect(editOwnPublishedRes.status).toBe(422);
-      expect(editOwnPublishedRes.body.error.code).toBe('VALIDATION_ERROR');
+      expect(readBody<ApiErrorResponse>(editOwnPublishedRes).error.code).toBe(
+        'VALIDATION_ERROR',
+      );
 
       // Verify neither title was mutated in Postgres
       const unchangedDb = await pg.pool.query<{ id: string; title: string }>(
@@ -745,7 +812,9 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
         .set('Authorization', `Bearer ${bobAccessToken}`)
         .send({ title: 'Bob Updated Draft Project' });
       expect(editOwnDraftRes.status).toBe(200);
-      expect(editOwnDraftRes.body.data.title).toBe('Bob Updated Draft Project');
+      expect(
+        readBody<ApiItemResponse<{ title: string }>>(editOwnDraftRes).data.title,
+      ).toBe('Bob Updated Draft Project');
     });
 
     it('masks internal_budget to null on rows authorized only by Policy R1 while returning Bob real internal_budget on his own rows', async () => {
@@ -755,17 +824,19 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
         .set('Authorization', `Bearer ${bobAccessToken}`);
 
       expect(listRes.status).toBe(200);
-      const rows = listRes.body.data as Array<{
-        id: string;
-        title: string;
-        internal_budget: number | null;
-      }>;
+      const rows = readBody<
+        ApiListResponse<{
+          id: string;
+          title: string;
+          internal_budget: number | null;
+        }>
+      >(listRes).data;
 
       expect(rows).toHaveLength(3);
 
-      const otherRow = rows.find((r) => String(r.id) === otherPublishedProjectId);
-      const bobPubRow = rows.find((r) => String(r.id) === bobPublishedProjectId);
-      const bobDraftRow = rows.find((r) => String(r.id) === bobDraftProjectId);
+      const otherRow = rows.find((r) => r.id === otherPublishedProjectId);
+      const bobPubRow = rows.find((r) => r.id === bobPublishedProjectId);
+      const bobDraftRow = rows.find((r) => r.id === bobDraftProjectId);
 
       expect(otherRow).toEqual({
         id: otherPublishedProjectId,
@@ -799,14 +870,14 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
           status: 'published',
         });
       expect(projRes.status).toBe(201);
-      taggedProjectId = String(projRes.body.data.id);
+      taggedProjectId = String(readBody<ApiItemResponse<IdRecord>>(projRes).data.id);
 
       const tagRes = await request(server.app)
         .post('/tags')
         .set('Authorization', `Bearer ${adminAccessToken}`)
         .send({ name: 'secret' });
       expect(tagRes.status).toBe(201);
-      const secretTagId = String(tagRes.body.data.id);
+      const secretTagId = String(readBody<ApiItemResponse<IdRecord>>(tagRes).data.id);
 
       const linkTagRes = await request(server.app)
         .post('/project_tags')
@@ -843,7 +914,8 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
         .set('Authorization', `Bearer ${adminAccessToken}`)
         .send({
           user_id: bobId,
-          policy_id: projectsAndTagsPolicyRes.body.data.id as string,
+          policy_id: readBody<ApiItemResponse<StringIdRecord>>(projectsAndTagsPolicyRes)
+            .data.id,
         });
       expect(grantRes.status).toBe(201);
     });
@@ -859,7 +931,9 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
         .query({ fields: 'id,tags.name' })
         .set('Authorization', `Bearer ${bobAccessToken}`);
       expect(fieldsBeforeRes.status).toBe(400);
-      expect(fieldsBeforeRes.body.error.code).toBe('UNKNOWN_FIELD');
+      expect(readBody<ApiErrorResponse>(fieldsBeforeRes).error.code).toBe(
+        'UNKNOWN_FIELD',
+      );
 
       const filterBeforeRes = await request(server.app)
         .get('/projects')
@@ -870,7 +944,9 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
         })
         .set('Authorization', `Bearer ${bobAccessToken}`);
       expect(filterBeforeRes.status).toBe(400);
-      expect(filterBeforeRes.body.error.code).toBe('UNKNOWN_FIELD');
+      expect(readBody<ApiErrorResponse>(filterBeforeRes).error.code).toBe(
+        'UNKNOWN_FIELD',
+      );
 
       // Now grant Bob read on `project_tags`
       const junctionPolicyRes = await request(server.app)
@@ -893,7 +969,7 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
         .set('Authorization', `Bearer ${adminAccessToken}`)
         .send({
           user_id: bobId,
-          policy_id: junctionPolicyRes.body.data.id as string,
+          policy_id: readBody<ApiItemResponse<StringIdRecord>>(junctionPolicyRes).data.id,
         });
       expect(grantJunctionRes.status).toBe(201);
 
@@ -903,7 +979,7 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
         .query({ fields: 'id,tags.name' })
         .set('Authorization', `Bearer ${bobAccessToken}`);
       expect(fieldsAfterRes.status).toBe(200);
-      expect(fieldsAfterRes.body.data).toEqual([
+      expect(readBody<ApiListResponse>(fieldsAfterRes).data).toEqual([
         {
           id: taggedProjectId,
           tags: [{ name: 'secret' }],
@@ -919,8 +995,9 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
         })
         .set('Authorization', `Bearer ${bobAccessToken}`);
       expect(filterAfterRes.status).toBe(200);
-      expect(filterAfterRes.body.data).toHaveLength(1);
-      expect(String(filterAfterRes.body.data[0]?.id)).toBe(taggedProjectId);
+      const filteredRows = readBody<ApiListResponse<IdRecord>>(filterAfterRes).data;
+      expect(filteredRows).toHaveLength(1);
+      expect(String(filteredRows[0]?.id)).toBe(taggedProjectId);
     });
   });
 
@@ -959,7 +1036,7 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
         .set('Authorization', `Bearer ${adminAccessToken}`)
         .send({
           user_id: bobId,
-          policy_id: policyRes.body.data.id as string,
+          policy_id: readBody<ApiItemResponse<StringIdRecord>>(policyRes).data.id,
         });
       expect(grantRes.status).toBe(201);
     });
@@ -973,7 +1050,7 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
         .post('/readonly_projects_view')
         .send([]);
       expect(postArrayRes.status).toBe(404);
-      expect(postArrayRes.body).toEqual({
+      expect(readBody<ApiErrorResponse>(postArrayRes)).toEqual({
         error: {
           code: 'NOT_FOUND',
           message: 'Resource not found',
@@ -984,7 +1061,7 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
         .post('/readonly_projects_view')
         .send({});
       expect(postObjectRes.status).toBe(404);
-      expect(postObjectRes.body).toEqual({
+      expect(readBody<ApiErrorResponse>(postObjectRes)).toEqual({
         error: {
           code: 'NOT_FOUND',
           message: 'Resource not found',
@@ -993,7 +1070,7 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
     });
 
     it('returns 404 NOT_FOUND ("Resource not found") on malformed PK :id for authorized GET/PATCH/DELETE /projects/:id and Admin GET /system/users/:id', async () => {
-      const expectedNotFoundBody = {
+      const expectedNotFoundBody: ApiErrorResponse = {
         error: {
           code: 'NOT_FOUND',
           message: 'Resource not found',
@@ -1004,26 +1081,26 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
         .get('/projects/not-a-bigint')
         .set('Authorization', `Bearer ${bobAccessToken}`);
       expect(getProjectRes.status).toBe(404);
-      expect(getProjectRes.body).toEqual(expectedNotFoundBody);
+      expect(readBody<ApiErrorResponse>(getProjectRes)).toEqual(expectedNotFoundBody);
 
       const patchProjectRes = await request(server.app)
         .patch('/projects/not-a-bigint')
         .set('Authorization', `Bearer ${bobAccessToken}`)
         .send({ title: 'Should Not Cast' });
       expect(patchProjectRes.status).toBe(404);
-      expect(patchProjectRes.body).toEqual(expectedNotFoundBody);
+      expect(readBody<ApiErrorResponse>(patchProjectRes)).toEqual(expectedNotFoundBody);
 
       const deleteProjectRes = await request(server.app)
         .delete('/projects/not-a-bigint')
         .set('Authorization', `Bearer ${bobAccessToken}`);
       expect(deleteProjectRes.status).toBe(404);
-      expect(deleteProjectRes.body).toEqual(expectedNotFoundBody);
+      expect(readBody<ApiErrorResponse>(deleteProjectRes)).toEqual(expectedNotFoundBody);
 
       const adminGetUserRes = await request(server.app)
         .get('/system/users/not-a-uuid')
         .set('Authorization', `Bearer ${adminAccessToken}`);
       expect(adminGetUserRes.status).toBe(404);
-      expect(adminGetUserRes.body).toEqual(expectedNotFoundBody);
+      expect(readBody<ApiErrorResponse>(adminGetUserRes)).toEqual(expectedNotFoundBody);
     });
   });
 });

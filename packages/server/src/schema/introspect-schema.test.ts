@@ -25,12 +25,8 @@ describe('DatabaseClient & Live Postgres Schema Introspection', () => {
   }, 60_000);
 
   afterAll(async () => {
-    if (dbClient) {
-      await dbClient.close();
-    }
-    if (pgInstance) {
-      await pgInstance.stop();
-    }
+    await dbClient.close();
+    await pgInstance.stop();
   });
 
   beforeEach(async () => {
@@ -415,8 +411,12 @@ describe('DatabaseClient & Live Postgres Schema Introspection', () => {
       status: 503,
     });
 
-    expect(() => assertUserCreatableTableName('posts')).not.toThrow();
-    expect(() => assertUserCreatableTableName('system_custom')).toThrowError(AppError);
+    expect(() => {
+      assertUserCreatableTableName('posts');
+    }).not.toThrow();
+    expect(() => {
+      assertUserCreatableTableName('system_custom');
+    }).toThrowError(AppError);
 
     try {
       assertUserCreatableTableName('system_users');

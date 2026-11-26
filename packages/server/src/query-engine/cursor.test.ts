@@ -63,18 +63,28 @@ const USER_ACTOR: RequestActor = {
   roleIds: ['member'],
 };
 
+function defined<T>(
+  value: T | null | undefined,
+  message = 'Expected value to be defined',
+): T {
+  if (value === null || value === undefined) {
+    throw new Error(message);
+  }
+  return value;
+}
+
 function createMockDb(
   handler?: (compiled: CompiledQuery) => QueryResult<Record<string, unknown>>,
 ): { db: Kysely<DynamicDatabase>; queries: CompiledQuery[] } {
   const queries: CompiledQuery[] = [];
 
   const connection: DatabaseConnection = {
-    async executeQuery<R>(compiledQuery: CompiledQuery): Promise<QueryResult<R>> {
+    executeQuery<R>(compiledQuery: CompiledQuery): Promise<QueryResult<R>> {
       queries.push(compiledQuery);
       if (handler) {
-        return handler(compiledQuery) as unknown as QueryResult<R>;
+        return Promise.resolve(handler(compiledQuery) as unknown as QueryResult<R>);
       }
-      return { rows: [] };
+      return Promise.resolve({ rows: [] });
     },
     streamQuery(): AsyncIterableIterator<never> {
       throw new Error('Streaming not used');
@@ -83,8 +93,8 @@ function createMockDb(
 
   const driver: Driver = {
     async init() {},
-    async acquireConnection() {
-      return connection;
+    acquireConnection(): Promise<DatabaseConnection> {
+      return Promise.resolve(connection);
     },
     async beginTransaction() {},
     async commitTransaction() {},
@@ -531,8 +541,10 @@ describe('Cursor & Sort Helpers', () => {
     expect(decoded.vals).toEqual([null, '9007199254740993']);
 
     // Tampered signature
-    const [pB64, sB64] = token.split('.');
-    const flippedSig = (sB64![0] === 'A' ? 'B' : 'A') + sB64!.slice(1);
+    const [rawPB64, rawSB64] = token.split('.');
+    const pB64 = defined(rawPB64, 'Expected payload segment');
+    const sB64 = defined(rawSB64, 'Expected signature segment');
+    const flippedSig = (sB64[0] === 'A' ? 'B' : 'A') + sB64.slice(1);
     expect(() =>
       decodeCursor(`${pB64}.${flippedSig}`, 'posts', sort, TEST_SECRET),
     ).toThrowError(AppError);
@@ -592,12 +604,16 @@ describe('Cursor & Sort Helpers', () => {
     // Non-canonical trailing-bit mutation on 43-char base64url HMAC-SHA256 signature
     const b64urlAlphabet =
       'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
-    const lastCharIdx = b64urlAlphabet.indexOf(sB64![sB64!.length - 1]!);
-    const mutatedLastChar = b64urlAlphabet[lastCharIdx ^ 1]!;
-    const nonCanonicalSig = sB64!.slice(0, -1) + mutatedLastChar;
+    const lastSigChar = defined(sB64[sB64.length - 1], 'Expected last signature char');
+    const lastCharIdx = b64urlAlphabet.indexOf(lastSigChar);
+    const mutatedLastChar = defined(
+      b64urlAlphabet[lastCharIdx ^ 1],
+      'Expected mutated base64url char',
+    );
+    const nonCanonicalSig = sB64.slice(0, -1) + mutatedLastChar;
     // Confirm Node's Buffer.from(..., 'base64url') decodes to the exact same 32 bytes
     expect(Buffer.from(nonCanonicalSig, 'base64url')).toEqual(
-      Buffer.from(sB64!, 'base64url'),
+      Buffer.from(sB64, 'base64url'),
     );
     expect(() =>
       decodeCursor(`${pB64}.${nonCanonicalSig}`, 'posts', sort, TEST_SECRET),
@@ -707,8 +723,9 @@ describe('Cursor & Sort Helpers', () => {
         const collected: SyntheticRow[] = [];
         let cursorToken: string | null = null;
         let safetyIterations = 0;
+        let hasMorePages = true;
 
-        while (true) {
+        while (hasMorePages) {
           safetyIterations += 1;
           expect(safetyIterations).toBeLessThanOrEqual(dataset.length + 2);
 
@@ -736,19 +753,19 @@ describe('Cursor & Sort Helpers', () => {
 
           if (!hasMore || page.length === 0) {
             cursorToken = null;
-            break;
+            hasMorePages = false;
+          } else {
+            const lastRow = defined(page[page.length - 1]);
+            cursorToken = encodeCursor(
+              {
+                v: 1,
+                t: table.name,
+                s: sort.map((s) => [s.field, s.direction]),
+                vals: sort.map((s) => lastRow[s.field as keyof SyntheticRow]),
+              },
+              TEST_SECRET,
+            );
           }
-
-          const lastRow = page[page.length - 1]!;
-          cursorToken = encodeCursor(
-            {
-              v: 1,
-              t: table.name,
-              s: sort.map((s) => [s.field, s.direction]),
-              vals: sort.map((s) => lastRow[s.field as keyof SyntheticRow]),
-            },
-            TEST_SECRET,
-          );
         }
 
         expect(collected).toEqual(expectedSorted);
@@ -801,7 +818,7 @@ describe('Filter Compiler & Query Executor', () => {
     });
 
     // 1. Policy rowFilter CAN filter on hidden `owner_id` when enforceFieldVisibility is false
-    const policyAst = parseFilterInput({ owner_id: { _eq: '$CURRENT_USER' } })!;
+    const policyAst = defined(parseFilterInput({ owner_id: { _eq: '$CURRENT_USER' } }));
     const policyExpr = await compileFilterToSql(policyAst, postsTable, {
       schemaRegistry: registry,
       accessGate,
@@ -824,14 +841,16 @@ describe('Filter Compiler & Query Executor', () => {
     ).rejects.toMatchObject({ code: 'UNKNOWN_FIELD', status: 400 });
 
     // 3. Complex filter with LIKE escaping + M2O + M2M nested relation filters + target rowFilter
-    const clientAst = parseFilterInput({
-      _and: [
-        { title: { _icontains: '100%_real\\test' } },
-        { score: { _neq: 5 } },
-        { author: { name: { _starts_with: 'Ada' } } },
-        { tags: { label: { _in: ['ts', 'sql'] } } },
-      ],
-    })!;
+    const clientAst = defined(
+      parseFilterInput({
+        _and: [
+          { title: { _icontains: '100%_real\\test' } },
+          { score: { _neq: 5 } },
+          { author: { name: { _starts_with: 'Ada' } } },
+          { tags: { label: { _in: ['ts', 'sql'] } } },
+        ],
+      }),
+    );
 
     const clientExpr = await compileFilterToSql(clientAst, postsTable, {
       schemaRegistry: registry,
@@ -916,7 +935,7 @@ describe('Filter Compiler & Query Executor', () => {
     // Only 2 SQL queries executed: 1 for root + nested M2O + nested M2M, and 1 for total_count!
     expect(queries.length).toBe(2);
     // Verify int8 cast to ::text inside jsonb_build_object
-    expect(queries[0]!.sql).toContain(`("__root"."id")::text`);
+    expect(defined(queries[0]).sql).toContain(`("__root"."id")::text`);
     expect(listRes.data).toHaveLength(1);
     expect(listRes.data[0]?.id).toBe('9007199254740993');
     expect(listRes.meta?.total_count).toBe(2);
@@ -932,7 +951,7 @@ describe('Filter Compiler & Query Executor', () => {
         actor: ADMIN_ACTOR,
         table: postsTable,
         offset: 10,
-        after: listRes.meta!.next_cursor!,
+        after: defined(listRes.meta?.next_cursor),
       }),
     ).rejects.toMatchObject({ code: 'BAD_REQUEST' });
 
@@ -975,7 +994,9 @@ describe('Filter Compiler & Query Executor', () => {
     });
 
     expect(aggMock.queries).toHaveLength(1);
-    expect(aggMock.queries[0]!.sql).toContain(`LEFT JOIN "public"."users" AS "__grp_1"`);
+    expect(defined(aggMock.queries[0]).sql).toContain(
+      `LEFT JOIN "public"."users" AS "__grp_1"`,
+    );
     expect(aggRes.data).toEqual([
       {
         'author.country': 'UK',
@@ -991,17 +1012,19 @@ describe('Filter Compiler & Query Executor', () => {
     const accessGate = createAccessGate({ bootstrapOpenAccess: true });
 
     const fixedNow = new Date('2026-11-25T15:30:00.000Z');
-    const edgeFilterAst = parseFilterInput({
-      _and: [
-        { score: { _in: [] } },
-        { title: { _nin: [] } },
-        { author_id: { _eq: null } },
-        { name: { _neq: null } },
-        { score: { _null: false } },
-        { name: { _nnull: false } },
-        { created_at: { _lte: '$NOW' } },
-      ],
-    })!;
+    const edgeFilterAst = defined(
+      parseFilterInput({
+        _and: [
+          { score: { _in: [] } },
+          { title: { _nin: [] } },
+          { author_id: { _eq: null } },
+          { name: { _neq: null } },
+          { score: { _null: false } },
+          { name: { _nnull: false } },
+          { created_at: { _lte: '$NOW' } },
+        ],
+      }),
+    );
 
     const compiledEdge = sql`${await compileFilterToSql(edgeFilterAst, postsTable, {
       schemaRegistry: registry,
@@ -1050,8 +1073,9 @@ describe('Filter Compiler & Query Executor', () => {
       meta: 'cursor',
     });
 
-    expect(o2mMock.queries[0]!.sql).toContain(`COALESCE((SELECT jsonb_agg(`);
-    expect(o2mMock.queries[0]!.sql).toContain(`'[]'::jsonb)`);
+    const firstO2mSql = defined(o2mMock.queries[0]).sql;
+    expect(firstO2mSql).toContain(`COALESCE((SELECT jsonb_agg(`);
+    expect(firstO2mSql).toContain(`'[]'::jsonb)`);
     expect(o2mRes.meta?.next_cursor).toBeNull();
 
     // Enforces maxPageLimit, maxNestingDepth, and maxFieldsPerRequest
@@ -1099,7 +1123,7 @@ describe('Filter Compiler & Query Executor', () => {
     const anonActor: RequestActor = { userId: null, isAdmin: false, roleIds: [] };
 
     for (const op of ['_eq', '_neq', '_lt', '_lte', '_gt', '_gte'] as const) {
-      const ast = parseFilterInput({ owner_id: { [op]: '$CURRENT_USER' } })!;
+      const ast = defined(parseFilterInput({ owner_id: { [op]: '$CURRENT_USER' } }));
       const expr = await compileFilterToSql(ast, postsTable, {
         schemaRegistry: registry,
         accessGate,
@@ -1112,7 +1136,9 @@ describe('Filter Compiler & Query Executor', () => {
       expect(compiled.parameters).toEqual([]);
     }
 
-    const singleInAst = parseFilterInput({ owner_id: { _in: ['$CURRENT_USER'] } })!;
+    const singleInAst = defined(
+      parseFilterInput({ owner_id: { _in: ['$CURRENT_USER'] } }),
+    );
     const singleInCompiled = sql`${await compileFilterToSql(singleInAst, postsTable, {
       schemaRegistry: registry,
       accessGate,
@@ -1122,9 +1148,11 @@ describe('Filter Compiler & Query Executor', () => {
     })}`.compile(db);
     expect(singleInCompiled.sql).toBe('false');
 
-    const mixedInAst = parseFilterInput({
-      owner_id: { _in: ['$CURRENT_USER', 'public-id'] },
-    })!;
+    const mixedInAst = defined(
+      parseFilterInput({
+        owner_id: { _in: ['$CURRENT_USER', 'public-id'] },
+      }),
+    );
     const mixedInCompiled = sql`${await compileFilterToSql(mixedInAst, postsTable, {
       schemaRegistry: registry,
       accessGate,
@@ -1153,7 +1181,7 @@ describe('Filter Compiler & Query Executor', () => {
       },
     });
 
-    const m2mFilterAst = parseFilterInput({ tags: { label: { _eq: 'ts' } } })!;
+    const m2mFilterAst = defined(parseFilterInput({ tags: { label: { _eq: 'ts' } } }));
 
     // Client filter throws UNKNOWN_FIELD when junction table is denied
     await expect(
@@ -1236,7 +1264,7 @@ describe('Filter Compiler & Query Executor', () => {
       fields: 'id,tags.label',
       limit: 5,
     });
-    expect(listMock.queries[0]!.sql).toContain(`"__junc_1"."tag_id" >= $`);
+    expect(defined(listMock.queries[0]).sql).toContain(`"__junc_1"."tag_id" >= $`);
   });
 
   it('blocks write-only credentials, masks rule-scoped fields, validates PK syntax & min/max types, and propagates executor', async () => {
@@ -1252,7 +1280,7 @@ describe('Filter Compiler & Query Executor', () => {
       makeCol('password_hash'),
       makeCol('meta', { dataType: 'jsonb', udtName: 'jsonb', jsonType: 'object' }),
     ]);
-    registry.tables.set('system_users', systemUsersTable);
+    (registry.tables as Map<string, TableSchema>).set('system_users', systemUsersTable);
 
     const seenExecutors: unknown[] = [];
     const ruleMaskGate = createAccessGate({
@@ -1295,8 +1323,9 @@ describe('Filter Compiler & Query Executor', () => {
 
     expect(seenExecutors.length).toBeGreaterThan(0);
     expect(seenExecutors.every((ex) => ex === maskMock.db)).toBe(true);
-    expect(maskMock.queries[0]!.sql).toContain(`CASE WHEN "__root"."author_id" = `);
-    expect(maskMock.queries[0]!.sql).toContain(`THEN "__root"."owner_id" ELSE NULL END`);
+    const maskQuerySql = defined(maskMock.queries[0]).sql;
+    expect(maskQuerySql).toContain(`CASE WHEN "__root"."author_id" = `);
+    expect(maskQuerySql).toContain(`THEN "__root"."owner_id" ELSE NULL END`);
 
     // Write-only `password_hash` excluded from `*` even for ADMIN_ACTOR and rejected on explicit reference
     const openGate = createAccessGate({ bootstrapOpenAccess: true });
@@ -1311,7 +1340,7 @@ describe('Filter Compiler & Query Executor', () => {
       fields: '*',
       limit: 5,
     });
-    expect(adminMock.queries[0]!.sql).not.toContain('password_hash');
+    expect(defined(adminMock.queries[0]).sql).not.toContain('password_hash');
 
     await expect(
       executeListQuery({
@@ -1338,16 +1367,13 @@ describe('Filter Compiler & Query Executor', () => {
     ).rejects.toMatchObject({ code: 'UNKNOWN_FIELD' });
 
     // PK syntax validation before SQL
+    const sysUserIdCol = defined(systemUsersTable.columns.get('id'));
+    const postIdCol = defined(postsTable.columns.get('id'));
     expect(
-      isValidPrimaryKeyValue(
-        '550e8400-e29b-41d4-a716-446655440000',
-        systemUsersTable.columns.get('id')!,
-      ),
+      isValidPrimaryKeyValue('550e8400-e29b-41d4-a716-446655440000', sysUserIdCol),
     ).toBe(true);
-    expect(
-      isValidPrimaryKeyValue('not-a-uuid', systemUsersTable.columns.get('id')!),
-    ).toBe(false);
-    expect(isValidPrimaryKeyValue('abc', postsTable.columns.get('id')!)).toBe(false);
+    expect(isValidPrimaryKeyValue('not-a-uuid', sysUserIdCol)).toBe(false);
+    expect(isValidPrimaryKeyValue('abc', postIdCol)).toBe(false);
 
     const pkMock = createMockDb();
     await expect(

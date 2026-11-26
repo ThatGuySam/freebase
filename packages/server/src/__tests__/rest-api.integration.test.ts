@@ -30,6 +30,16 @@ interface SingleResponse<T = Record<string, unknown>> {
   data: T;
 }
 
+function defined<T>(
+  value: T | null | undefined,
+  message = 'Expected value to be defined',
+): T {
+  if (value === null || value === undefined) {
+    throw new Error(message);
+  }
+  return value;
+}
+
 const WIDE_COLUMN_DEFS = Array.from({ length: 60 }, (_, idx) => {
   const num = String(idx + 1).padStart(2, '0');
   const pgType = idx < 30 ? 'integer' : 'text';
@@ -147,12 +157,8 @@ describe('REST API, Query Engine, Cursors, Aggregates & Batch Integration Suite'
   }, 60_000);
 
   afterAll(async () => {
-    if (server) {
-      await server.stop();
-    }
-    if (pg) {
-      await pg.stop();
-    }
+    await server.stop();
+    await pg.stop();
   });
 
   beforeEach(async () => {
@@ -247,7 +253,7 @@ describe('REST API, Query Engine, Cursors, Aggregates & Batch Integration Suite'
         userId: null,
       });
       expect(typeof entry?.durationMs).toBe('number');
-      expect(entry!.durationMs).toBeGreaterThanOrEqual(0);
+      expect(defined(entry).durationMs).toBeGreaterThanOrEqual(0);
     });
 
     it('enforces CORS_ORIGINS allowlist for allowed vs disallowed origins', async () => {
@@ -486,7 +492,7 @@ describe('REST API, Query Engine, Cursors, Aggregates & Batch Integration Suite'
         `/posts?filter=${encodeURIComponent(JSON.stringify({ id: { _eq: postId } }))}&fields=id,metadata,published_at,author.created_at,author.bio`,
       );
       expect(listPosts.status).toBe(200);
-      const fetched = (listPosts.body as ListResponse).data[0]!;
+      const fetched = defined((listPosts.body as ListResponse).data[0]);
       expect(fetched.metadata).toEqual(['ts', 'pg']);
       expect(fetched.published_at).toBe('2026-07-04T10:00:00.000Z');
 
@@ -611,23 +617,23 @@ describe('REST API, Query Engine, Cursors, Aggregates & Batch Integration Suite'
       const orgs = (res.body as ListResponse).data;
       expect(orgs).toHaveLength(2);
 
-      const acme = orgs[0]!;
+      const acme = defined(orgs[0]);
       expect(acme.id).toBe('9007199254740993');
       expect(acme.name).toBe('Acme Research');
       const acmeAuthors = acme.authors as Array<Record<string, unknown>>;
       expect(acmeAuthors).toHaveLength(2);
 
-      const grace = acmeAuthors.find((a) => a.name === 'Grace Hopper')!;
+      const grace = defined(acmeAuthors.find((a) => a.name === 'Grace Hopper'));
       expect(grace.posts).toEqual([]);
 
-      const ada = acmeAuthors.find((a) => a.name === 'Ada Lovelace')!;
+      const ada = defined(acmeAuthors.find((a) => a.name === 'Ada Lovelace'));
       expect(ada.id).toBe('9007199254740993');
       const adaPosts = ada.posts as Array<Record<string, unknown>>;
       expect(adaPosts).toHaveLength(2);
 
-      const enginePost = adaPosts.find(
-        (p) => p.title === 'Analytical Engines in Postgres',
-      )!;
+      const enginePost = defined(
+        adaPosts.find((p) => p.title === 'Analytical Engines in Postgres'),
+      );
       const engineComments = enginePost.comments as Array<Record<string, unknown>>;
       expect(engineComments).toHaveLength(4);
       expect(engineComments.map((c) => c.body)).toContain('First approved comment');
@@ -642,12 +648,12 @@ describe('REST API, Query Engine, Cursors, Aggregates & Batch Integration Suite'
       );
       expect(m2oRes.status).toBe(200);
       const m2oPosts = (m2oRes.body as ListResponse).data;
-      const linuxPost = m2oPosts.find((p) => p.id === '2003')!;
+      const linuxPost = defined(m2oPosts.find((p) => p.id === '2003'));
       expect(linuxPost.author).toEqual({
         id: '9007199254740995',
         name: 'Linus Torvalds',
       });
-      const orphanPost = m2oPosts.find((p) => p.id === '2004')!;
+      const orphanPost = defined(m2oPosts.find((p) => p.id === '2004'));
       expect(orphanPost.author).toBeNull();
 
       // O2M
@@ -656,9 +662,9 @@ describe('REST API, Query Engine, Cursors, Aggregates & Batch Integration Suite'
       );
       expect(o2mRes.status).toBe(200);
       const o2mPosts = (o2mRes.body as ListResponse).data;
-      const orphanComments = o2mPosts.find((p) => p.id === '2004')!.comments;
+      const orphanComments = defined(o2mPosts.find((p) => p.id === '2004')).comments;
       expect(orphanComments).toEqual([]);
-      const adaMainComments = o2mPosts.find((p) => p.id === '9007199254740993')!
+      const adaMainComments = defined(o2mPosts.find((p) => p.id === '9007199254740993'))
         .comments as Array<Record<string, unknown>>;
       expect(adaMainComments).toHaveLength(4);
 
@@ -668,7 +674,7 @@ describe('REST API, Query Engine, Cursors, Aggregates & Batch Integration Suite'
       );
       expect(postsTagsRes.status).toBe(200);
       const postsWithTags = (postsTagsRes.body as ListResponse).data;
-      const adaPostTags = postsWithTags.find((p) => p.id === '9007199254740993')!
+      const adaPostTags = defined(postsWithTags.find((p) => p.id === '9007199254740993'))
         .tags as Array<Record<string, unknown>>;
       expect(adaPostTags.map((t) => t.slug)).toEqual(['featured', 'database']);
 
@@ -678,7 +684,7 @@ describe('REST API, Query Engine, Cursors, Aggregates & Batch Integration Suite'
       );
       expect(tagsPostsRes.status).toBe(200);
       const tagsWithPosts = (tagsPostsRes.body as ListResponse).data;
-      const featuredTag = tagsWithPosts.find((t) => t.slug === 'featured')!;
+      const featuredTag = defined(tagsWithPosts.find((t) => t.slug === 'featured'));
       const featuredPosts = featuredTag.posts as Array<Record<string, unknown>>;
       expect(featuredPosts.map((p) => p.title)).toEqual([
         'Linux I/O Scheduling',
@@ -702,7 +708,7 @@ describe('REST API, Query Engine, Cursors, Aggregates & Batch Integration Suite'
       );
 
       expect(res.status).toBe(200);
-      const post = (res.body as ListResponse).data[0]!;
+      const post = defined((res.body as ListResponse).data[0]);
       const comments = post.comments as Array<Record<string, unknown>>;
 
       // Comment 3004 is unapproved (filtered out). Remaining approved IDs are:
@@ -729,7 +735,7 @@ describe('REST API, Query Engine, Cursors, Aggregates & Batch Integration Suite'
       const rows = (listRes.body as ListResponse).data;
       expect(rows).toHaveLength(1);
 
-      const row = rows[0]!;
+      const row = defined(rows[0]);
       expect(Object.keys(row)).toHaveLength(61);
       expect(typeof row.id).toBe('string');
       for (const col of WIDE_COLUMN_DEFS) {
@@ -907,9 +913,10 @@ describe('REST API, Query Engine, Cursors, Aggregates & Batch Integration Suite'
       const valuesSql: string[] = [];
       const params: unknown[] = [];
       for (let i = 0; i < 75; i += 1) {
-        const score = scorePool[i % scorePool.length]!;
+        const score = scorePool[i % scorePool.length] ?? null;
         // Deliberately repeat (score, title) pairs so PK tiebreaker (id ASC) is exercised too
-        const title = `${titlePool[Math.floor(i / 5) % titlePool.length]!}-${String(i % 4)}`;
+        const baseTitle = defined(titlePool[Math.floor(i / 5) % titlePool.length]);
+        const title = `${baseTitle}-${String(i % 4)}`;
         const status = i % 2 === 0 ? 'published' : 'draft';
         const baseIdx = i * 3;
         valuesSql.push(`($${baseIdx + 1}, $${baseIdx + 2}, $${baseIdx + 3})`);
@@ -934,9 +941,10 @@ describe('REST API, Query Engine, Cursors, Aggregates & Batch Integration Suite'
       const walkedRows: Array<Record<string, unknown>> = [];
       let cursor: string | null | undefined = undefined;
       let pageCount = 0;
+      let hasMorePages = true;
 
-      while (true) {
-        const cursorQuery: string = cursor ? `&after=${encodeURIComponent(cursor)}` : '';
+      while (hasMorePages) {
+        const cursorQuery = cursor ? `&after=${encodeURIComponent(cursor)}` : '';
         const pageRes = await request(server.app).get(
           `/posts?sort=-score,title&limit=11&meta=cursor&fields=id,title,score${cursorQuery}`,
         );
@@ -948,10 +956,11 @@ describe('REST API, Query Engine, Cursors, Aggregates & Batch Integration Suite'
 
         cursor = pageBody.meta?.next_cursor;
         if (cursor === null) {
-          break;
+          hasMorePages = false;
+        } else {
+          expect(typeof cursor).toBe('string');
+          expect(pageCount).toBeLessThanOrEqual(10);
         }
-        expect(typeof cursor).toBe('string');
-        expect(pageCount).toBeLessThanOrEqual(10);
       }
 
       expect(pageCount).toBe(7); // 6 pages of 11 + final page of 9 = 75
@@ -971,10 +980,13 @@ describe('REST API, Query Engine, Cursors, Aggregates & Batch Integration Suite'
       expect(firstPage.status).toBe(200);
       const validCursor = (firstPage.body as ListResponse).meta?.next_cursor;
       expect(typeof validCursor).toBe('string');
+      if (typeof validCursor !== 'string') {
+        throw new Error('Expected string next_cursor');
+      }
 
       // 1. Tampered signature
-      const flippedChar = validCursor!.endsWith('a') ? 'b' : 'a';
-      const tamperedCursor = `${validCursor!.slice(0, -1)}${flippedChar}`;
+      const flippedChar = validCursor.endsWith('a') ? 'b' : 'a';
+      const tamperedCursor = `${validCursor.slice(0, -1)}${flippedChar}`;
       const tamperedRes = await request(server.app).get(
         `/posts?sort=-views,title&limit=2&after=${encodeURIComponent(tamperedCursor)}`,
       );
@@ -983,14 +995,14 @@ describe('REST API, Query Engine, Cursors, Aggregates & Batch Integration Suite'
 
       // 2. Wrong table
       const wrongTableRes = await request(server.app).get(
-        `/authors?limit=2&after=${encodeURIComponent(validCursor!)}`,
+        `/authors?limit=2&after=${encodeURIComponent(validCursor)}`,
       );
       expect(wrongTableRes.status).toBe(400);
       expect((wrongTableRes.body as ApiErrorResponse).error.code).toBe('INVALID_CURSOR');
 
       // 3. Wrong sort order
       const wrongSortRes = await request(server.app).get(
-        `/posts?sort=views,title&limit=2&after=${encodeURIComponent(validCursor!)}`,
+        `/posts?sort=views,title&limit=2&after=${encodeURIComponent(validCursor)}`,
       );
       expect(wrongSortRes.status).toBe(400);
       expect((wrongSortRes.body as ApiErrorResponse).error.code).toBe('INVALID_CURSOR');
@@ -1209,7 +1221,7 @@ describe('REST API, Query Engine, Cursors, Aggregates & Batch Integration Suite'
       });
 
       expect(writeEventBatches).toHaveLength(1);
-      const emitted = writeEventBatches[0]!;
+      const emitted = defined(writeEventBatches[0]);
       expect(emitted).toHaveLength(5);
       expect(emitted.map((e) => `${e.table}:${e.action}`)).toEqual([
         'organizations:create',
