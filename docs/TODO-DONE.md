@@ -1,13 +1,11 @@
 # Completed TODOs
 
-> Archive of finished sections from `TODO.md`. Spec: `docs/specs/design-decisions.md`
+> Archive of finished sections from `TODO.md`. Vision & specs: `docs/specs/design-decisions.md`
 
-### Project (Completed 2026-11-25)
-> spec § Vision, § V1 → Project · `docs/specs/repo-layout.md`
-- [x] Pick a project name (`Backend-in-a-Box` working name, `@baas/*` workspace scope)
-- [x] Pick an open-source license and add `LICENSE` (Apache-2.0)
-- Repo scaffold: TypeScript, Node server + React admin, modular & extensible
-  - [x] Propose repo layout (server, admin UI, CLI, MCP) in `docs/specs/repo-layout.md`
-  - [x] Scaffold pnpm workspace, strict TypeScript, lint, Prettier, Vitest test runner
-- [x] Resolve spec conflict: magic links moved to Future Milestones → Access so V1 Login focuses on email + password and password reset
-- [x] Now run /cursor/rules/cleanup
+### Project Setup & Architecture Specs (Completed 2026-11-25)
+> goal: Establish project license, master design docs, monorepo structure, strict TypeScript build, linting, formatting, and real-Postgres test harness.
+- [x] Pick working name (`Backend-in-a-Box` / `@baas/*`) and add Apache-2.0 `LICENSE`
+- [x] Convert design PDF into `docs/specs/design-decisions.md` and resolve login milestone conflict (magic links deferred to Future Milestones)
+- [x] Write repo layout (`docs/specs/repo-layout.md`), REST API (`docs/specs/rest-api-and-foundation.md`), and Access/Platform (`docs/specs/access-and-platform.md`) specs
+- [x] Scaffold `pnpm` workspace with Express, Kysely, `pg`, strict TypeScript, ESLint, Prettier, Vitest, Testcontainers, and `@baas/test-harness`
+Definition of Done: Repo builds cleanly with strict TypeScript, passes lint, and spins up a real Postgres instance for integration tests.

@@ -1,229 +1,146 @@
 # TODO
 
-> Session rules: `.cursor/rules/TODO.md` · Spec: `docs/specs/design-decisions.md`
+> Session rules: `.cursor/rules/TODO.md` · Vision & specs: `docs/specs/design-decisions.md` · Done: `docs/TODO-DONE.md`
 
-# V1: Production-ready
-> The bare minimum to release publicly and run for real. Spec: `docs/specs/design-decisions.md` § V1: Production-ready
+# V1: Production-Ready
 
-### Foundation
-> spec § Architecture, § V1 → Foundation, § Proven so far · `docs/specs/rest-api-and-foundation.md`
-- [x] write/update the relevant spec
-- Every request goes through the same access check before it reaches the query or write engine
-  - [ ] Server layers: HTTP → auth → access check → query/write engine → Postgres
-  - [ ] Plug-in points for realtime, workflows and file storage later
-- Integration tests against a real Postgres spun up in CI
-  - [ ] Test harness that starts a real Postgres (lowest supported 14 + latest)
-  - [ ] CI job runs the integration suite on every PR
-  - [ ] Port the 47 prototype checks (related data, multi-table links, pagination, writes)
-  - [ ] Add missing coverage: concurrent writers
-- Request logging: record each request for debugging
-  - [ ] Log method, route, status, duration and user ID per request
-- Health check: a URL Docker or a load balancer pings
-  - [ ] Health endpoint that pings the database
-- Error handling: clear error codes
-  - [ ] Single error shape + code catalog
-  - [ ] Map database errors (duplicate → 409, bad data → 422)
-- [ ] Now run /cursor/rules/cleanup
+### Server Foundation
+> goal: Set up the core Express server pipeline so every request is logged, authenticated, access-checked, and returns clean errors.
+- [x] Write foundation & API spec (`docs/specs/rest-api-and-foundation.md`)
+- [ ] Build Express request pipeline: HTTP → auth → access check → query/write engine → Postgres
+- [ ] Add lifecycle plugin hooks so realtime, workflows, and file storage can plug in later
+- [ ] Log every request with method, route, status, duration, and user ID (never secrets)
+- [ ] Add `GET /system/health` endpoint that pings Postgres for Docker and load balancers
+- [ ] Enforce one consistent error JSON format and map Postgres errors cleanly (duplicate → 409, bad data → 422, timeout → 504)
+- [ ] Wire real-Postgres integration test runner in CI against Postgres 14 and latest
+Definition of Done: Every request passes through one access gate, `/system/health` verifies live DB connectivity, errors and logs match the spec, and integration tests pass against a real Postgres instance.
 
-### Database Connection
-> spec § Features → Database connection · `docs/specs/rest-api-and-foundation.md`
-- [x] write/update the relevant spec
-- Point it at an existing Postgres 14+; nothing to set up on the database itself
-  - [ ] `pg` (node-postgres) driver + Kysely
-  - [ ] One `DATABASE_URL`; SSL on/off plus optional CA certificate
-  - [ ] Pool size and idle timeout from env, with sensible defaults
-  - [ ] Pooler-safe (PgBouncer, Supabase pooler): no reliance on session settings
-  - [ ] Per-request query timeout
-  - [ ] Startup retries, then a clear error; graceful shutdown
-- Platform tables live in the same schema, prefixed `system_`
-  - [ ] Reject user-created `system_` tables
-  - [ ] Require create rights only for `system_` tables; clear error if missing
-- Introspection: read tables, columns and primary keys at startup
-  - [ ] Tables read/write, views read-only
-  - [ ] Type mapping: JSON passed through, enums as strings, unknown types as text, geo data
-  - [ ] Warn when a link between tables has no index
-- Schema refresh: re-read tables after outside changes
-  - [ ] `POST /system/schema/refresh`
-- [ ] Now run /cursor/rules/cleanup
+### Database Connection & Schema Introspection
+> goal: Connect to any existing Postgres 14+ database via `DATABASE_URL` and automatically learn all its tables, views, columns, keys, and relations.
+- [x] Write database & introspection spec (`docs/specs/rest-api-and-foundation.md`)
+- [ ] Connect using `pg` + Kysely with configurable pool size, idle timeout, SSL + optional CA cert, startup retries, and graceful shutdown
+- [ ] Keep queries pooler-safe (no session settings) and enforce a per-request query timeout
+- [ ] Protect `system_` tables from user DDL/route abuse and verify create rights when bootstrapping `system_` tables
+- [ ] Introspect live tables (read/write) and views (read-only), primary keys, foreign keys, and column types (bigints as strings, dates as ISO 8601, JSON passthrough, enums & unknown types as strings)
+- [ ] Warn at introspection time when a foreign key column has no supporting index
+- [ ] Add `POST /system/schema/refresh` to reload table structure after outside SQL changes
+Definition of Done: Pointing the server at an existing Postgres database introspects tables, views, types, keys, and missing-index warnings automatically, and `/system/schema/refresh` picks up live DDL changes without restarting.
 
 ### Instant REST API — CRUD
-> spec § Features → Instant REST API, § Writes · `docs/specs/rest-api-and-foundation.md`
-- [x] write/update the relevant spec
-- Every table gets read and write endpoints automatically
-  - [ ] Routing: user tables at root (`posts` → `/posts`); `system_` tables under `/system` (`system_user_roles` → `/system/user_roles`); underscores kept
-  - [ ] SQL built on the fly by Kysely from the stored table structure
-  - [ ] List, read, create, update, delete for every table
-  - [ ] Column checks: only real columns accepted; unknown fields rejected
-  - [ ] Writes return the saved row
-  - [ ] One core write function (batch + nested writes reuse it)
-  - [ ] Large IDs sent as text; dates as ISO 8601
-  - [ ] Default row limit on lists (pick the value)
-- [ ] Now run /cursor/rules/cleanup
+> goal: Give every database table instant list, read, create, update, and delete HTTP endpoints out of the box.
+- [x] Write CRUD & write-engine spec (`docs/specs/rest-api-and-foundation.md`)
+- [ ] Route user tables at root (`/posts`, `/posts/:id`) and exposed `system_` tables under `/system` (`/system/users`), keeping underscores intact and hiding internal tables (`system_sessions`, `system_jobs`)
+- [ ] Build dynamic SQL on the fly with Kysely for list, read, create, update, and delete
+- [ ] Reject unknown columns, block writes to read-only views, and return the saved row on writes
+- [ ] Funnel all writes through one core write function so single writes and batch writes share identical validation and permission rules
+- [ ] Serialize 64-bit integer IDs as strings and dates as ISO 8601 UTC strings, with a sensible default row limit (`100`) on lists
+Definition of Done: Every exposed table supports full CRUD over HTTP with strict column checks, read-only view protection, exact string serialization for large IDs, and integration tests covering concurrent writers.
 
-### Instant REST API — Querying
-> spec § Filters, § Relations, § Pagination · `docs/specs/rest-api-and-foundation.md`
-- [x] write/update the relevant spec
-- Filters: one JSON format everywhere
-  - [ ] Filter module (`_and`, `_or`, `_eq`, …) on every list request
-  - [ ] Same module reused by permission rules, AI tools and the grid filter panel
-  - [ ] Nested filters on linked tables (posts by author name)
-  - [ ] Server-filled variables (`$CURRENT_USER`), always parameterized, never pasted into SQL
-- Relations: many-to-one, one-to-many, many-to-many
-  - [ ] Detect relations from introspected foreign keys and junction tables
-  - [ ] Nested reads (`author.name`) as nested subqueries in a single database query
-  - [ ] Own sort and limit per link (latest 3 comments); sort order inside nested lists guaranteed
-  - [ ] No column limit on wide tables
-- Field selection + sorting
-  - [ ] Choose which fields come back
-  - [ ] Sort by one or more fields
-- Pagination: by row number or by bookmark
-  - [ ] Default skip + limit
-  - [ ] Bookmark (`after=`): signed; tampered or mismatched bookmarks rejected
-  - [ ] ID always added as the last sort tiebreaker; mixed sort directions and empty values handled
-  - [ ] Extra hint on the first sort column for fast deep pages
-  - [ ] Total count only on request
-- Aggregates
-  - [ ] count, sum, average, min, max; group by own fields or many-to-one links
-- Request limits
-  - [ ] Caps on nesting depth (default 5), fields per request and page size
-- [ ] Now run /cursor/rules/cleanup
+### Instant REST API — Querying, Relations & Pagination
+> goal: Let clients filter, sort, join related tables in a single SQL query, paginate deeply at speed, and run aggregates.
+- [x] Write querying, relations & pagination spec (`docs/specs/rest-api-and-foundation.md`)
+- [ ] Compile JSON filters (`_and`, `_or`, `_not`, `_eq`, `_in`, `_icontains`, etc.) and server variables (`$CURRENT_USER`, `$NOW`) strictly as SQL parameters
+- [ ] Support nested filters across related tables (`posts` filtered by `author.name`)
+- [ ] Detect many-to-one, one-to-many, and many-to-many (junction table) relations and fetch nested reads (`author.name`, `comments`) in one SQL query with per-link sort/limit and wide-table support (60+ columns)
+- [ ] Support field selection (`fields=`) and multi-column sorting (`sort=`)
+- [ ] Support both `offset` + `limit` pagination and HMAC-signed `after=` bookmark pagination with ID tiebreakers, mixed sort directions, nulls, first-column index hints for deep pages, and optional `meta=total_count`
+- [ ] Support aggregates (`count`, `sum`, `avg`, `min`, `max`) with `groupBy` on own fields or many-to-one links, and enforce caps on nesting depth (`5`), field count, and page size
+Definition of Done: Related reads execute in a single query with permissions enforced at every level, bookmark walks match full sorts and reject tampering, aggregates return accurate results, and all prototype query/pagination checks pass on real Postgres.
 
 ### Instant REST API — Batch Writes & OpenAPI
-> spec § Writes, § V1 → Instant REST API · `docs/specs/rest-api-and-foundation.md`
-- [x] write/update the relevant spec
-- Batch writes: several writes, all-or-nothing
-  - [ ] `POST /system/batch` in one transaction
-  - [ ] Later steps can use IDs created earlier in the same batch
-  - [ ] Errors name the failing step
-- OpenAPI docs: always in sync with the tables
-  - [ ] Generate from the introspected schema; regenerate on schema refresh
-- [ ] Now run /cursor/rules/cleanup
+> goal: Run multi-step writes all-or-nothing in one transaction and keep live OpenAPI documentation synced with the database schema.
+- [x] Write batch & OpenAPI spec (`docs/specs/rest-api-and-foundation.md`)
+- [ ] Build `POST /system/batch` executing multiple creates, updates, and deletes in one transaction reusing the core write function
+- [ ] Allow later batch steps to reference IDs/fields created in earlier steps (`$ref`) and identify the exact failing step on rollback
+- [ ] Generate live OpenAPI 3.1 JSON at `GET /system/openapi.json` from the introspected schema and refresh it automatically when the schema changes
+Definition of Done: Multi-step batches commit atomically or roll back completely with clear step error details, and `/system/openapi.json` accurately reflects live tables and updates after `/system/schema/refresh`.
 
 ### Access — Users, Roles & Policies
-> spec § Users, roles and policies · `docs/specs/access-and-platform.md`
-- [x] write/update the relevant spec
-- Allow-only permissions, stored as data, enforced by the server
-  - [ ] `system_users`, `system_roles`, `system_policies` (+ join tables, picked when built)
-  - [ ] Policy = rules per table and action; role = group of policies; users get several roles plus direct policies
-  - [ ] Allow-only: everything adds up; anything not granted is blocked
-  - [ ] Removing a direct grant removes only that policy; roles untouched
-  - [ ] Rules: allowed fields, which rows (filter format), after-save check that undoes rule-breaking writes
-  - [ ] Applied at every nesting level and on linked-table filters
-  - [ ] "Not allowed" and "not found" look the same to the caller
-  - [ ] Vanilla Postgres: no database roles, no row-level security
-  - [ ] Policies looked up per request so removals take effect at once
-- First admin account
-  - [ ] Created from env settings on first start
-- [ ] Now run /cursor/rules/cleanup
+> goal: Control exactly which rows and fields each user can read or write using allow-only policies stored as data in Postgres.
+- [x] Write users, roles & policies spec (`docs/specs/access-and-platform.md`)
+- [ ] Create `system_users`, `system_roles`, `system_policies`, `system_role_policies`, `system_user_roles`, and `system_user_policies` with indexed foreign keys
+- [ ] Evaluate allow-only additive rules (union of role policies + direct user policies) per request with zero Postgres roles or RLS
+- [ ] Enforce allowed fields, row filters, and after-save validation checks (rolling back rule-breaking writes) at every query and relation nesting level
+- [ ] Make "not allowed" and "not found" return the exact same `404` response so hidden data never leaks
+- [ ] Bootstrap the first admin account from `ADMIN_EMAIL` and `ADMIN_PASSWORD` on initial startup
+Definition of Done: Users only see and modify rows/fields granted by their active roles and direct policies, removing a direct policy leaves roles untouched, rule-breaking writes roll back, and unauthorized single-row access is indistinguishable from `404`.
 
-### Access — Login
-> spec § Login · `docs/specs/access-and-platform.md`
-- [x] write/update the relevant spec (incl. exact token lifetimes — open)
-- Pluggable sign-in: every method returns the same verified user
-  - [ ] Sign-in provider interface; evaluate Better Auth behind it
-  - [ ] Email + password
-  - [ ] Short-lived JWT (~15 min) holding only the user ID; no database lookup to check it
-  - [ ] Refresh token stored in `system_sessions`; deleting it logs the person out
-  - [ ] `/system/login`, `/system/refresh`, `/system/logout`
-- Password reset: reset link sent by email
-  - [ ] Reset token flow (depends on Email sending)
-- [ ] Now run /cursor/rules/cleanup
+### Access — Login & Sessions
+> goal: Let users sign in with email and password, stay signed in securely with short JWTs and revocable DB refresh sessions, and reset forgotten passwords.
+- [x] Write login, JWT & session spec (`docs/specs/access-and-platform.md`)
+- [ ] Build a pluggable sign-in provider interface with email + password authentication (`scrypt` password hashing)
+- [ ] Issue ~15-minute signed JWT access tokens containing only the user ID (no DB lookup to verify signature) paired with hashed refresh tokens in `system_sessions`
+- [ ] Add `POST /system/login`, `POST /system/refresh`, and `POST /system/logout` (deleting the session row logs the user out immediately)
+- [ ] Add password reset request & confirmation endpoints (`POST /system/password-reset/request` and `POST /system/password-reset/confirm`) backed by single-use expiring tokens and email delivery
+Definition of Done: Users can log in, call protected routes with a Bearer JWT, rotate refresh tokens, log out by revoking their session, and complete a full password reset flow end-to-end.
 
-### Platform
-> spec § V1 → Platform · `docs/specs/access-and-platform.md`
-- [x] write/update the relevant spec
-- Email sending (needed for password reset)
-  - [ ] SMTP or an email provider, configured through env
-- CORS: browser apps on other domains can call the API
-  - [ ] Allowed origins configured through env
-- [ ] Now run /cursor/rules/cleanup
-
-### Deployment
-> spec § V1 → Platform → Deployment · `docs/specs/access-and-platform.md`
-- [x] write/update the relevant spec
-- Dockerized deployment, config through environment variables
-  - [ ] Dockerfile + published image
-  - [ ] Docker `HEALTHCHECK` wired to the health endpoint
-  - [ ] Document every env var
-- [ ] Now run /cursor/rules/cleanup
+### Platform & Docker Deployment
+> goal: Configure CORS and email through environment variables and ship the server as a production-ready Docker image.
+- [x] Write platform & deployment spec (`docs/specs/access-and-platform.md`)
+- [ ] Configure outbound email delivery (SMTP, webhook, or dev log transport) through environment variables
+- [ ] Configure allowed browser CORS origins through `CORS_ORIGINS`
+- [ ] Create multi-stage production `Dockerfile` with `HEALTHCHECK` wired to `/system/health` and document every environment variable in `.env.example`
+Definition of Done: Browser CORS rules and email transport work purely from env vars, `.env.example` documents every V1 setting, and the Docker image builds cleanly and passes its healthcheck.
 
 ---
 
 # Future Milestones
-> spec § Future Milestones
 
-### Instant REST API — Later
-- Many-to-any relations: one field pointing to records in different tables
-  - [ ] Pick the right table per row, skip missing records, keep lookups fast
-  - [ ] Guard malformed IDs + test
-- Nested writes: create or update linked records in one request
-  - [ ] Convert nested payloads into a batch
-  - [ ] Errors name the nested path (`posts.author`)
-  - [ ] Tests: nested updates and deletes, nested one-to-many writes
+### Polymorphic Relations & Nested Writes
+> goal: Support fields that point to multiple tables (many-to-any) and nested create/update payloads in a single request.
+- [ ] Support many-to-any relations with per-table permissions and guards against malformed IDs
+- [ ] Convert nested write payloads into transactional batches and report nested error paths (`posts.author`)
+Definition of Done: Many-to-any reads and nested create/update/delete payloads pass integration tests on real Postgres.
 
-### Database — Later
-- [ ] Introspect materialized views and partitions
-- [ ] Optional scheduled schema refresh
-- [ ] Read replicas, multiple databases or tenants
+### Advanced Database Capabilities
+> goal: Support materialized views, partitions, scheduled schema refresh, and read replicas.
+- [ ] Introspect materialized views and partitioned tables
+- [ ] Add optional scheduled schema refresh
+- [ ] Support read replicas and multi-schema / multi-tenant setups
+Definition of Done: Read-only materialized views, partitions, scheduled refreshes, and replica routing work without breaking single-URL simplicity.
 
-### Access — Later
-- [ ] Access tokens: long-lived per user (person or AI), revocable
-- [ ] More login methods: magic links, Google, GitHub
-- [ ] Enterprise login: Clerk and enterprise SSO, tokens plug into the same check
-- [ ] Policy grants: expiry dates; request-and-approve flow
-- [ ] Cache policy lookups if they get slow (open)
+### Extended Access & Enterprise Auth
+> goal: Add revocable API tokens, social/magic-link sign-in, enterprise SSO, and expiring policy grants.
+- [ ] Add revocable long-lived access tokens per user (human or AI)
+- [ ] Add magic links, Google, and GitHub sign-in providers
+- [ ] Add Clerk and enterprise SSO token verification
+- [ ] Add expiring policy grants, approval flows, and optional policy lookup caching
+Definition of Done: External providers and revocable user tokens plug into the exact same `RequestActor` and policy check pipeline.
 
-### Platform — Later
-- [ ] Field settings: per-column display/validation info in `system_fields`
-- [ ] Multiple schemas: expose extra Postgres schemas
-- [ ] Config export: settings to files in git
-- [ ] System table migrations: create and upgrade `system_` tables safely on install and upgrade
-- [ ] Rate limiting per user or IP
-- [ ] Cache layer: optional, Valkey by default, any Redis-compatible server
+### Platform Extensions
+> goal: Store UI/validation metadata, export config to git, migrate system tables across upgrades, and add rate limiting and caching.
+- [ ] Store column display and validation settings in `system_fields`
+- [ ] Export and import `system_` configuration as version-controlled files
+- [ ] Add safe `system_` table upgrade migrations, per-user/IP rate limiting, and optional Valkey caching
+Definition of Done: Operators can version-control config, upgrade safely across releases, and rate-limit public traffic.
 
-### AI/MCP Access
-> spec § AI/MCP access
-- [ ] write/update the relevant spec (which actions become AI tools; safeguards for destructive changes — open)
-- AI is a user with kind "AI", on the same roles and policies
-  - [ ] User kind "AI"
-  - [ ] Dedicated MCP server that only acts as its AI user (access token in its env)
-  - [ ] `/system/mcp`
-- [ ] Now run /cursor/rules/cleanup
+### AI / MCP Server
+> goal: Let AI agents interact with the backend safely as `"ai"` users governed by the exact same roles and policies.
+- [ ] Write AI tool selection & destructive-action safeguard spec
+- [ ] Build dedicated MCP server (`/system/mcp` and standalone package) authenticating with an AI user token
+Definition of Done: An MCP client can inspect schema and read/write permitted tables strictly within its AI user's policies.
 
 ### Admin UI
-> spec § Admin UI
-- [ ] write/update the relevant spec
-- [ ] Spreadsheet-style data grid
-- [ ] Data schema management in React Flow
-- [ ] Plug-and-play docs/content editing UIs
-- [ ] Screens for creating and assigning policies (open)
-- [ ] Now run /cursor/rules/cleanup
+> goal: Provide a fast spreadsheet-style data grid, visual React Flow schema editor, and policy management UI.
+- [ ] Write Admin UI spec
+- [ ] Build React data grid, React Flow schema viewer/editor, content editing views, and policy assignment screens
+Definition of Done: Admins can browse/edit data in a grid, inspect relations visually, and manage users/roles/policies in the browser.
 
-### Realtime
-> spec § Realtime / Websockets
-- [ ] write/update the relevant spec (change detection, WebSockets vs SSE, per-user filtering — open)
-- [ ] Live updates pushed to clients, filtered by the user's policies
-- [ ] Now run /cursor/rules/cleanup
+### Realtime Subscriptions
+> goal: Push live row changes to subscribed clients filtered by each user's read policies.
+- [ ] Write realtime change-detection and per-user filtering spec
+- [ ] Stream policy-filtered live updates over WebSockets / SSE
+Definition of Done: Subscribed clients receive live creates, updates, and deletes only for rows and fields their policies allow.
 
-### Workflows
-> spec § Workflows
-- [ ] write/update the relevant spec (timing: v1 or after — open)
-- Events that kick off a chain of steps, stored as data
-  - [ ] `system_flows`, `system_flow_steps`, `system_flow_runs`; routes under `/system/flows`
-  - [ ] Triggers: record created/updated/deleted, schedule, webhook (`/system/hooks/<name>`), manual, another flow
-  - [ ] Steps: condition, transform, read/write data, call URL, send email, run code, call AI model
-  - [ ] Postgres job queue (`system_jobs`) for retries, delays and resume after restart; no Redis
-  - [ ] Runs as a chosen user so its policies apply
-  - [ ] Data triggers fire after a successful save
-- [ ] Now run /cursor/rules/cleanup
+### Workflows & Postgres Job Queue
+> goal: Trigger multi-step automations from data changes, schedules, or webhooks using a Postgres-backed queue with no Redis dependency.
+- [ ] Write workflows spec
+- [ ] Build `system_flows`, `system_flow_steps`, `system_flow_runs`, and `system_jobs` queue with retries, delays, and crash recovery
+- [ ] Support data triggers, cron schedules, webhooks (`/system/hooks/<name>`), and steps executing under a chosen user's policies
+Definition of Done: Workflows trigger reliably after committed writes or webhooks, survive server restarts via `system_jobs`, and enforce user policies on every step.
 
 ### File Storage
-> spec § Future Milestones → Built on top
-- [ ] write/update the relevant spec
-- [ ] Uploads to S3 or any S3-compatible storage; local disk for development
-- [ ] File info kept in a `system_` table
-- [ ] Now run /cursor/rules/cleanup
-
----
-
-> Spec: `docs/specs/design-decisions.md` · Done: `docs/TODO-DONE.md`
+> goal: Handle file uploads to S3-compatible storage (or local disk in dev) tracked in a `system_` table under standard policies.
+- [ ] Write file storage spec
+- [ ] Build S3 / local-disk storage adapter and `system_files` metadata & upload/download endpoints
+Definition of Done: Authenticated users can upload and fetch files governed by `system_files` policies against S3 or local disk.
