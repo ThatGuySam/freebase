@@ -271,11 +271,14 @@ async function compileComparisonNode(
 ): Promise<Expression<SqlBool>> {
   const column = table.columns.get(node.field);
   if (!column) {
-    throw new AppError(
-      'UNKNOWN_FIELD',
-      `Unknown field "${node.field}" on table "${table.name}"`,
-      { table: table.name, field: node.field },
-    );
+    if (context.enforceFieldVisibility) {
+      throw new AppError(
+        'UNKNOWN_FIELD',
+        `Unknown field "${node.field}" on table "${table.name}"`,
+        { table: table.name, field: node.field },
+      );
+    }
+    return toSafeExpression(sql<SqlBool>`false`);
   }
 
   if (isWriteOnlyColumn(table.name, column.name)) {
@@ -565,20 +568,26 @@ async function compileRelationNode(
 
   const relation = table.relations.get(node.relation);
   if (!relation) {
-    throw new AppError(
-      'UNKNOWN_FIELD',
-      `Unknown field "${node.relation}" on table "${table.name}"`,
-      { table: table.name, field: node.relation },
-    );
+    if (context.enforceFieldVisibility) {
+      throw new AppError(
+        'UNKNOWN_FIELD',
+        `Unknown field "${node.relation}" on table "${table.name}"`,
+        { table: table.name, field: node.relation },
+      );
+    }
+    return toSafeExpression(sql<SqlBool>`false`);
   }
 
   const targetTable = context.schemaRegistry.tables.get(relation.targetTable);
   if (!targetTable) {
-    throw new AppError(
-      'UNKNOWN_FIELD',
-      `Unknown field "${node.relation}" on table "${table.name}"`,
-      { table: table.name, field: node.relation },
-    );
+    if (context.enforceFieldVisibility) {
+      throw new AppError(
+        'UNKNOWN_FIELD',
+        `Unknown field "${node.relation}" on table "${table.name}"`,
+        { table: table.name, field: node.relation },
+      );
+    }
+    return toSafeExpression(sql<SqlBool>`false`);
   }
 
   const targetDecision = await getCachedReadDecision(context, targetTable.name, state);

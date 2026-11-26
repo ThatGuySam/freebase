@@ -231,8 +231,8 @@ export async function introspectSchema(
 
   for (const row of catalog.tables) {
     const name = row.table_name;
-    const isSystem = name.startsWith(SYSTEM_PREFIX);
-    const isInternal = INTERNAL_SYSTEM_TABLES.has(name);
+    const isSystem = name.toLowerCase().startsWith(SYSTEM_PREFIX);
+    const isInternal = INTERNAL_SYSTEM_TABLES.has(name.toLowerCase());
     const isView = row.relkind === 'v';
     const routeSlug = isSystem ? name.slice(SYSTEM_PREFIX.length) : name;
     const routePath = isSystem ? `/system/${routeSlug}` : `/${routeSlug}`;
@@ -497,11 +497,17 @@ export async function introspectSchema(
     const pairKey = `${m2m.sourceTable}->${m2m.targetTable}`;
     const countToTarget = m2mTargetCounts.get(pairKey) ?? 0;
 
-    const relationName = allocateRelationName(sourceEntry, [
-      ...(countToTarget === 1 ? [m2m.targetTable] : []),
-      `${m2m.targetTable}_via_${m2m.junctionTable}`,
-      `${m2m.targetTable}_via_${m2m.junctionTable}_${m2m.junctionSourceColumn}`,
-    ]);
+    const isSelfReferential = m2m.sourceTable === m2m.targetTable;
+    const relationName = allocateRelationName(
+      sourceEntry,
+      isSelfReferential
+        ? [`${m2m.targetTable}_via_${m2m.junctionTable}_${m2m.junctionSourceColumn}`]
+        : [
+            ...(countToTarget === 1 ? [m2m.targetTable] : []),
+            `${m2m.targetTable}_via_${m2m.junctionTable}`,
+            `${m2m.targetTable}_via_${m2m.junctionTable}_${m2m.junctionSourceColumn}`,
+          ],
+    );
 
     const relation: ManyToManyRelation = {
       kind: 'many-to-many',

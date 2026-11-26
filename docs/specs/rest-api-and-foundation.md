@@ -28,22 +28,23 @@ export interface ApiErrorResponse {
 
 ### Error Codes
 
-| HTTP  | Code                   | When It Happens                                                                                    |
-| ----- | ---------------------- | -------------------------------------------------------------------------------------------------- |
-| `400` | `BAD_REQUEST`          | Bad query param, broken JSON body, or invalid batch `$ref`                                         |
-| `400` | `UNKNOWN_FIELD`        | Column or relation doesn't exist on the table                                                      |
-| `400` | `INVALID_FILTER`       | Unknown filter operator or malformed filter object                                                 |
-| `400` | `INVALID_CURSOR`       | Tampered, malformed, or sort-mismatched `after` bookmark                                           |
-| `400` | `LIMIT_EXCEEDED`       | Exceeds max page size, nesting depth, or field count                                               |
-| `401` | `UNAUTHORIZED`         | Missing, invalid, or expired token                                                                 |
-| `403` | `READ_ONLY_VIEW`       | Write attempted against a view                                                                     |
-| `403` | `RESERVED_TABLE`       | Illegal attempt to create or alter a `system_` table                                               |
-| `404` | `NOT_FOUND`            | Table or row doesn't exist — or caller isn't allowed to see it                                     |
-| `409` | `CONFLICT`             | Duplicate value hits a unique constraint                                                           |
-| `422` | `VALIDATION_ERROR`     | Missing required field, broken foreign key/check constraint, bad type, or failed after-save policy |
-| `503` | `DATABASE_UNAVAILABLE` | Postgres unreachable or health check failed                                                        |
-| `504` | `QUERY_TIMEOUT`        | Query ran past `QUERY_TIMEOUT_MS`                                                                  |
-| `500` | `INTERNAL_ERROR`       | Unexpected server failure                                                                          |
+| HTTP  | Code                         | When It Happens                                                                                    |
+| ----- | ---------------------------- | -------------------------------------------------------------------------------------------------- |
+| `400` | `BAD_REQUEST`                | Bad query param, broken JSON body, or invalid batch `$ref`                                         |
+| `400` | `UNKNOWN_FIELD`              | Column or relation doesn't exist on the table                                                      |
+| `400` | `INVALID_FILTER`             | Unknown filter operator or malformed filter object                                                 |
+| `400` | `INVALID_CURSOR`             | Tampered, malformed, or sort-mismatched `after` bookmark                                           |
+| `400` | `LIMIT_EXCEEDED`             | Exceeds max page size, nesting depth, or field count                                               |
+| `401` | `UNAUTHORIZED`               | Missing, invalid, or expired token                                                                 |
+| `403` | `READ_ONLY_VIEW`             | Write attempted against a view                                                                     |
+| `403` | `RESERVED_TABLE`             | Illegal attempt to create or alter a `system_` table                                               |
+| `403` | `INSUFFICIENT_DB_PRIVILEGES` | Database user lacks permission for a schema change                                                 |
+| `404` | `NOT_FOUND`                  | Table or row doesn't exist — or caller isn't allowed to see it                                     |
+| `409` | `CONFLICT`                   | Duplicate value hits a unique constraint                                                           |
+| `422` | `VALIDATION_ERROR`           | Missing required field, broken foreign key/check constraint, bad type, or failed after-save policy |
+| `503` | `DATABASE_UNAVAILABLE`       | Postgres unreachable or health check failed                                                        |
+| `504` | `QUERY_TIMEOUT`              | Query ran past `QUERY_TIMEOUT_MS`                                                                  |
+| `500` | `INTERNAL_ERROR`             | Unexpected server failure                                                                          |
 
 ---
 

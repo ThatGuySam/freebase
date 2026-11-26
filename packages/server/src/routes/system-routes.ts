@@ -19,6 +19,17 @@ import type { AuthService } from '../system-access/index.js';
 import { executeBatchWrites, type BatchWriteRequest } from '../write-engine/index.js';
 import type { TableHandlers } from './table-routes.js';
 
+const RESERVED_SYSTEM_SLUGS: ReadonlySet<string> = new Set([
+  'health',
+  'openapi.json',
+  'schema',
+  'batch',
+  'login',
+  'refresh',
+  'logout',
+  'password-reset',
+]);
+
 export function createSystemRouter(deps: SystemRouteDependencies): Router {
   const router = createExpressRouter();
   const schemaManager = createSchemaManager({
@@ -249,6 +260,9 @@ export function createSystemRouter(deps: SystemRouteDependencies): Router {
   });
 
   const resolveSystemTable = (slug: string): TableSchema => {
+    if (RESERVED_SYSTEM_SLUGS.has(slug.toLowerCase())) {
+      throw new AppError('NOT_FOUND');
+    }
     if (!deps.config.enableSystemTables) {
       throw new AppError('NOT_FOUND');
     }
@@ -292,15 +306,19 @@ export function createSystemRouter(deps: SystemRouteDependencies): Router {
   return router;
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
 function ensureObjectBody(body: unknown): Record<string, unknown> {
-  if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+  if (!isPlainObject(body)) {
     throw new AppError('BAD_REQUEST', 'Request body must be a JSON object');
   }
-  const proto: unknown = Object.getPrototypeOf(body);
-  if (proto !== Object.prototype && proto !== null) {
-    throw new AppError('BAD_REQUEST', 'Request body must be a JSON object');
-  }
-  return body as Record<string, unknown>;
+  return body;
 }
 
 function parseOptionalObjectBody(body: unknown): Record<string, unknown> {
@@ -315,7 +333,9 @@ function readBooleanFlag(
   body: Record<string, unknown>,
   flagName: string,
 ): boolean | undefined {
-  const rawBodyVal = body[flagName];
+  const rawBodyVal = Object.prototype.hasOwnProperty.call(body, flagName)
+    ? body[flagName]
+    : undefined;
   let bodyBool: boolean | undefined;
   if (rawBodyVal !== undefined) {
     if (typeof rawBodyVal !== 'boolean') {

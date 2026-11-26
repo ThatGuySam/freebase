@@ -1,6 +1,6 @@
-import { sql, type RawBuilder } from 'kysely';
+import { sql, type RawBuilder, type Transaction } from 'kysely';
 import { INTERNAL_SYSTEM_TABLES, isWriteOnlyColumn } from '../access/access-gate.js';
-import type { DatabaseClient } from '../db/database-types.js';
+import type { DatabaseClient, DynamicDatabase } from '../db/database-types.js';
 import { AppError } from '../errors/app-error.js';
 import type {
   ColumnSchema,
@@ -34,6 +34,10 @@ import {
   type ManagedPrimaryKeyKind,
   type MutableForeignKeyOnDelete,
 } from './ddl-helpers.js';
+
+const SYSTEM_PREFIX = 'system_';
+const SCHEMA_DDL_LOCK_TIMEOUT = '3000ms';
+const SCHEMA_DDL_LOCK_NAMESPACE = 'baas_schema_ddl';
 
 export interface CreateFieldReferenceInput {
   table: string;
@@ -242,18 +246,580 @@ interface RawDefaultRow {
   default_expr: string | null;
 }
 
-interface RawExtraConstraintRow {
+interface RawFkActionRow {
   table_name: string;
   constraint_name: string;
-  constraint_type: string;
   conf_del_type: string;
-  key_columns: string[];
 }
 
 interface RawSingleBtreeIndexRow {
   table_name: string;
   index_name: string;
   column_name: string;
+}
+
+interface RawSingleUniqueObjectRow {
+  table_name: string;
+  column_name: string;
+  object_name: string;
+  kind: 'constraint' | 'index';
+}
+
+interface ColumnLookupFilter {
+  tableName: string;
+  columnName: string;
+}
+
+async function querySingleColumnNonUniqueBtreeIndexes(
+  trx: Transaction<DynamicDatabase>,
+  schemaName: string,
+  filter?: ColumnLookupFilter,
+): Promise<RawSingleBtreeIndexRow[]> {
+  const columnPredicate = filter
+    ? sql`AND c.relname = ${filter.tableName} AND a.attname = ${filter.columnName}`
+    : sql``;
+
+  const res = await sql<RawSingleBtreeIndexRow>`
+    SELECT
+      c.relname AS table_name,
+      ic.relname AS index_name,
+      a.attname::text AS column_name
+    FROM pg_catalog.pg_index i
+    JOIN pg_catalog.pg_class c ON c.oid = i.indrelid
+    JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
+    JOIN pg_catalog.pg_am am ON am.oid = ic.relam
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    CROSS JOIN LATERAL unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+    JOIN pg_catalog.pg_attribute a
+      ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+    WHERE n.nspname = ${schemaName}
+      AND c.relkind IN ('r', 'p')
+      AND am.amname = 'btree'
+      AND i.indisvalid
+      AND i.indisready
+      AND i.indpred IS NULL
+      AND i.indnkeyatts = 1
+      AND k.ord = 1
+      AND k.attnum > 0
+      AND NOT i.indisprimary
+      AND NOT i.indisunique
+      AND NOT EXISTS (
+        SELECT 1
+        FROM pg_catalog.pg_constraint con
+        WHERE con.conindid = i.indexrelid
+      )
+      ${columnPredicate}
+  `.execute(trx);
+
+  return res.rows;
+}
+
+async function querySingleColumnUniqueObjects(
+  trx: Transaction<DynamicDatabase>,
+  schemaName: string,
+  filter?: ColumnLookupFilter,
+): Promise<RawSingleUniqueObjectRow[]> {
+  const columnPredicate = filter
+    ? sql`AND c.relname = ${filter.tableName} AND a.attname = ${filter.columnName}`
+    : sql``;
+
+  const res = await sql<RawSingleUniqueObjectRow>`
+    SELECT
+      c.relname AS table_name,
+      a.attname::text AS column_name,
+      con.conname AS object_name,
+      'constraint'::text AS kind
+    FROM pg_catalog.pg_constraint con
+    JOIN pg_catalog.pg_class c ON c.oid = con.conrelid
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    CROSS JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS k(attnum, ord)
+    JOIN pg_catalog.pg_attribute a
+      ON a.attrelid = c.oid AND a.attnum = k.attnum
+    WHERE n.nspname = ${schemaName}
+      AND c.relkind IN ('r', 'p', 'v')
+      AND con.contype = 'u'
+      AND cardinality(con.conkey) = 1
+      AND k.ord = 1
+      ${columnPredicate}
+
+    UNION ALL
+
+    SELECT
+      c.relname AS table_name,
+      a.attname::text AS column_name,
+      ic.relname AS object_name,
+      'index'::text AS kind
+    FROM pg_catalog.pg_index i
+    JOIN pg_catalog.pg_class c ON c.oid = i.indrelid
+    JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
+    JOIN pg_catalog.pg_am am ON am.oid = ic.relam
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    CROSS JOIN LATERAL unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+    JOIN pg_catalog.pg_attribute a
+      ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+    WHERE n.nspname = ${schemaName}
+      AND c.relkind IN ('r', 'p')
+      AND am.amname = 'btree'
+      AND i.indisvalid
+      AND i.indisready
+      AND i.indpred IS NULL
+      AND i.indnkeyatts = 1
+      AND k.ord = 1
+      AND k.attnum > 0
+      AND i.indisunique
+      AND NOT i.indisprimary
+      AND NOT EXISTS (
+        SELECT 1
+        FROM pg_catalog.pg_constraint con
+        WHERE con.conindid = i.indexrelid
+      )
+      ${columnPredicate}
+  `.execute(trx);
+
+  return res.rows;
+}
+
+async function acquireSchemaDdlLock(
+  trx: Transaction<DynamicDatabase>,
+  schemaName: string,
+): Promise<void> {
+  await sql`SELECT set_config('lock_timeout', ${SCHEMA_DDL_LOCK_TIMEOUT}, true)`.execute(
+    trx,
+  );
+  await sql`SELECT pg_advisory_xact_lock(hashtext(${SCHEMA_DDL_LOCK_NAMESPACE}), hashtext(${schemaName}))`.execute(
+    trx,
+  );
+}
+
+interface LiveSchemaState {
+  registry: SchemaRegistry;
+  singleUniqueColumns: ReadonlySet<string>;
+  allRelationNames: ReadonlySet<string>;
+}
+
+interface LiveClassRow {
+  relname: string;
+  relkind: string;
+}
+
+interface LiveColumnRow {
+  table_name: string;
+  column_name: string;
+  not_null: boolean;
+  has_def: boolean;
+  att_identity: string;
+  type_oid: string;
+  udt_name: string;
+  typ_type: string;
+  typ_category: string;
+  data_type: string;
+  has_attrdef: boolean;
+}
+
+interface LiveEnumRow {
+  type_oid: string;
+  enum_label: string;
+}
+
+interface LiveConstraintRow {
+  constraint_name: string;
+  constraint_type: string;
+  table_name: string;
+  key_columns: string[];
+  ref_table_name: string | null;
+  ref_columns: string[];
+}
+
+function mapLiveColumnJsonType(
+  udtName: string,
+  typCategory: string,
+): { jsonType: ColumnSchema['jsonType']; isLargeInteger: boolean } {
+  if (udtName.startsWith('_') || typCategory === 'A') {
+    return { jsonType: 'array', isLargeInteger: false };
+  }
+
+  switch (udtName) {
+    case 'int2':
+    case 'int4':
+      return { jsonType: 'integer', isLargeInteger: false };
+    case 'int8':
+      return { jsonType: 'string', isLargeInteger: true };
+    case 'float4':
+    case 'float8':
+    case 'numeric':
+      return { jsonType: 'number', isLargeInteger: false };
+    case 'bool':
+      return { jsonType: 'boolean', isLargeInteger: false };
+    case 'json':
+    case 'jsonb':
+      return { jsonType: 'object', isLargeInteger: false };
+    default:
+      return { jsonType: 'string', isLargeInteger: false };
+  }
+}
+
+async function loadLiveSchemaState(
+  trx: Transaction<DynamicDatabase>,
+  schemaName: string,
+): Promise<LiveSchemaState> {
+  const classesRes = await sql<LiveClassRow>`
+    SELECT c.relname AS relname, c.relkind AS relkind
+    FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = ${schemaName}
+    ORDER BY c.relname ASC
+  `.execute(trx);
+
+  const columnsRes = await sql<LiveColumnRow>`
+    SELECT
+      c.relname AS table_name,
+      a.attname AS column_name,
+      a.attnotnull AS not_null,
+      a.atthasdef AS has_def,
+      a.attidentity AS att_identity,
+      COALESCE(bt.oid, t.oid)::text AS type_oid,
+      COALESCE(bt.typname, t.typname) AS udt_name,
+      COALESCE(bt.typtype, t.typtype) AS typ_type,
+      COALESCE(bt.typcategory, t.typcategory) AS typ_category,
+      CASE
+        WHEN COALESCE(bt.typtype, t.typtype) = 'e' THEN 'USER-DEFINED'
+        WHEN COALESCE(bt.typcategory, t.typcategory) = 'A' THEN 'ARRAY'
+        WHEN tn.nspname <> 'pg_catalog' THEN 'USER-DEFINED'
+        ELSE pg_catalog.format_type(COALESCE(bt.oid, a.atttypid), NULL)
+      END AS data_type,
+      (d.oid IS NOT NULL) AS has_attrdef
+    FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
+    JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
+    LEFT JOIN pg_catalog.pg_type bt
+      ON bt.oid = CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE NULL END
+    JOIN pg_catalog.pg_namespace tn
+      ON tn.oid = COALESCE(bt.typnamespace, t.typnamespace)
+    LEFT JOIN pg_catalog.pg_attrdef d
+      ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+    WHERE n.nspname = ${schemaName}
+      AND c.relkind IN ('r', 'p', 'v')
+      AND a.attnum > 0
+      AND NOT a.attisdropped
+    ORDER BY c.relname ASC, a.attnum ASC
+  `.execute(trx);
+
+  const enumsRes = await sql<LiveEnumRow>`
+    SELECT
+      e.enumtypid::text AS type_oid,
+      e.enumlabel AS enum_label
+    FROM pg_catalog.pg_enum e
+    JOIN pg_catalog.pg_type t ON t.oid = e.enumtypid
+    JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
+    WHERE n.nspname = ${schemaName}
+    ORDER BY e.enumtypid, e.enumsortorder ASC
+  `.execute(trx);
+
+  const constraintsRes = await sql<LiveConstraintRow>`
+    SELECT
+      con.conname AS constraint_name,
+      con.contype AS constraint_type,
+      c.relname AS table_name,
+      ARRAY(
+        SELECT a.attname::text
+        FROM unnest(con.conkey) WITH ORDINALITY AS k(attnum, ord)
+        JOIN pg_catalog.pg_attribute a
+          ON a.attrelid = con.conrelid AND a.attnum = k.attnum
+        ORDER BY k.ord
+      ) AS key_columns,
+      fc.relname AS ref_table_name,
+      CASE
+        WHEN con.contype = 'f' THEN ARRAY(
+          SELECT a.attname::text
+          FROM unnest(con.confkey) WITH ORDINALITY AS k(attnum, ord)
+          JOIN pg_catalog.pg_attribute a
+            ON a.attrelid = con.confrelid AND a.attnum = k.attnum
+          ORDER BY k.ord
+        )
+        ELSE ARRAY[]::text[]
+      END AS ref_columns
+    FROM pg_catalog.pg_constraint con
+    JOIN pg_catalog.pg_class c ON c.oid = con.conrelid
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    LEFT JOIN pg_catalog.pg_class fc ON fc.oid = con.confrelid
+    WHERE n.nspname = ${schemaName}
+      AND c.relkind IN ('r', 'p', 'v')
+      AND con.contype IN ('p', 'f')
+    ORDER BY c.relname ASC, con.conname ASC
+  `.execute(trx);
+
+  const uniqueObjects = await querySingleColumnUniqueObjects(trx, schemaName);
+
+  const allRelationNames = new Set<string>();
+  const tableRows: LiveClassRow[] = [];
+  for (const row of classesRes.rows) {
+    allRelationNames.add(row.relname);
+    if (row.relkind === 'r' || row.relkind === 'p' || row.relkind === 'v') {
+      tableRows.push(row);
+    }
+  }
+
+  const enumMap = new Map<string, string[]>();
+  for (const row of enumsRes.rows) {
+    let list = enumMap.get(row.type_oid);
+    if (!list) {
+      list = [];
+      enumMap.set(row.type_oid, list);
+    }
+    list.push(row.enum_label);
+  }
+
+  const pkMap = new Map<string, string[]>();
+  for (const row of constraintsRes.rows) {
+    if (row.constraint_type === 'p') {
+      pkMap.set(row.table_name, row.key_columns);
+    }
+  }
+
+  const columnsByTable = new Map<string, Map<string, ColumnSchema>>();
+  for (const row of columnsRes.rows) {
+    let colMap = columnsByTable.get(row.table_name);
+    if (!colMap) {
+      colMap = new Map<string, ColumnSchema>();
+      columnsByTable.set(row.table_name, colMap);
+    }
+
+    const tablePk = pkMap.get(row.table_name) ?? [];
+    const isPrimaryKey = tablePk.includes(row.column_name);
+    const isEnum = row.typ_type === 'e';
+    const enumValues = isEnum ? (enumMap.get(row.type_oid) ?? []) : undefined;
+    const { jsonType, isLargeInteger } = mapLiveColumnJsonType(
+      row.udt_name,
+      row.typ_category,
+    );
+    const hasDefault =
+      (row.has_def && row.has_attrdef) ||
+      row.att_identity === 'a' ||
+      row.att_identity === 'd';
+
+    colMap.set(row.column_name, {
+      name: row.column_name,
+      dataType: row.data_type,
+      udtName: row.udt_name,
+      jsonType,
+      isNullable: !row.not_null,
+      hasDefault,
+      isPrimaryKey,
+      isEnum,
+      ...(enumValues !== undefined ? { enumValues } : {}),
+      isLargeInteger,
+    });
+  }
+
+  const tables = new Map<string, TableSchema>();
+  const userRouteMap = new Map<string, TableSchema>();
+  const systemRouteMap = new Map<string, TableSchema>();
+
+  for (const row of tableRows) {
+    const name = row.relname;
+    const isSystem = name.startsWith(SYSTEM_PREFIX);
+    const isInternal = INTERNAL_SYSTEM_TABLES.has(name);
+    const isView = row.relkind === 'v';
+    const routeSlug = isSystem ? name.slice(SYSTEM_PREFIX.length) : name;
+    const routePath = isSystem ? `/system/${routeSlug}` : `/${routeSlug}`;
+
+    const tableSchema: TableSchema = {
+      name,
+      schemaName,
+      routePath,
+      routeSlug,
+      isSystem,
+      isView,
+      isInternal,
+      primaryKey: pkMap.get(name) ?? [],
+      columns: columnsByTable.get(name) ?? new Map<string, ColumnSchema>(),
+      foreignKeys: [],
+      relations: new Map<string, RelationSchema>(),
+    };
+
+    tables.set(name, tableSchema);
+    if (!isInternal) {
+      if (isSystem) {
+        systemRouteMap.set(routeSlug, tableSchema);
+      } else {
+        userRouteMap.set(routeSlug, tableSchema);
+      }
+    }
+  }
+
+  for (const row of constraintsRes.rows) {
+    if (row.constraint_type !== 'f' || !row.ref_table_name) {
+      continue;
+    }
+    const sourceTable = tables.get(row.table_name);
+    if (!sourceTable) {
+      continue;
+    }
+    sourceTable.foreignKeys.push({
+      constraintName: row.constraint_name,
+      columns: row.key_columns,
+      referencedTable: row.ref_table_name,
+      referencedColumns: row.ref_columns,
+      hasCoveringIndex: true,
+    });
+  }
+
+  const singleUniqueColumns = new Set<string>();
+  for (const uRow of uniqueObjects) {
+    singleUniqueColumns.add(`${uRow.table_name}.${uRow.column_name}`);
+  }
+
+  return {
+    registry: {
+      schemaName,
+      tables,
+      userRouteMap,
+      systemRouteMap,
+      warnings: [],
+      refreshedAt: new Date().toISOString(),
+    },
+    singleUniqueColumns,
+    allRelationNames,
+  };
+}
+
+interface PolicyRulesUpdateRow {
+  id: string;
+  rules: unknown;
+}
+
+function parseRulesJsonArray(raw: unknown): unknown[] {
+  if (Array.isArray(raw)) {
+    return raw;
+  }
+  if (typeof raw === 'string') {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+async function syncSystemPoliciesForTableChange(
+  trx: Transaction<DynamicDatabase>,
+  schemaName: string,
+  liveRegistry: SchemaRegistry,
+  enableSystemTables: boolean,
+  targetTableName: string,
+  replacementTableName: string | null,
+): Promise<void> {
+  if (!enableSystemTables) {
+    return;
+  }
+
+  const policiesTable = liveRegistry.tables.get('system_policies');
+  if (
+    !policiesTable ||
+    policiesTable.isView ||
+    !policiesTable.columns.has('id') ||
+    !policiesTable.columns.has('rules')
+  ) {
+    return;
+  }
+
+  const matchingRes = await sql<PolicyRulesUpdateRow>`
+    SELECT id::text AS id, rules
+    FROM ${sql.id(schemaName, 'system_policies')}
+    WHERE jsonb_typeof(rules) = 'array'
+      AND EXISTS (
+        SELECT 1
+        FROM jsonb_array_elements(rules) AS elem
+        WHERE jsonb_typeof(elem) = 'object'
+          AND elem->>'table' = ${targetTableName}
+      )
+    FOR UPDATE
+  `.execute(trx);
+
+  for (const row of matchingRes.rows) {
+    const currentRules = parseRulesJsonArray(row.rules);
+    const nextRules =
+      replacementTableName === null
+        ? currentRules.filter(
+            (entry) => !(isPlainRecord(entry) && entry.table === targetTableName),
+          )
+        : currentRules.map((entry) =>
+            isPlainRecord(entry) && entry.table === targetTableName
+              ? { ...entry, table: replacementTableName }
+              : entry,
+          );
+
+    await sql`
+      UPDATE ${sql.id(schemaName, 'system_policies')}
+      SET rules = ${JSON.stringify(nextRules)}::jsonb
+      WHERE id::text = ${row.id}
+    `.execute(trx);
+  }
+}
+
+function extractPgEnumDefaultLabel(defaultExpr: string): string | null {
+  let trimmed = defaultExpr.trim();
+  while (trimmed.startsWith('(') && trimmed.endsWith(')')) {
+    const inner = trimmed.slice(1, -1).trim();
+    if (inner.length === 0) {
+      break;
+    }
+    trimmed = inner;
+  }
+
+  const isEscapeString = trimmed.startsWith("E'") || trimmed.startsWith("e'");
+  if (!trimmed.startsWith("'") && !isEscapeString) {
+    return null;
+  }
+
+  let idx = isEscapeString ? 2 : 1;
+  let label = '';
+  let closed = false;
+
+  while (idx < trimmed.length) {
+    const ch = trimmed[idx];
+    if (isEscapeString && ch === '\\') {
+      const next = trimmed[idx + 1];
+      if (next === undefined) {
+        return null;
+      }
+      label += next;
+      idx += 2;
+      continue;
+    }
+    if (ch === "'") {
+      if (trimmed[idx + 1] === "'") {
+        label += "'";
+        idx += 2;
+        continue;
+      }
+      idx += 1;
+      closed = true;
+      break;
+    }
+    if (ch !== undefined) {
+      label += ch;
+    }
+    idx += 1;
+  }
+
+  if (!closed) {
+    return null;
+  }
+
+  const remainder = trimmed.slice(idx).trim();
+  if (remainder.length > 0 && !/^::[a-zA-Z0-9_."]+$/.test(remainder)) {
+    return null;
+  }
+
+  return label;
 }
 
 export async function inspectManagedSchema(
@@ -283,62 +849,30 @@ export async function inspectManagedSchema(
         AND NOT a.attisdropped
     `.execute(trx);
 
-    const constraintsRes = await sql<RawExtraConstraintRow>`
+    const fkActionsRes = await sql<RawFkActionRow>`
       SELECT
         c.relname AS table_name,
         con.conname AS constraint_name,
-        con.contype AS constraint_type,
-        con.confdeltype AS conf_del_type,
-        ARRAY(
-          SELECT a.attname::text
-          FROM unnest(con.conkey) WITH ORDINALITY AS k(attnum, ord)
-          JOIN pg_catalog.pg_attribute a
-            ON a.attrelid = con.conrelid AND a.attnum = k.attnum
-          ORDER BY k.ord
-        ) AS key_columns
+        con.confdeltype AS conf_del_type
       FROM pg_catalog.pg_constraint con
       JOIN pg_catalog.pg_class c ON c.oid = con.conrelid
       JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
       WHERE n.nspname = ${schemaName}
         AND c.relkind IN ('r', 'p', 'v')
-        AND con.contype IN ('u', 'f')
+        AND con.contype = 'f'
     `.execute(trx);
 
-    const indexesRes = await sql<RawSingleBtreeIndexRow>`
-      SELECT
-        c.relname AS table_name,
-        ic.relname AS index_name,
-        a.attname::text AS column_name
-      FROM pg_catalog.pg_index i
-      JOIN pg_catalog.pg_class c ON c.oid = i.indrelid
-      JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
-      JOIN pg_catalog.pg_am am ON am.oid = ic.relam
-      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-      CROSS JOIN LATERAL unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
-      JOIN pg_catalog.pg_attribute a
-        ON a.attrelid = i.indrelid AND a.attnum = k.attnum
-      WHERE n.nspname = ${schemaName}
-        AND c.relkind IN ('r', 'p')
-        AND am.amname = 'btree'
-        AND i.indisvalid
-        AND i.indisready
-        AND i.indpred IS NULL
-        AND i.indnkeyatts = 1
-        AND k.ord = 1
-        AND k.attnum > 0
-        AND NOT i.indisprimary
-        AND NOT EXISTS (
-          SELECT 1
-          FROM pg_catalog.pg_constraint con
-          WHERE con.conindid = i.indexrelid
-            AND con.contype IN ('p', 'u')
-        )
-    `.execute(trx);
+    const uniqueObjects = await querySingleColumnUniqueObjects(trx, schemaName);
+    const nonUniqueIndexes = await querySingleColumnNonUniqueBtreeIndexes(
+      trx,
+      schemaName,
+    );
 
     return {
       defaults: defaultsRes.rows,
-      constraints: constraintsRes.rows,
-      indexes: indexesRes.rows,
+      fkActions: fkActionsRes.rows,
+      uniqueObjects,
+      indexes: nonUniqueIndexes,
     };
   });
 
@@ -348,19 +882,16 @@ export async function inspectManagedSchema(
   }
 
   const singleUniqueColumns = new Set<string>();
+  for (const uRow of extraCatalog.uniqueObjects) {
+    singleUniqueColumns.add(`${uRow.table_name}.${uRow.column_name}`);
+  }
+
   const fkOnDeleteMap = new Map<string, ForeignKeyDeleteAction>();
-  for (const row of extraCatalog.constraints) {
-    if (row.constraint_type === 'u' && row.key_columns.length === 1) {
-      const col = row.key_columns[0];
-      if (col) {
-        singleUniqueColumns.add(`${row.table_name}.${col}`);
-      }
-    } else if (row.constraint_type === 'f') {
-      fkOnDeleteMap.set(
-        `${row.table_name}.${row.constraint_name}`,
-        mapPgConfDelType(row.conf_del_type),
-      );
-    }
+  for (const row of extraCatalog.fkActions) {
+    fkOnDeleteMap.set(
+      `${row.table_name}.${row.constraint_name}`,
+      mapPgConfDelType(row.conf_del_type),
+    );
   }
 
   const singleIndexedColumns = new Set<string>();
@@ -482,10 +1013,70 @@ interface NormalizedFieldSpec {
   };
 }
 
+function resolveForeignKeyOnDelete(
+  rawOnDelete: unknown,
+  targetTableName: string,
+  isSourceColumnNullable: boolean,
+  fieldLabel?: string,
+): MutableForeignKeyOnDelete {
+  if (targetTableName === 'system_users') {
+    if (rawOnDelete === undefined) {
+      return isSourceColumnNullable ? 'set_null' : 'cascade';
+    }
+    const parsed = assertMutableOnDelete(rawOnDelete);
+    if (parsed === 'restrict') {
+      throw new AppError(
+        'BAD_REQUEST',
+        'Foreign keys referencing "system_users" cannot use onDelete: "restrict"; use "cascade" or "set_null"',
+        { targetTable: targetTableName, onDelete: parsed },
+      );
+    }
+    if (parsed === 'set_null' && !isSourceColumnNullable) {
+      throw new AppError(
+        'BAD_REQUEST',
+        fieldLabel
+          ? `Field "${fieldLabel}" must be nullable when onDelete is "set_null"`
+          : 'onDelete: "set_null" requires nullable !== false',
+      );
+    }
+    return parsed;
+  }
+
+  const parsed = assertMutableOnDelete(rawOnDelete);
+  if (parsed === 'set_null' && !isSourceColumnNullable) {
+    throw new AppError(
+      'BAD_REQUEST',
+      fieldLabel
+        ? `Field "${fieldLabel}" must be nullable when onDelete is "set_null"`
+        : 'onDelete: "set_null" requires nullable !== false',
+    );
+  }
+  return parsed;
+}
+
+function assertTargetColumnIsUnique(
+  targetTable: TableSchema,
+  targetColumn: string,
+  singleUniqueColumns: ReadonlySet<string>,
+): void {
+  const isSinglePk =
+    targetTable.primaryKey.length === 1 && targetTable.primaryKey[0] === targetColumn;
+  const isSingleUnique = singleUniqueColumns.has(`${targetTable.name}.${targetColumn}`);
+
+  if (!isSinglePk && !isSingleUnique) {
+    throw new AppError(
+      'VALIDATION_ERROR',
+      `Referenced column "${targetTable.name}.${targetColumn}" must have a primary key or unique constraint`,
+      { table: targetTable.name, column: targetColumn },
+    );
+  }
+}
+
 function normalizeCreateFieldSpec(
   rawInput: unknown,
   schemaRegistry: SchemaRegistry,
   enableSystemTables: boolean,
+  singleUniqueColumns: ReadonlySet<string>,
   selfTableContext?: { name: string },
 ): NormalizedFieldSpec {
   const input = assertPlainObject(rawInput, 'Field definition');
@@ -531,16 +1122,14 @@ function normalizeCreateFieldSpec(
   if (input.references !== undefined) {
     const rawRef = assertPlainObject(input.references, 'Field references');
     const targetTableName = assertValidIdentifier(rawRef.table, 'Referenced table');
-    const onDelete = assertMutableOnDelete(rawRef.onDelete);
-
-    if (onDelete === 'set_null' && !nullable) {
-      throw new AppError(
-        'BAD_REQUEST',
-        `Field "${name}" must be nullable when onDelete is "set_null"`,
-      );
-    }
 
     if (selfTableContext && targetTableName === selfTableContext.name) {
+      const onDelete = resolveForeignKeyOnDelete(
+        rawRef.onDelete,
+        targetTableName,
+        nullable,
+        name,
+      );
       const targetColumn =
         rawRef.column !== undefined
           ? assertValidIdentifier(rawRef.column, 'Referenced column')
@@ -562,7 +1151,14 @@ function normalizeCreateFieldSpec(
         targetTableName,
         enableSystemTables,
       );
+      const onDelete = resolveForeignKeyOnDelete(
+        rawRef.onDelete,
+        targetTable.name,
+        nullable,
+        name,
+      );
       const targetColumn = resolveTargetColumnName(targetTable, rawRef.column);
+      assertTargetColumnIsUnique(targetTable, targetColumn, singleUniqueColumns);
       reference = {
         targetTable: targetTable.name,
         targetColumn,
@@ -578,7 +1174,7 @@ function normalizeCreateFieldSpec(
     hasExplicitDefault,
     defaultValue,
     unique,
-    indexed: indexed || reference !== undefined,
+    indexed: !unique && (indexed || reference !== undefined),
     ...(enumValues !== undefined ? { enumValues } : {}),
     ...(reference !== undefined ? { reference } : {}),
   };
@@ -608,6 +1204,17 @@ function resolveReferencableTargetTable(
   targetTableName: string,
   enableSystemTables: boolean,
 ): TableSchema {
+  if (
+    targetTableName.toLowerCase().startsWith(SYSTEM_PREFIX) &&
+    targetTableName !== 'system_users'
+  ) {
+    throw new AppError(
+      'RESERVED_TABLE',
+      `Cannot reference reserved system table "${targetTableName}"; only "system_users" may be referenced`,
+      { table: targetTableName },
+    );
+  }
+
   const target = schemaRegistry.tables.get(targetTableName);
   if (
     !target ||
@@ -661,6 +1268,19 @@ function resolveTargetColumnName(targetTable: TableSchema, rawColumn: unknown): 
   }
 
   return colName;
+}
+
+function buildDefaultManyToManyJunctionName(
+  srcTableName: string,
+  cleanDstTableName: string,
+): string {
+  if (srcTableName.length + 1 + cleanDstTableName.length <= 63) {
+    return buildSafeIdentifierBase([srcTableName, cleanDstTableName], 63);
+  }
+  return buildSafeIdentifierBase(
+    [srcTableName.slice(0, 31), cleanDstTableName.slice(0, 31)],
+    63,
+  );
 }
 
 function assertPlainObject(
@@ -719,16 +1339,9 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
 
     async createTable(rawInput: CreateTableRequest): Promise<ManagedTableMetadata> {
       const input = assertPlainObject(rawInput);
-      const schemaRegistry = deps.getSchemaRegistry();
-      const schemaName = schemaRegistry.schemaName;
+      const schemaName = deps.getSchemaRegistry().schemaName;
 
       const tableName = assertValidUserTableName(input.name, 'Table name');
-      if (schemaRegistry.tables.has(tableName)) {
-        throw new AppError('CONFLICT', `Table "${tableName}" already exists`, {
-          table: tableName,
-        });
-      }
-
       const pkKind = assertPrimaryKeyKind(input.primaryKey);
 
       if (input.timestamps !== undefined && typeof input.timestamps !== 'boolean') {
@@ -741,47 +1354,47 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
       }
       const rawFields: unknown[] = input.fields ?? [];
 
-      const seenColumns = new Set<string>(['id']);
-      if (includeTimestamps) {
-        seenColumns.add('created_at');
-        seenColumns.add('updated_at');
-      }
-
-      const normalizedFields: NormalizedFieldSpec[] = [];
-      for (const rawField of rawFields) {
-        const spec = normalizeCreateFieldSpec(
-          rawField,
-          schemaRegistry,
-          enableSystemTables,
-          { name: tableName },
-        );
-        if (seenColumns.has(spec.name)) {
-          throw new AppError(
-            'BAD_REQUEST',
-            `Duplicate or reserved column name "${spec.name}" in table "${tableName}"`,
-            { table: tableName, field: spec.name },
-          );
-        }
-        seenColumns.add(spec.name);
-        normalizedFields.push(spec);
-      }
-
       await deps.dbClient.withTimeout(async (trx) => {
-        const existsCheck = await sql<{ found: number }>`
-          SELECT 1 AS found
-          FROM pg_catalog.pg_class c
-          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-          WHERE n.nspname = ${schemaName}
-            AND c.relname = ${tableName}
-          LIMIT 1
-        `.execute(trx);
+        await acquireSchemaDdlLock(trx, schemaName);
+        const {
+          registry: liveRegistry,
+          singleUniqueColumns,
+          allRelationNames,
+        } = await loadLiveSchemaState(trx, schemaName);
 
-        if (existsCheck.rows.length > 0) {
+        if (liveRegistry.tables.has(tableName) || allRelationNames.has(tableName)) {
           throw new AppError('CONFLICT', `Table "${tableName}" already exists`, {
             table: tableName,
           });
         }
 
+        const seenColumns = new Set<string>(['id']);
+        if (includeTimestamps) {
+          seenColumns.add('created_at');
+          seenColumns.add('updated_at');
+        }
+
+        const normalizedFields: NormalizedFieldSpec[] = [];
+        for (const rawField of rawFields) {
+          const spec = normalizeCreateFieldSpec(
+            rawField,
+            liveRegistry,
+            enableSystemTables,
+            singleUniqueColumns,
+            { name: tableName },
+          );
+          if (seenColumns.has(spec.name)) {
+            throw new AppError(
+              'BAD_REQUEST',
+              `Duplicate or reserved column name "${spec.name}" in table "${tableName}"`,
+              { table: tableName, field: spec.name },
+            );
+          }
+          seenColumns.add(spec.name);
+          normalizedFields.push(spec);
+        }
+
+        const reservedInBatch = new Set<string>([tableName]);
         const tableElements: RawBuilder<unknown>[] = [buildPrimaryKeyColumnSql(pkKind)];
         const fieldsToIndex: string[] = [];
 
@@ -794,6 +1407,7 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
               tableName,
               field.name,
               field.enumValues,
+              reservedInBatch,
             );
             enumRef = { schemaName, enumTypeName };
           }
@@ -816,6 +1430,7 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
               trx,
               schemaName,
               buildSafeIdentifierBase([tableName, field.name, 'key']),
+              reservedInBatch,
             );
             tableElements.push(
               sql`CONSTRAINT ${sql.id(uniqueConName)} UNIQUE (${sql.id(field.name)})`,
@@ -827,6 +1442,7 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
               trx,
               schemaName,
               buildSafeIdentifierBase([tableName, field.name, 'fkey']),
+              reservedInBatch,
             );
             const onDeleteSql = buildOnDeleteSql(field.reference.onDelete);
             tableElements.push(
@@ -864,6 +1480,7 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
             trx,
             schemaName,
             buildSafeIdentifierBase(['idx', tableName, colName]),
+            reservedInBatch,
           );
           await sql`
             CREATE INDEX ${sql.id(indexName)}
@@ -884,23 +1501,39 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
       rawInput: RenameTableRequest,
     ): Promise<ManagedTableMetadata> {
       const input = assertPlainObject(rawInput);
-      const schemaRegistry = deps.getSchemaRegistry();
-      const schemaName = schemaRegistry.schemaName;
+      const schemaName = deps.getSchemaRegistry().schemaName;
 
-      const existingTable = resolveWritableUserTable(schemaRegistry, rawTableName);
+      const validatedOldName = assertValidUserTableName(rawTableName, 'Table name');
       const newName = assertValidUserTableName(input.newName, 'New table name');
 
-      if (schemaRegistry.tables.has(newName)) {
-        throw new AppError('CONFLICT', `Table "${newName}" already exists`, {
-          table: newName,
-        });
-      }
-
       await deps.dbClient.withTimeout(async (trx) => {
+        await acquireSchemaDdlLock(trx, schemaName);
+        const { registry: liveRegistry, allRelationNames } = await loadLiveSchemaState(
+          trx,
+          schemaName,
+        );
+
+        const existingTable = resolveWritableUserTable(liveRegistry, validatedOldName);
+
+        if (liveRegistry.tables.has(newName) || allRelationNames.has(newName)) {
+          throw new AppError('CONFLICT', `Table "${newName}" already exists`, {
+            table: newName,
+          });
+        }
+
         await sql`
           ALTER TABLE ${sql.id(schemaName, existingTable.name)}
           RENAME TO ${sql.id(newName)}
         `.execute(trx);
+
+        await syncSystemPoliciesForTableChange(
+          trx,
+          schemaName,
+          liveRegistry,
+          enableSystemTables,
+          existingTable.name,
+          newName,
+        );
       });
 
       const refreshed = await deps.refreshSchema();
@@ -914,31 +1547,36 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
       rawTableName: string,
       options?: DeleteTableOptions,
     ): Promise<DeleteTableResult> {
-      const schemaRegistry = deps.getSchemaRegistry();
-      const schemaName = schemaRegistry.schemaName;
-      const existingTable = resolveWritableUserTable(schemaRegistry, rawTableName);
-      const tableName = existingTable.name;
-
-      const enumTypesUsed: string[] = [];
-      for (const col of existingTable.columns.values()) {
-        if (col.isEnum) {
-          enumTypesUsed.push(col.udtName);
-        }
-      }
+      const schemaName = deps.getSchemaRegistry().schemaName;
+      const validatedTableName = assertValidUserTableName(rawTableName, 'Table name');
 
       await deps.dbClient.withTimeout(async (trx) => {
-        const countRes = await sql<{ cnt: string }>`
-          SELECT count(*)::bigint AS cnt
-          FROM ${sql.id(schemaName, tableName)}
-        `.execute(trx);
+        await acquireSchemaDdlLock(trx, schemaName);
+        const { registry: liveRegistry } = await loadLiveSchemaState(trx, schemaName);
+        const existingTable = resolveWritableUserTable(liveRegistry, validatedTableName);
+        const tableName = existingTable.name;
 
-        const cnt = countRes.rows[0]?.cnt ?? '0';
-        if (BigInt(cnt) > 0n && options?.confirmDelete !== true) {
-          throw new AppError(
-            'CONFLICT',
-            `Table "${tableName}" contains ${cnt} row(s); pass confirmDelete: true to delete it`,
-            { table: tableName, rowCount: Number(cnt) },
-          );
+        const enumTypesUsed: string[] = [];
+        for (const col of existingTable.columns.values()) {
+          if (col.isEnum) {
+            enumTypesUsed.push(col.udtName);
+          }
+        }
+
+        if (options?.confirmDelete !== true) {
+          const countRes = await sql<{ cnt: string }>`
+            SELECT count(*)::bigint AS cnt
+            FROM ${sql.id(schemaName, tableName)}
+          `.execute(trx);
+
+          const cnt = countRes.rows[0]?.cnt ?? '0';
+          if (BigInt(cnt) > 0n) {
+            throw new AppError(
+              'CONFLICT',
+              `Table "${tableName}" contains ${cnt} row(s); pass confirmDelete: true to delete it`,
+              { table: tableName, rowCount: Number(cnt) },
+            );
+          }
         }
 
         if (options?.cascade === true) {
@@ -948,12 +1586,21 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
         }
 
         await cleanupOrphanedEnumTypes(trx, schemaName, enumTypesUsed);
+
+        await syncSystemPoliciesForTableChange(
+          trx,
+          schemaName,
+          liveRegistry,
+          enableSystemTables,
+          tableName,
+          null,
+        );
       });
 
       await deps.refreshSchema();
       return {
         deleted: true,
-        table: tableName,
+        table: validatedTableName,
       };
     },
 
@@ -961,20 +1608,33 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
       rawTableName: string,
       rawInput: CreateFieldInput,
     ): Promise<ManagedColumnMetadata> {
-      const schemaRegistry = deps.getSchemaRegistry();
-      const schemaName = schemaRegistry.schemaName;
-      const table = resolveWritableUserTable(schemaRegistry, rawTableName);
-      const spec = normalizeCreateFieldSpec(rawInput, schemaRegistry, enableSystemTables);
+      const schemaName = deps.getSchemaRegistry().schemaName;
+      const validatedTableName = assertValidUserTableName(rawTableName, 'Table name');
+      assertPlainObject(rawInput, 'Field definition');
 
-      if (table.columns.has(spec.name)) {
-        throw new AppError(
-          'CONFLICT',
-          `Field "${spec.name}" already exists on table "${table.name}"`,
-          { table: table.name, field: spec.name },
+      const createdFieldName = await deps.dbClient.withTimeout(async (trx) => {
+        await acquireSchemaDdlLock(trx, schemaName);
+        const { registry: liveRegistry, singleUniqueColumns } = await loadLiveSchemaState(
+          trx,
+          schemaName,
         );
-      }
 
-      await deps.dbClient.withTimeout(async (trx) => {
+        const table = resolveWritableUserTable(liveRegistry, validatedTableName);
+        const spec = normalizeCreateFieldSpec(
+          rawInput,
+          liveRegistry,
+          enableSystemTables,
+          singleUniqueColumns,
+        );
+
+        if (table.columns.has(spec.name)) {
+          throw new AppError(
+            'CONFLICT',
+            `Field "${spec.name}" already exists on table "${table.name}"`,
+            { table: table.name, field: spec.name },
+          );
+        }
+
         let enumRef: { schemaName: string; enumTypeName: string } | undefined;
         if (spec.type === 'enum' && spec.enumValues) {
           const enumTypeName = await ensureManagedEnumType(
@@ -1043,13 +1703,15 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
             ON ${sql.id(schemaName, table.name)} (${sql.id(spec.name)})
           `.execute(trx);
         }
+
+        return spec.name;
       });
 
       const refreshed = await deps.refreshSchema();
       const snapshot = await inspectManagedSchema(deps.dbClient, refreshed, {
         enableSystemTables,
       });
-      return findColumnInSnapshot(snapshot, table.name, spec.name);
+      return findColumnInSnapshot(snapshot, validatedTableName, createdFieldName);
     },
 
     async updateField(
@@ -1058,118 +1720,132 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
       rawInput: UpdateFieldRequest,
     ): Promise<ManagedColumnMetadata> {
       const input = assertPlainObject(rawInput);
-      const schemaRegistry = deps.getSchemaRegistry();
-      const schemaName = schemaRegistry.schemaName;
+      const schemaName = deps.getSchemaRegistry().schemaName;
 
-      const table = resolveWritableUserTable(schemaRegistry, rawTableName);
+      const validatedTableName = assertValidUserTableName(rawTableName, 'Table name');
       const fieldName = assertValidIdentifier(rawFieldName, 'Field name');
-      const existingCol = table.columns.get(fieldName);
-      if (!existingCol) {
-        throw new AppError(
-          'NOT_FOUND',
-          `Field "${fieldName}" not found on table "${table.name}"`,
-          { table: table.name, field: fieldName },
-        );
-      }
 
-      if (existingCol.isPrimaryKey || table.primaryKey.includes(fieldName)) {
-        throw new AppError(
-          'BAD_REQUEST',
-          `Cannot alter primary key column "${fieldName}"`,
-          { table: table.name, field: fieldName },
-        );
-      }
+      const finalColumnName = await deps.dbClient.withTimeout(async (trx) => {
+        await acquireSchemaDdlLock(trx, schemaName);
+        const { registry: liveRegistry } = await loadLiveSchemaState(trx, schemaName);
 
-      const hasNewName = input.newName !== undefined;
-      const hasType = input.type !== undefined;
-      const hasNullable = input.nullable !== undefined;
-      const hasDefaultValue =
-        Object.prototype.hasOwnProperty.call(input, 'defaultValue') &&
-        input.defaultValue !== undefined;
-      const shouldDropDefault =
-        Object.prototype.hasOwnProperty.call(input, 'defaultValue') &&
-        input.defaultValue === null;
-      const hasUnique = input.unique !== undefined;
-      const hasIndexed = input.indexed !== undefined;
-
-      if (
-        !hasNewName &&
-        !hasType &&
-        !hasNullable &&
-        !hasDefaultValue &&
-        !shouldDropDefault &&
-        !hasUnique &&
-        !hasIndexed
-      ) {
-        throw new AppError(
-          'BAD_REQUEST',
-          'Update payload must specify at least one field change',
-        );
-      }
-
-      let finalFieldName = fieldName;
-      if (hasNewName) {
-        finalFieldName = assertValidIdentifier(input.newName, 'New field name');
-        if (finalFieldName !== fieldName && table.columns.has(finalFieldName)) {
+        const table = resolveWritableUserTable(liveRegistry, validatedTableName);
+        const existingCol = table.columns.get(fieldName);
+        if (!existingCol) {
           throw new AppError(
-            'CONFLICT',
-            `Field "${finalFieldName}" already exists on table "${table.name}"`,
-            { table: table.name, field: finalFieldName },
+            'NOT_FOUND',
+            `Field "${fieldName}" not found on table "${table.name}"`,
+            { table: table.name, field: fieldName },
           );
         }
-      }
 
-      let nextType: ManagedFieldType | undefined;
-      let nextEnumValues: string[] | undefined;
-      if (hasType) {
-        nextType = assertManagedFieldType(input.type);
-        if (nextType === 'enum') {
-          nextEnumValues = validateEnumValues(input.enumValues);
-        } else if (input.enumValues !== undefined) {
+        if (existingCol.isPrimaryKey || table.primaryKey.includes(fieldName)) {
           throw new AppError(
             'BAD_REQUEST',
-            'enumValues is only allowed when type is "enum"',
+            `Cannot alter primary key column "${fieldName}"`,
+            { table: table.name, field: fieldName },
           );
         }
-      } else if (input.enumValues !== undefined) {
-        throw new AppError(
-          'BAD_REQUEST',
-          'Specify type: "enum" when updating enumValues',
+
+        const hasNewName = input.newName !== undefined;
+        const hasType = input.type !== undefined;
+        const hasEnumValues = input.enumValues !== undefined;
+        const hasNullable = input.nullable !== undefined;
+        const hasDefaultProp = Object.prototype.hasOwnProperty.call(
+          input,
+          'defaultValue',
         );
-      }
+        const hasDefaultValue =
+          hasDefaultProp &&
+          input.defaultValue !== undefined &&
+          input.defaultValue !== null;
+        const shouldDropDefault = hasDefaultProp && input.defaultValue === null;
+        const hasUnique = input.unique !== undefined;
+        const hasIndexed = input.indexed !== undefined;
 
-      if (hasNullable && typeof input.nullable !== 'boolean') {
-        throw new AppError('BAD_REQUEST', 'nullable must be a boolean');
-      }
-      if (hasUnique && typeof input.unique !== 'boolean') {
-        throw new AppError('BAD_REQUEST', 'unique must be a boolean');
-      }
-      if (hasIndexed && typeof input.indexed !== 'boolean') {
-        throw new AppError('BAD_REQUEST', 'indexed must be a boolean');
-      }
-
-      const effectiveTypeForDefault: ManagedFieldType | null =
-        nextType ?? inferManagedFieldType(existingCol);
-      const effectiveEnumValuesForDefault: readonly string[] | undefined =
-        nextType === 'enum'
-          ? nextEnumValues
-          : nextType === undefined && existingCol.isEnum
-            ? existingCol.enumValues
-            : undefined;
-
-      if (hasDefaultValue) {
-        if (!effectiveTypeForDefault) {
+        if (
+          !hasNewName &&
+          !hasType &&
+          !hasEnumValues &&
+          !hasNullable &&
+          !hasDefaultValue &&
+          !shouldDropDefault &&
+          !hasUnique &&
+          !hasIndexed
+        ) {
           throw new AppError(
             'BAD_REQUEST',
-            `Cannot set default value on column "${fieldName}" of unsupported type "${existingCol.udtName}"`,
+            'Update payload must specify at least one field change',
           );
         }
-        buildDefaultValueSql(input.defaultValue, effectiveTypeForDefault, {
-          enumValues: effectiveEnumValuesForDefault,
-        });
-      }
 
-      await deps.dbClient.withTimeout(async (trx) => {
+        let finalFieldName = fieldName;
+        if (hasNewName) {
+          finalFieldName = assertValidIdentifier(input.newName, 'New field name');
+          if (finalFieldName !== fieldName && table.columns.has(finalFieldName)) {
+            throw new AppError(
+              'CONFLICT',
+              `Field "${finalFieldName}" already exists on table "${table.name}"`,
+              { table: table.name, field: finalFieldName },
+            );
+          }
+        }
+
+        let targetType: ManagedFieldType | undefined;
+        let nextEnumValues: string[] | undefined;
+        if (hasType) {
+          targetType = assertManagedFieldType(input.type);
+          if (targetType === 'enum') {
+            nextEnumValues = validateEnumValues(input.enumValues);
+          } else if (hasEnumValues) {
+            throw new AppError(
+              'BAD_REQUEST',
+              'enumValues is only allowed when type is "enum"',
+            );
+          }
+        } else if (hasEnumValues) {
+          if (existingCol.isEnum) {
+            targetType = 'enum';
+            nextEnumValues = validateEnumValues(input.enumValues);
+          } else {
+            throw new AppError(
+              'BAD_REQUEST',
+              'Specify type: "enum" when updating enumValues',
+            );
+          }
+        }
+
+        if (hasNullable && typeof input.nullable !== 'boolean') {
+          throw new AppError('BAD_REQUEST', 'nullable must be a boolean');
+        }
+        if (hasUnique && typeof input.unique !== 'boolean') {
+          throw new AppError('BAD_REQUEST', 'unique must be a boolean');
+        }
+        if (hasIndexed && typeof input.indexed !== 'boolean') {
+          throw new AppError('BAD_REQUEST', 'indexed must be a boolean');
+        }
+
+        const effectiveTypeForDefault: ManagedFieldType | null =
+          targetType ?? inferManagedFieldType(existingCol);
+        const effectiveEnumValuesForDefault: readonly string[] | undefined =
+          targetType === 'enum'
+            ? nextEnumValues
+            : targetType === undefined && existingCol.isEnum
+              ? existingCol.enumValues
+              : undefined;
+
+        if (hasDefaultValue) {
+          if (!effectiveTypeForDefault) {
+            throw new AppError(
+              'BAD_REQUEST',
+              `Cannot set default value on column "${fieldName}" of unsupported type "${existingCol.udtName}"`,
+            );
+          }
+          buildDefaultValueSql(input.defaultValue, effectiveTypeForDefault, {
+            enumValues: effectiveEnumValuesForDefault,
+          });
+        }
+
         if (finalFieldName !== fieldName) {
           await sql`
             ALTER TABLE ${sql.id(schemaName, table.name)}
@@ -1177,7 +1853,46 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
           `.execute(trx);
         }
 
-        if (shouldDropDefault || (hasType && hasDefaultValue)) {
+        let preservedEnumDefaultLabel: string | null = null;
+        if (targetType !== undefined) {
+          const existingDefRes = await sql<{ default_expr: string | null }>`
+            SELECT pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS default_expr
+            FROM pg_catalog.pg_attrdef d
+            JOIN pg_catalog.pg_attribute a
+              ON a.attrelid = d.adrelid AND a.attnum = d.adnum
+            JOIN pg_catalog.pg_class c
+              ON c.oid = d.adrelid
+            JOIN pg_catalog.pg_namespace n
+              ON n.oid = c.relnamespace
+            WHERE n.nspname = ${schemaName}
+              AND c.relname = ${table.name}
+              AND a.attname = ${finalFieldName}
+              AND a.attnum > 0
+              AND NOT a.attisdropped
+            LIMIT 1
+          `.execute(trx);
+
+          const oldDefaultExpr = existingDefRes.rows[0]?.default_expr ?? null;
+          if (oldDefaultExpr !== null || shouldDropDefault) {
+            await sql`
+              ALTER TABLE ${sql.id(schemaName, table.name)}
+              ALTER COLUMN ${sql.id(finalFieldName)} DROP DEFAULT
+            `.execute(trx);
+          }
+
+          if (
+            !hasDefaultValue &&
+            !shouldDropDefault &&
+            existingCol.isEnum &&
+            targetType === 'enum' &&
+            oldDefaultExpr !== null
+          ) {
+            const parsedLabel = extractPgEnumDefaultLabel(oldDefaultExpr);
+            if (parsedLabel !== null && nextEnumValues?.includes(parsedLabel)) {
+              preservedEnumDefaultLabel = parsedLabel;
+            }
+          }
+        } else if (shouldDropDefault) {
           await sql`
             ALTER TABLE ${sql.id(schemaName, table.name)}
             ALTER COLUMN ${sql.id(finalFieldName)} DROP DEFAULT
@@ -1185,31 +1900,24 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
         }
 
         let createdEnumRef: { schemaName: string; enumTypeName: string } | undefined;
-        if (nextType !== undefined) {
+        if (targetType !== undefined) {
           const previousEnumName = existingCol.isEnum ? existingCol.udtName : undefined;
 
-          if (nextType === 'enum' && nextEnumValues) {
-            const enumBaseName =
-              previousEnumName === `${table.name}_${finalFieldName}_enum`
-                ? `${table.name}_${finalFieldName}_enum_next`
-                : `${table.name}_${finalFieldName}_enum`;
+          if (targetType === 'enum' && nextEnumValues) {
             const enumTypeName = await ensureManagedEnumType(
               trx,
               schemaName,
               table.name,
-              enumBaseName === `${table.name}_${finalFieldName}_enum`
-                ? finalFieldName
-                : `${finalFieldName}_v2`,
+              finalFieldName,
               nextEnumValues,
             );
             createdEnumRef = { schemaName, enumTypeName };
           }
 
-          const pgTypeSql = buildManagedColumnTypeSql(nextType, createdEnumRef);
-          const usingExprSql =
-            existingCol.isEnum && nextType === 'enum'
-              ? sql`${sql.id(finalFieldName)}::text::${pgTypeSql}`
-              : sql`${sql.id(finalFieldName)}::${pgTypeSql}`;
+          const pgTypeSql = buildManagedColumnTypeSql(targetType, createdEnumRef);
+          const usingExprSql = existingCol.isEnum
+            ? sql`${sql.id(finalFieldName)}::text::${pgTypeSql}`
+            : sql`${sql.id(finalFieldName)}::${pgTypeSql}`;
 
           await sql`
             ALTER TABLE ${sql.id(schemaName, table.name)}
@@ -1258,27 +1966,33 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
             ALTER TABLE ${sql.id(schemaName, table.name)}
             ALTER COLUMN ${sql.id(finalFieldName)} SET DEFAULT ${defaultSql}
           `.execute(trx);
+        } else if (
+          preservedEnumDefaultLabel !== null &&
+          nextEnumValues &&
+          createdEnumRef
+        ) {
+          const preservedDefaultSql = buildDefaultValueSql(
+            preservedEnumDefaultLabel,
+            'enum',
+            {
+              enumValues: nextEnumValues,
+              enumRef: createdEnumRef,
+            },
+          );
+          await sql`
+            ALTER TABLE ${sql.id(schemaName, table.name)}
+            ALTER COLUMN ${sql.id(finalFieldName)} SET DEFAULT ${preservedDefaultSql}
+          `.execute(trx);
         }
 
         if (hasUnique) {
-          const existingUniques = await sql<{ conname: string }>`
-            SELECT con.conname AS conname
-            FROM pg_catalog.pg_constraint con
-            JOIN pg_catalog.pg_class c ON c.oid = con.conrelid
-            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-            CROSS JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS k(attnum, ord)
-            JOIN pg_catalog.pg_attribute a
-              ON a.attrelid = c.oid AND a.attnum = k.attnum
-            WHERE n.nspname = ${schemaName}
-              AND c.relname = ${table.name}
-              AND con.contype = 'u'
-              AND cardinality(con.conkey) = 1
-              AND k.ord = 1
-              AND a.attname = ${finalFieldName}
-          `.execute(trx);
+          const existingUniques = await querySingleColumnUniqueObjects(trx, schemaName, {
+            tableName: table.name,
+            columnName: finalFieldName,
+          });
 
           if (input.unique === true) {
-            if (existingUniques.rows.length === 0) {
+            if (existingUniques.length === 0) {
               const conName = await allocateSchemaObjectName(
                 trx,
                 schemaName,
@@ -1290,48 +2004,32 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
               `.execute(trx);
             }
           } else {
-            for (const uRow of existingUniques.rows) {
-              const validCon = assertValidIdentifier(uRow.conname);
-              await sql`
-                ALTER TABLE ${sql.id(schemaName, table.name)}
-                DROP CONSTRAINT ${sql.id(validCon)}
-              `.execute(trx);
+            for (const uRow of existingUniques) {
+              const validName = assertValidIdentifier(uRow.object_name);
+              if (uRow.kind === 'constraint') {
+                await sql`
+                  ALTER TABLE ${sql.id(schemaName, table.name)}
+                  DROP CONSTRAINT ${sql.id(validName)}
+                `.execute(trx);
+              } else {
+                await sql`DROP INDEX ${sql.id(schemaName, validName)}`.execute(trx);
+              }
             }
           }
         }
 
         if (hasIndexed) {
-          const existingIndexes = await sql<{ index_name: string }>`
-            SELECT ic.relname AS index_name
-            FROM pg_catalog.pg_index i
-            JOIN pg_catalog.pg_class c ON c.oid = i.indrelid
-            JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
-            JOIN pg_catalog.pg_am am ON am.oid = ic.relam
-            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-            CROSS JOIN LATERAL unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
-            JOIN pg_catalog.pg_attribute a
-              ON a.attrelid = i.indrelid AND a.attnum = k.attnum
-            WHERE n.nspname = ${schemaName}
-              AND c.relname = ${table.name}
-              AND am.amname = 'btree'
-              AND i.indisvalid
-              AND i.indisready
-              AND i.indpred IS NULL
-              AND i.indnkeyatts = 1
-              AND k.ord = 1
-              AND k.attnum > 0
-              AND a.attname = ${finalFieldName}
-              AND NOT i.indisprimary
-              AND NOT EXISTS (
-                SELECT 1
-                FROM pg_catalog.pg_constraint con
-                WHERE con.conindid = i.indexrelid
-                  AND con.contype IN ('p', 'u')
-              )
-          `.execute(trx);
+          const existingIndexes = await querySingleColumnNonUniqueBtreeIndexes(
+            trx,
+            schemaName,
+            {
+              tableName: table.name,
+              columnName: finalFieldName,
+            },
+          );
 
           if (input.indexed === true) {
-            if (existingIndexes.rows.length === 0) {
+            if (existingIndexes.length === 0) {
               const idxName = await allocateSchemaObjectName(
                 trx,
                 schemaName,
@@ -1343,19 +2041,21 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
               `.execute(trx);
             }
           } else {
-            for (const idxRow of existingIndexes.rows) {
+            for (const idxRow of existingIndexes) {
               const validIdx = assertValidIdentifier(idxRow.index_name);
               await sql`DROP INDEX ${sql.id(schemaName, validIdx)}`.execute(trx);
             }
           }
         }
+
+        return finalFieldName;
       });
 
       const refreshed = await deps.refreshSchema();
       const snapshot = await inspectManagedSchema(deps.dbClient, refreshed, {
         enableSystemTables,
       });
-      return findColumnInSnapshot(snapshot, table.name, finalFieldName);
+      return findColumnInSnapshot(snapshot, validatedTableName, finalColumnName);
     },
 
     async deleteField(
@@ -1363,45 +2063,51 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
       rawFieldName: string,
       options?: DeleteFieldOptions,
     ): Promise<DeleteFieldResult> {
-      const schemaRegistry = deps.getSchemaRegistry();
-      const schemaName = schemaRegistry.schemaName;
-      const table = resolveWritableUserTable(schemaRegistry, rawTableName);
+      const schemaName = deps.getSchemaRegistry().schemaName;
+      const validatedTableName = assertValidUserTableName(rawTableName, 'Table name');
       const fieldName = assertValidIdentifier(rawFieldName, 'Field name');
-      const existingCol = table.columns.get(fieldName);
-
-      if (!existingCol) {
-        throw new AppError(
-          'NOT_FOUND',
-          `Field "${fieldName}" not found on table "${table.name}"`,
-          { table: table.name, field: fieldName },
-        );
-      }
-
-      if (existingCol.isPrimaryKey || table.primaryKey.includes(fieldName)) {
-        throw new AppError(
-          'BAD_REQUEST',
-          `Cannot drop primary key column "${fieldName}"`,
-          { table: table.name, field: fieldName },
-        );
-      }
 
       await deps.dbClient.withTimeout(async (trx) => {
-        const countRes = await sql<{ cnt: string }>`
-          SELECT count(*)::bigint AS cnt
-          FROM ${sql.id(schemaName, table.name)}
-        `.execute(trx);
+        await acquireSchemaDdlLock(trx, schemaName);
+        const { registry: liveRegistry } = await loadLiveSchemaState(trx, schemaName);
 
-        const cnt = countRes.rows[0]?.cnt ?? '0';
-        if (BigInt(cnt) > 0n && options?.confirmDelete !== true) {
+        const table = resolveWritableUserTable(liveRegistry, validatedTableName);
+        const existingCol = table.columns.get(fieldName);
+
+        if (!existingCol) {
           throw new AppError(
-            'CONFLICT',
-            `Table "${table.name}" contains ${cnt} row(s); pass confirmDelete: true to delete field "${fieldName}"`,
-            {
-              table: table.name,
-              field: fieldName,
-              rowCount: Number(cnt),
-            },
+            'NOT_FOUND',
+            `Field "${fieldName}" not found on table "${table.name}"`,
+            { table: table.name, field: fieldName },
           );
+        }
+
+        if (existingCol.isPrimaryKey || table.primaryKey.includes(fieldName)) {
+          throw new AppError(
+            'BAD_REQUEST',
+            `Cannot drop primary key column "${fieldName}"`,
+            { table: table.name, field: fieldName },
+          );
+        }
+
+        if (options?.confirmDelete !== true) {
+          const countRes = await sql<{ cnt: string }>`
+            SELECT count(*)::bigint AS cnt
+            FROM ${sql.id(schemaName, table.name)}
+          `.execute(trx);
+
+          const cnt = countRes.rows[0]?.cnt ?? '0';
+          if (BigInt(cnt) > 0n) {
+            throw new AppError(
+              'CONFLICT',
+              `Table "${table.name}" contains ${cnt} row(s); pass confirmDelete: true to delete field "${fieldName}"`,
+              {
+                table: table.name,
+                field: fieldName,
+                rowCount: Number(cnt),
+              },
+            );
+          }
         }
 
         await sql`
@@ -1417,7 +2123,7 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
       await deps.refreshSchema();
       return {
         deleted: true,
-        table: table.name,
+        table: validatedTableName,
         field: fieldName,
       };
     },
@@ -1426,69 +2132,71 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
       rawInput: CreateRelationshipRequest,
     ): Promise<CreateRelationshipResult> {
       const input = assertPlainObject(rawInput);
-      const schemaRegistry = deps.getSchemaRegistry();
-      const schemaName = schemaRegistry.schemaName;
+      const schemaName = deps.getSchemaRegistry().schemaName;
 
       if (input.kind === 'many-to-one') {
-        const srcTable = resolveWritableUserTable(schemaRegistry, input.sourceTable);
+        const validatedSrcName = assertValidUserTableName(
+          input.sourceTable,
+          'Source table',
+        );
         const sourceColumn = assertValidIdentifier(input.sourceColumn, 'Source column');
         const targetTableName = assertValidIdentifier(input.targetTable, 'Target table');
-        const dstTable = resolveReferencableTargetTable(
-          schemaRegistry,
-          targetTableName,
-          enableSystemTables,
-        );
-        const targetColumn = resolveTargetColumnName(dstTable, input.targetColumn);
-        const targetColSchema = dstTable.columns.get(targetColumn);
-        if (!targetColSchema) {
-          throw new AppError(
-            'NOT_FOUND',
-            `Column "${targetColumn}" not found on table "${dstTable.name}"`,
-          );
-        }
 
         if (input.nullable !== undefined && typeof input.nullable !== 'boolean') {
           throw new AppError('BAD_REQUEST', 'nullable must be a boolean');
         }
         const nullable = input.nullable !== false;
-        const onDelete = assertMutableOnDelete(input.onDelete);
 
-        if (onDelete === 'set_null' && !nullable) {
-          throw new AppError(
-            'BAD_REQUEST',
-            'onDelete: "set_null" requires nullable !== false',
+        const m2oOutcome = await deps.dbClient.withTimeout(async (trx) => {
+          await acquireSchemaDdlLock(trx, schemaName);
+          const { registry: liveRegistry, singleUniqueColumns } =
+            await loadLiveSchemaState(trx, schemaName);
+
+          const srcTable = resolveWritableUserTable(liveRegistry, validatedSrcName);
+          const dstTable = resolveReferencableTargetTable(
+            liveRegistry,
+            targetTableName,
+            enableSystemTables,
           );
-        }
+          const targetColumn = resolveTargetColumnName(dstTable, input.targetColumn);
+          assertTargetColumnIsUnique(dstTable, targetColumn, singleUniqueColumns);
 
-        const existingSrcCol = srcTable.columns.get(sourceColumn);
-        if (existingSrcCol && onDelete === 'set_null' && !existingSrcCol.isNullable) {
-          throw new AppError(
-            'BAD_REQUEST',
-            `Existing column "${srcTable.name}.${sourceColumn}" is NOT NULL and cannot use onDelete: "set_null"`,
+          const targetColSchema = dstTable.columns.get(targetColumn);
+          if (!targetColSchema) {
+            throw new AppError(
+              'NOT_FOUND',
+              `Column "${targetColumn}" not found on table "${dstTable.name}"`,
+            );
+          }
+
+          const existingSrcCol = srcTable.columns.get(sourceColumn);
+          const effectiveNullable = existingSrcCol ? existingSrcCol.isNullable : nullable;
+          const onDelete = resolveForeignKeyOnDelete(
+            input.onDelete,
+            dstTable.name,
+            effectiveNullable,
           );
-        }
 
-        const duplicateFk = srcTable.foreignKeys.find(
-          (fk) =>
-            fk.columns.length === 1 &&
-            fk.columns[0] === sourceColumn &&
-            fk.referencedTable === dstTable.name &&
-            fk.referencedColumns.length === 1 &&
-            fk.referencedColumns[0] === targetColumn,
-        );
-        if (duplicateFk) {
-          throw new AppError(
-            'CONFLICT',
-            `Foreign key on "${srcTable.name}.${sourceColumn}" referencing "${dstTable.name}.${targetColumn}" already exists`,
-            {
-              table: srcTable.name,
-              column: sourceColumn,
-              constraintName: duplicateFk.constraintName,
-            },
+          const duplicateFk = srcTable.foreignKeys.find(
+            (fk) =>
+              fk.columns.length === 1 &&
+              fk.columns[0] === sourceColumn &&
+              fk.referencedTable === dstTable.name &&
+              fk.referencedColumns.length === 1 &&
+              fk.referencedColumns[0] === targetColumn,
           );
-        }
+          if (duplicateFk) {
+            throw new AppError(
+              'CONFLICT',
+              `Foreign key on "${srcTable.name}.${sourceColumn}" referencing "${dstTable.name}.${targetColumn}" already exists`,
+              {
+                table: srcTable.name,
+                column: sourceColumn,
+                constraintName: duplicateFk.constraintName,
+              },
+            );
+          }
 
-        const createdConstraintName = await deps.dbClient.withTimeout(async (trx) => {
           if (!existingSrcCol) {
             const fkColTypeSql = buildMatchingFkColumnTypeSql(
               schemaName,
@@ -1551,108 +2259,84 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
             `.execute(trx);
           }
 
-          return fkConName;
+          return {
+            sourceTable: srcTable.name,
+            targetTable: dstTable.name,
+            targetColumn,
+            constraintName: fkConName,
+            onDelete,
+          };
         });
 
         const refreshed = await deps.refreshSchema();
-        const refreshedSrc = refreshed.tables.get(srcTable.name);
+        const refreshedSrc = refreshed.tables.get(m2oOutcome.sourceTable);
         const relations = refreshedSrc
           ? Array.from(refreshedSrc.relations.values()).filter(
               (rel) =>
                 rel.kind === 'many-to-one' &&
                 rel.sourceColumn === sourceColumn &&
-                rel.targetTable === dstTable.name,
+                rel.targetTable === m2oOutcome.targetTable,
             )
           : [];
 
         return {
           kind: 'many-to-one',
-          sourceTable: srcTable.name,
+          sourceTable: m2oOutcome.sourceTable,
           sourceColumn,
-          targetTable: dstTable.name,
-          targetColumn,
-          constraintName: createdConstraintName,
-          onDelete,
+          targetTable: m2oOutcome.targetTable,
+          targetColumn: m2oOutcome.targetColumn,
+          constraintName: m2oOutcome.constraintName,
+          onDelete: m2oOutcome.onDelete,
           relations,
         };
       }
 
       if (input.kind === 'many-to-many') {
-        const srcTableName = assertValidIdentifier(input.sourceTable, 'Source table');
+        const validatedSrcName = assertValidUserTableName(
+          input.sourceTable,
+          'Source table',
+        );
         const dstTableName = assertValidIdentifier(input.targetTable, 'Target table');
 
-        const srcTable = resolveReferencableTargetTable(
-          schemaRegistry,
-          srcTableName,
-          enableSystemTables,
-        );
-        const dstTable = resolveReferencableTargetTable(
-          schemaRegistry,
-          dstTableName,
-          enableSystemTables,
-        );
-
-        const srcPkName = resolveTargetColumnName(srcTable, undefined);
-        const dstPkName = resolveTargetColumnName(dstTable, undefined);
-        const srcPkCol = srcTable.columns.get(srcPkName);
-        const dstPkCol = dstTable.columns.get(dstPkName);
-        if (!srcPkCol || !dstPkCol) {
-          throw new AppError('BAD_REQUEST', 'Primary key metadata missing');
-        }
-
-        const rawJunctionName =
-          input.junctionTable !== undefined
-            ? input.junctionTable
-            : `${srcTable.name}_${dstTable.name}`;
-        const junctionTable = assertValidUserTableName(rawJunctionName, 'Junction table');
-
-        if (schemaRegistry.tables.has(junctionTable)) {
-          throw new AppError(
-            'CONFLICT',
-            `Junction table "${junctionTable}" already exists`,
-            { table: junctionTable },
+        const m2mOutcome = await deps.dbClient.withTimeout(async (trx) => {
+          await acquireSchemaDdlLock(trx, schemaName);
+          const { registry: liveRegistry, allRelationNames } = await loadLiveSchemaState(
+            trx,
+            schemaName,
           );
-        }
 
-        const isSelfM2M = srcTable.name === dstTable.name;
-        const singularSrc = singularizeIdentifier(srcTable.name);
-        const singularDst = singularizeIdentifier(dstTable.name);
-
-        let defaultSrcCol = isSelfM2M ? `source_${singularSrc}_id` : `${singularSrc}_id`;
-        let defaultDstCol = isSelfM2M ? `target_${singularDst}_id` : `${singularDst}_id`;
-
-        if (defaultSrcCol === defaultDstCol) {
-          defaultSrcCol = `source_${defaultSrcCol}`;
-          defaultDstCol = `target_${defaultDstCol}`;
-        }
-
-        const sourceColumn = assertValidIdentifier(
-          input.sourceColumn ?? defaultSrcCol,
-          'Source column',
-        );
-        const targetColumn = assertValidIdentifier(
-          input.targetColumn ?? defaultDstCol,
-          'Target column',
-        );
-
-        if (sourceColumn === targetColumn) {
-          throw new AppError(
-            'BAD_REQUEST',
-            'sourceColumn and targetColumn on junction table must be distinct',
+          const srcTable = resolveWritableUserTable(liveRegistry, validatedSrcName);
+          const dstTable = resolveReferencableTargetTable(
+            liveRegistry,
+            dstTableName,
+            enableSystemTables,
           );
-        }
 
-        await deps.dbClient.withTimeout(async (trx) => {
-          const existsCheck = await sql<{ found: number }>`
-            SELECT 1 AS found
-            FROM pg_catalog.pg_class c
-            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-            WHERE n.nspname = ${schemaName}
-              AND c.relname = ${junctionTable}
-            LIMIT 1
-          `.execute(trx);
+          const srcPkName = resolveTargetColumnName(srcTable, undefined);
+          const dstPkName = resolveTargetColumnName(dstTable, undefined);
+          const srcPkCol = srcTable.columns.get(srcPkName);
+          const dstPkCol = dstTable.columns.get(dstPkName);
+          if (!srcPkCol || !dstPkCol) {
+            throw new AppError('BAD_REQUEST', 'Primary key metadata missing');
+          }
 
-          if (existsCheck.rows.length > 0) {
+          const cleanDstTableName = dstTable.name.toLowerCase().startsWith(SYSTEM_PREFIX)
+            ? dstTable.name.slice(SYSTEM_PREFIX.length)
+            : dstTable.name;
+
+          const rawJunctionName =
+            input.junctionTable !== undefined
+              ? input.junctionTable
+              : buildDefaultManyToManyJunctionName(srcTable.name, cleanDstTableName);
+          const junctionTable = assertValidUserTableName(
+            rawJunctionName,
+            'Junction table',
+          );
+
+          if (
+            liveRegistry.tables.has(junctionTable) ||
+            allRelationNames.has(junctionTable)
+          ) {
             throw new AppError(
               'CONFLICT',
               `Junction table "${junctionTable}" already exists`,
@@ -1660,6 +2344,39 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
             );
           }
 
+          const isSelfM2M = srcTable.name === dstTable.name;
+          const singularSrc = singularizeIdentifier(srcTable.name);
+          const singularDst = singularizeIdentifier(cleanDstTableName);
+
+          let defaultSrcCol = isSelfM2M
+            ? `source_${buildSafeIdentifierBase([singularSrc], 53)}_id`
+            : `${buildSafeIdentifierBase([singularSrc], 60)}_id`;
+          let defaultDstCol = isSelfM2M
+            ? `target_${buildSafeIdentifierBase([singularDst], 53)}_id`
+            : `${buildSafeIdentifierBase([singularDst], 60)}_id`;
+
+          if (defaultSrcCol === defaultDstCol) {
+            defaultSrcCol = `source_${buildSafeIdentifierBase([singularSrc], 53)}_id`;
+            defaultDstCol = `target_${buildSafeIdentifierBase([singularDst], 53)}_id`;
+          }
+
+          const sourceColumn = assertValidIdentifier(
+            input.sourceColumn ?? defaultSrcCol,
+            'Source column',
+          );
+          const targetColumn = assertValidIdentifier(
+            input.targetColumn ?? defaultDstCol,
+            'Target column',
+          );
+
+          if (sourceColumn === targetColumn) {
+            throw new AppError(
+              'BAD_REQUEST',
+              'sourceColumn and targetColumn on junction table must be distinct',
+            );
+          }
+
+          const reservedInBatch = new Set<string>([junctionTable]);
           const srcFkTypeSql = buildMatchingFkColumnTypeSql(schemaName, srcPkCol);
           const dstFkTypeSql = buildMatchingFkColumnTypeSql(schemaName, dstPkCol);
 
@@ -1667,11 +2384,13 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
             trx,
             schemaName,
             buildSafeIdentifierBase([junctionTable, sourceColumn, 'fkey']),
+            reservedInBatch,
           );
           const dstConName = await allocateSchemaObjectName(
             trx,
             schemaName,
             buildSafeIdentifierBase([junctionTable, targetColumn, 'fkey']),
+            reservedInBatch,
           );
 
           await sql`
@@ -1694,28 +2413,43 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
             trx,
             schemaName,
             buildSafeIdentifierBase(['idx', junctionTable, targetColumn]),
+            reservedInBatch,
           );
           await sql`
             CREATE INDEX ${sql.id(targetIndexName)}
             ON ${sql.id(schemaName, junctionTable)} (${sql.id(targetColumn)})
           `.execute(trx);
+
+          return {
+            sourceTable: srcTable.name,
+            targetTable: dstTable.name,
+            junctionTable,
+            sourceColumn,
+            targetColumn,
+          };
         });
 
         const refreshed = await deps.refreshSchema();
         const relations: RelationSchema[] = [];
-        const refreshedSrc = refreshed.tables.get(srcTable.name);
+        const refreshedSrc = refreshed.tables.get(m2mOutcome.sourceTable);
         if (refreshedSrc) {
           for (const rel of refreshedSrc.relations.values()) {
-            if (rel.kind === 'many-to-many' && rel.junctionTable === junctionTable) {
+            if (
+              rel.kind === 'many-to-many' &&
+              rel.junctionTable === m2mOutcome.junctionTable
+            ) {
               relations.push(rel);
             }
           }
         }
-        if (dstTable.name !== srcTable.name) {
-          const refreshedDst = refreshed.tables.get(dstTable.name);
+        if (m2mOutcome.targetTable !== m2mOutcome.sourceTable) {
+          const refreshedDst = refreshed.tables.get(m2mOutcome.targetTable);
           if (refreshedDst) {
             for (const rel of refreshedDst.relations.values()) {
-              if (rel.kind === 'many-to-many' && rel.junctionTable === junctionTable) {
+              if (
+                rel.kind === 'many-to-many' &&
+                rel.junctionTable === m2mOutcome.junctionTable
+              ) {
                 relations.push(rel);
               }
             }
@@ -1724,11 +2458,11 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
 
         return {
           kind: 'many-to-many',
-          sourceTable: srcTable.name,
-          targetTable: dstTable.name,
-          junctionTable,
-          sourceColumn,
-          targetColumn,
+          sourceTable: m2mOutcome.sourceTable,
+          targetTable: m2mOutcome.targetTable,
+          junctionTable: m2mOutcome.junctionTable,
+          sourceColumn: m2mOutcome.sourceColumn,
+          targetColumn: m2mOutcome.targetColumn,
           relations,
         };
       }
@@ -1745,41 +2479,44 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
       rawConstraintName: string,
       options?: DeleteRelationshipOptions,
     ): Promise<DeleteRelationshipResult> {
-      const schemaRegistry = deps.getSchemaRegistry();
-      const schemaName = schemaRegistry.schemaName;
-      const table = resolveWritableUserTable(schemaRegistry, rawTableName);
+      const schemaName = deps.getSchemaRegistry().schemaName;
+      const validatedTableName = assertValidUserTableName(rawTableName, 'Table name');
       const constraintName = assertValidIdentifier(rawConstraintName, 'Constraint name');
 
-      const fk = table.foreignKeys.find((f) => f.constraintName === constraintName);
-      if (!fk) {
-        throw new AppError(
-          'NOT_FOUND',
-          `Foreign key constraint "${constraintName}" not found on table "${table.name}"`,
-          { table: table.name, constraintName },
-        );
-      }
+      const droppedColumn = await deps.dbClient.withTimeout(async (trx) => {
+        await acquireSchemaDdlLock(trx, schemaName);
+        const { registry: liveRegistry } = await loadLiveSchemaState(trx, schemaName);
 
-      const singleFkCol =
-        options?.dropColumn === true && fk.columns.length === 1
-          ? fk.columns[0]
-          : undefined;
+        const table = resolveWritableUserTable(liveRegistry, validatedTableName);
+        const fk = table.foreignKeys.find((f) => f.constraintName === constraintName);
+        if (!fk) {
+          throw new AppError(
+            'NOT_FOUND',
+            `Foreign key constraint "${constraintName}" not found on table "${table.name}"`,
+            { table: table.name, constraintName },
+          );
+        }
 
-      if (singleFkCol && table.primaryKey.includes(singleFkCol)) {
-        throw new AppError(
-          'BAD_REQUEST',
-          `Cannot drop primary key column "${singleFkCol}"`,
-          { table: table.name, field: singleFkCol },
-        );
-      }
+        const singleFkCol =
+          options?.dropColumn === true && fk.columns.length === 1
+            ? fk.columns[0]
+            : undefined;
 
-      await deps.dbClient.withTimeout(async (trx) => {
-        if (singleFkCol) {
+        if (singleFkCol && table.primaryKey.includes(singleFkCol)) {
+          throw new AppError(
+            'BAD_REQUEST',
+            `Cannot drop primary key column "${singleFkCol}"`,
+            { table: table.name, field: singleFkCol },
+          );
+        }
+
+        if (singleFkCol && options?.confirmDelete !== true) {
           const countRes = await sql<{ cnt: string }>`
             SELECT count(*)::bigint AS cnt
             FROM ${sql.id(schemaName, table.name)}
           `.execute(trx);
           const cnt = countRes.rows[0]?.cnt ?? '0';
-          if (BigInt(cnt) > 0n && options?.confirmDelete !== true) {
+          if (BigInt(cnt) > 0n) {
             throw new AppError(
               'CONFLICT',
               `Table "${table.name}" contains ${cnt} row(s); pass confirmDelete: true to drop column "${singleFkCol}"`,
@@ -1793,6 +2530,8 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
           }
         }
 
+        const droppedColSchema = singleFkCol ? table.columns.get(singleFkCol) : undefined;
+
         await sql`
           ALTER TABLE ${sql.id(schemaName, table.name)}
           DROP CONSTRAINT ${sql.id(constraintName)}
@@ -1803,15 +2542,21 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
             ALTER TABLE ${sql.id(schemaName, table.name)}
             DROP COLUMN ${sql.id(singleFkCol)}
           `.execute(trx);
+
+          if (droppedColSchema?.isEnum) {
+            await cleanupOrphanedEnumTypes(trx, schemaName, [droppedColSchema.udtName]);
+          }
         }
+
+        return singleFkCol ?? null;
       });
 
       await deps.refreshSchema();
       return {
         deleted: true,
-        table: table.name,
+        table: validatedTableName,
         constraintName,
-        droppedColumn: singleFkCol ?? null,
+        droppedColumn,
       };
     },
   };

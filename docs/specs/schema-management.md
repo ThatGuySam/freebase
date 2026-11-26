@@ -17,7 +17,7 @@ Every change updates Postgres, swaps in live REST routes (`/:table`), and refres
 3. **`system_*` stays off-limits:** Creating, renaming, editing, or dropping a `system_*` table returns `403 RESERVED_TABLE`. Views stay read-only (`403 READ_ONLY_VIEW`).
 4. **Brake on non-empty drops:** Dropping a table with rows — or dropping a column when rows exist — stops with `409 CONFLICT` and `{ rowCount }` unless the caller passes `confirmDelete: true`.
 5. **Fast joins from day one:** Creating a foreign key or join table indexes the link column in the same transaction. No slow unindexed joins later.
-6. **All-or-nothing + instant live reload:** Each change runs in one Postgres transaction under `QUERY_TIMEOUT_MS`, then reloads live routes and OpenAPI docs before returning. Missing DB permissions return `403 INSUFFICIENT_DB_PRIVILEGES`.
+6. **All-or-nothing + instant live reload:** Each change runs in one Postgres transaction under the per-request query timeout, then reloads live routes and OpenAPI docs before returning. Missing DB permissions return `403 INSUFFICIENT_DB_PRIVILEGES`.
 
 ---
 
@@ -69,7 +69,7 @@ export interface CreateFieldInput {
   name: string;
   type: ManagedFieldType;
   nullable?: boolean; // default: true when adding to an existing table
-  defaultValue?: string | number | boolean | null; // or "$NOW" for timestamptz/date, "$UUID" for uuid
+  defaultValue?: string | number | boolean | Record<string, unknown> | unknown[] | null; // or "$NOW" for timestamptz/date, "$UUID" for uuid
   unique?: boolean;
   indexed?: boolean;
   enumValues?: string[]; // required when type === 'enum'
@@ -88,9 +88,10 @@ export interface UpdateFieldRequest {
   newName?: string;
   type?: ManagedFieldType;
   nullable?: boolean;
-  defaultValue?: string | number | boolean | null; // undefined = unchanged, null = drop default
+  defaultValue?: string | number | boolean | Record<string, unknown> | unknown[] | null; // undefined = unchanged, null = drop default
   unique?: boolean;
   indexed?: boolean;
+  enumValues?: string[]; // replaces allowed values when updating or converting to an enum
 }
 ```
 

@@ -57,9 +57,23 @@ const RESERVED_PLATFORM_PATHS: ReadonlySet<string> = new Set([
   '/system/login',
   '/system/refresh',
   '/system/logout',
+  '/system/password-reset',
   '/system/password-reset/request',
   '/system/password-reset/confirm',
 ]);
+
+function setSafeProperty(
+  target: Record<string, unknown>,
+  key: string,
+  value: unknown,
+): void {
+  Object.defineProperty(target, key, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
 
 /**
  * Resolves caller-specific table, column, and system-action permissions from `AccessGate`
@@ -83,7 +97,7 @@ export async function generateScopedOpenApiDocument(
   for (const table of schemaRegistry.tables.values()) {
     if (
       table.isInternal ||
-      INTERNAL_SYSTEM_TABLES.has(table.name) ||
+      INTERNAL_SYSTEM_TABLES.has(table.name.toLowerCase()) ||
       (!includeSystemTables && table.isSystem)
     ) {
       continue;
@@ -143,7 +157,7 @@ export function generateOpenApiDocument(
     .filter(
       (table) =>
         !table.isInternal &&
-        !INTERNAL_SYSTEM_TABLES.has(table.name) &&
+        !INTERNAL_SYSTEM_TABLES.has(table.name.toLowerCase()) &&
         (includeSystemTables || !table.isSystem),
     )
     .sort((a, b) => a.routePath.localeCompare(b.routePath));
@@ -151,7 +165,7 @@ export function generateOpenApiDocument(
   const usedNames = new Set<string>(Object.keys(schemas));
 
   for (const table of exposedTables) {
-    if (RESERVED_PLATFORM_PATHS.has(table.routePath)) {
+    if (RESERVED_PLATFORM_PATHS.has(table.routePath.toLowerCase())) {
       continue;
     }
 
@@ -177,7 +191,11 @@ export function generateOpenApiDocument(
       : '*';
 
     usedNames.add(rowSchemaName);
-    schemas[rowSchemaName] = buildTableRowSchema(table, canRead, readAllowedFields);
+    setSafeProperty(
+      schemas,
+      rowSchemaName,
+      buildTableRowSchema(table, canRead, readAllowedFields),
+    );
 
     if (canCreate || canUpdate) {
       const writeAllowedFields = resolveWriteAllowedFields(
@@ -187,7 +205,11 @@ export function generateOpenApiDocument(
         canUpdate,
       );
       usedNames.add(writeSchemaName);
-      schemas[writeSchemaName] = buildTableWriteInputSchema(table, writeAllowedFields);
+      setSafeProperty(
+        schemas,
+        writeSchemaName,
+        buildTableWriteInputSchema(table, writeAllowedFields),
+      );
     }
 
     const collectionPathItem = buildCollectionPathItem(
@@ -201,12 +223,12 @@ export function generateOpenApiDocument(
       },
     );
     if (Object.keys(collectionPathItem).length > 0) {
-      paths[table.routePath] = collectionPathItem;
+      setSafeProperty(paths, table.routePath, collectionPathItem);
     }
 
     if (table.primaryKey.length === 1) {
       const singleRecordPath = `${table.routePath}/{id}`;
-      if (!RESERVED_PLATFORM_PATHS.has(singleRecordPath)) {
+      if (!RESERVED_PLATFORM_PATHS.has(singleRecordPath.toLowerCase())) {
         const singleRecordPathItem = buildSingleRecordPathItem(
           table,
           rowSchemaName,
@@ -218,7 +240,7 @@ export function generateOpenApiDocument(
           },
         );
         if (Object.keys(singleRecordPathItem).length > 0) {
-          paths[singleRecordPath] = singleRecordPathItem;
+          setSafeProperty(paths, singleRecordPath, singleRecordPathItem);
         }
       }
     }
@@ -297,7 +319,7 @@ function buildTableRowSchema(
       if (allowedFields !== '*' && !allowedFields.has(colName)) {
         continue;
       }
-      properties[colName] = buildColumnJsonSchema(colSchema);
+      setSafeProperty(properties, colName, buildColumnJsonSchema(colSchema));
       required.push(colName);
     }
   }
@@ -323,7 +345,7 @@ function buildTableWriteInputSchema(
     if (allowedFields !== '*' && !allowedFields.has(colName)) {
       continue;
     }
-    properties[colName] = buildColumnJsonSchema(colSchema);
+    setSafeProperty(properties, colName, buildColumnJsonSchema(colSchema));
   }
 
   if (
@@ -332,12 +354,12 @@ function buildTableWriteInputSchema(
       allowedFields.has('password') ||
       allowedFields.has('password_hash'))
   ) {
-    properties.password = {
+    setSafeProperty(properties, 'password', {
       type: ['string', 'null'],
       minLength: 8,
       maxLength: 256,
       description: 'Plaintext password hashed server-side before saving',
-    };
+    });
   }
 
   return {
@@ -1353,6 +1375,7 @@ function buildSchemaBuilderPaths(): Record<string, unknown> {
         },
         responses: {
           '200': dataObjectEnvelope('Deleted table confirmation'),
+          '400': errorResponseRef('Invalid table name or delete options'),
           '403': errorResponseRef(
             'Reserved system_ table, view, or insufficient DB privileges',
           ),
@@ -1517,6 +1540,9 @@ function buildSchemaBuilderPaths(): Record<string, unknown> {
           ),
           '404': errorResponseRef('Table not found or access denied'),
           '409': errorResponseRef('Relationship or junction table already exists'),
+          '422': errorResponseRef(
+            'Existing data violates foreign key or nullability constraint',
+          ),
         },
       },
     },

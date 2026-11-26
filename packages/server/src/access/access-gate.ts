@@ -21,7 +21,11 @@ export const WRITE_ONLY_TABLE_COLUMNS: ReadonlyMap<string, ReadonlySet<string>> 
 );
 
 export function isWriteOnlyColumn(tableName: string, columnName: string): boolean {
-  return WRITE_ONLY_TABLE_COLUMNS.get(tableName)?.has(columnName) === true;
+  return (
+    WRITE_ONLY_TABLE_COLUMNS.get(tableName.toLowerCase())?.has(
+      columnName.toLowerCase(),
+    ) === true
+  );
 }
 
 export function createAccessGate(options: AccessGateOptions): AccessGate {
@@ -32,7 +36,7 @@ export function createAccessGate(options: AccessGateOptions): AccessGate {
       action: TableAction,
       executor?: KyselyExecutor,
     ): Promise<AccessDecision> {
-      if (INTERNAL_SYSTEM_TABLES.has(tableName)) {
+      if (INTERNAL_SYSTEM_TABLES.has(tableName.toLowerCase())) {
         return DENY_DECISION;
       }
 
@@ -41,7 +45,7 @@ export function createAccessGate(options: AccessGateOptions): AccessGate {
       }
 
       if (options.bootstrapOpenAccess) {
-        if (options.policyProvider && tableName.startsWith('system_')) {
+        if (options.policyProvider && tableName.toLowerCase().startsWith('system_')) {
           const rules = await options.policyProvider.getRulesForActor(
             actor,
             tableName,

@@ -89,7 +89,7 @@ function toMatchingPolicyRule(
     return null;
   }
 
-  if (ruleTable === '*' && targetTable.startsWith('system_')) {
+  if (ruleTable === '*' && targetTable.toLowerCase().startsWith('system_')) {
     return null;
   }
 
@@ -242,7 +242,7 @@ export function createDatabasePolicyProvider(
       action: TableAction,
       executor?: KyselyExecutor,
     ): Promise<PolicyRule[]> {
-      if (INTERNAL_SYSTEM_TABLES.has(table)) {
+      if (INTERNAL_SYSTEM_TABLES.has(table.toLowerCase())) {
         return [];
       }
 

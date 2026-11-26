@@ -92,6 +92,39 @@ interface LabelRow {
   name: string;
 }
 
+interface IdRecord {
+  id: string;
+}
+
+interface EditorialPostRow {
+  id: string;
+  title: string;
+  stage: string | null;
+  summary: string | null;
+}
+
+interface PolicyDocRow {
+  id: string;
+  title: string;
+  visibility: string;
+  secret_flag?: string | null;
+}
+
+interface ConcurrentMetricRow {
+  id: string;
+  label: string;
+  metric_count: number | null;
+  metric_code: string | null;
+  is_verified: boolean | null;
+  severity: string | null;
+  tags_payload: Record<string, unknown> | null;
+  owner_id?: string | null;
+  reviewer_id?: string | null;
+  owner?: {
+    email: string;
+  } | null;
+}
+
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function readBody<T>(res: { body: T }): T {
@@ -103,7 +136,9 @@ describe('Schema Builder API (/system/schema/*) Real-Postgres Integration', () =
   let server: BaasServerInstance;
 
   let adminToken = '';
+  let adminUserId = '';
   let memberToken = '';
+  let memberUserId = '';
 
   let customerId = '';
   let primaryInvoiceId = '';
@@ -140,7 +175,9 @@ describe('Schema Builder API (/system/schema/*) Real-Postgres Integration', () =
       password: 'admin-strong-password-123',
     });
     expect(adminLoginRes.status).toBe(200);
-    adminToken = readBody<ApiItemResponse<LoginPayload>>(adminLoginRes).data.access_token;
+    const adminLoginData = readBody<ApiItemResponse<LoginPayload>>(adminLoginRes).data;
+    adminToken = adminLoginData.access_token;
+    adminUserId = adminLoginData.user.id;
 
     const createMemberRes = await request(server.app)
       .post('/system/users')
@@ -157,8 +194,9 @@ describe('Schema Builder API (/system/schema/*) Real-Postgres Integration', () =
       password: 'member-strong-password-123',
     });
     expect(memberLoginRes.status).toBe(200);
-    memberToken =
-      readBody<ApiItemResponse<LoginPayload>>(memberLoginRes).data.access_token;
+    const memberLoginData = readBody<ApiItemResponse<LoginPayload>>(memberLoginRes).data;
+    memberToken = memberLoginData.access_token;
+    memberUserId = memberLoginData.user.id;
   });
 
   afterAll(async () => {
@@ -964,6 +1002,540 @@ describe('Schema Builder API (/system/schema/*) Real-Postgres Integration', () =
       } finally {
         await restrictedServer?.stop();
       }
+    });
+  });
+
+  describe('6. Enum & Default Transitions in updateField', () => {
+    it('expands enumValues without type or defaultValue while preserving existing enum default', async () => {
+      const createTableRes = await request(server.app)
+        .post('/system/schema/tables')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          name: 'editorial_posts',
+          primaryKey: 'uuid',
+          fields: [
+            { name: 'title', type: 'text', nullable: false },
+            {
+              name: 'stage',
+              type: 'enum',
+              enumValues: ['draft', 'review'],
+              defaultValue: 'draft',
+            },
+            {
+              name: 'summary',
+              type: 'text',
+              defaultValue: 'Pending summary',
+            },
+          ],
+        });
+
+      expect(createTableRes.status).toBe(201);
+
+      // Expand enumValues omitting both `type` and `defaultValue`
+      const expandEnumRes = await request(server.app)
+        .patch('/system/schema/tables/editorial_posts/fields/stage')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          enumValues: ['draft', 'review', 'published'],
+        });
+
+      expect(expandEnumRes.status).toBe(200);
+      const updatedStage =
+        readBody<ApiItemResponse<ManagedColumnMetadata>>(expandEnumRes).data;
+      expect(updatedStage.type).toBe('enum');
+      expect(updatedStage.isEnum).toBe(true);
+      expect(updatedStage.enumValues).toEqual(['draft', 'review', 'published']);
+      expect(updatedStage.hasDefault).toBe(true);
+
+      // Verify newly added label 'published' works immediately
+      const pubPostRes = await request(server.app)
+        .post('/editorial_posts')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ title: 'Launch Story', stage: 'published' });
+      expect(pubPostRes.status).toBe(201);
+      expect(readBody<ApiItemResponse<EditorialPostRow>>(pubPostRes).data.stage).toBe(
+        'published',
+      );
+
+      // Verify default 'draft' was preserved across enum type replacement
+      const defaultPostRes = await request(server.app)
+        .post('/editorial_posts')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ title: 'Untouched Draft' });
+      expect(defaultPostRes.status).toBe(201);
+      expect(readBody<ApiItemResponse<EditorialPostRow>>(defaultPostRes).data.stage).toBe(
+        'draft',
+      );
+    });
+
+    it('converts an enum field to text cleanly with 200 and cleans up orphaned enum types without 2BP01', async () => {
+      const convertTextRes = await request(server.app)
+        .patch('/system/schema/tables/editorial_posts/fields/stage')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ type: 'text' });
+
+      expect(convertTextRes.status).toBe(200);
+      const textCol =
+        readBody<ApiItemResponse<ManagedColumnMetadata>>(convertTextRes).data;
+      expect(textCol.type).toBe('text');
+      expect(textCol.isEnum).toBe(false);
+      expect(textCol.enumValues).toBeUndefined();
+
+      // Arbitrary non-enum text values now insert cleanly and existing rows remain intact
+      const customPostRes = await request(server.app)
+        .post('/editorial_posts')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ title: 'Custom Stage Story', stage: 'archived-legacy' });
+      expect(customPostRes.status).toBe(201);
+      expect(readBody<ApiItemResponse<EditorialPostRow>>(customPostRes).data.stage).toBe(
+        'archived-legacy',
+      );
+
+      const enumLeftoverRes = await pg.pool.query<{ typname: string }>(
+        `SELECT t.typname
+         FROM pg_catalog.pg_type t
+         JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
+         WHERE n.nspname = 'public'
+           AND t.typtype = 'e'
+           AND t.typname LIKE 'editorial_posts_stage_enum%'`,
+      );
+      expect(enumLeftoverRes.rows).toEqual([]);
+    });
+
+    it('drops column default when defaultValue: null is sent so hasDefault === false in GET /system/schema', async () => {
+      const dropDefaultRes = await request(server.app)
+        .patch('/system/schema/tables/editorial_posts/fields/summary')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ defaultValue: null });
+
+      expect(dropDefaultRes.status).toBe(200);
+      const updatedSummary =
+        readBody<ApiItemResponse<ManagedColumnMetadata>>(dropDefaultRes).data;
+      expect(updatedSummary.hasDefault).toBe(false);
+      expect(updatedSummary.defaultValue).toBeNull();
+
+      const schemaRes = await request(server.app)
+        .get('/system/schema')
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(schemaRes.status).toBe(200);
+      const snapshot = readBody<ApiItemResponse<ManagedSchemaSnapshot>>(schemaRes).data;
+      const postsTable = snapshot.tables.find((t) => t.name === 'editorial_posts');
+      const summaryCol = postsTable?.columns.find((c) => c.name === 'summary');
+      expect(summaryCol).toBeDefined();
+      expect(summaryCol?.hasDefault).toBe(false);
+      expect(summaryCol?.defaultValue).toBeNull();
+
+      const noSummaryPostRes = await request(server.app)
+        .post('/editorial_posts')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ title: 'No Summary Default' });
+      expect(noSummaryPostRes.status).toBe(201);
+      expect(
+        readBody<ApiItemResponse<EditorialPostRow>>(noSummaryPostRes).data.summary,
+      ).toBeNull();
+    });
+  });
+
+  describe('7. Policy Lifecycle & Fail-Closed Safety Across DDL Changes', () => {
+    it('fails closed to false on a policy rule referencing a dropped column without 400 UNKNOWN_FIELD while keeping valid rules active', async () => {
+      const createTableRes = await request(server.app)
+        .post('/system/schema/tables')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          name: 'policy_docs',
+          primaryKey: 'uuid',
+          fields: [
+            { name: 'title', type: 'text', nullable: false },
+            { name: 'visibility', type: 'text', nullable: false },
+            { name: 'secret_flag', type: 'text', nullable: true },
+          ],
+        });
+      expect(createTableRes.status).toBe(201);
+
+      // Seed 3 rows: one cleared solely by secret_flag, one public, one private
+      const secretDocRes = await request(server.app)
+        .post('/policy_docs')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          title: 'Secret Flag Only Doc',
+          visibility: 'private',
+          secret_flag: 'ok',
+        });
+      expect(secretDocRes.status).toBe(201);
+
+      const publicDocRes = await request(server.app)
+        .post('/policy_docs')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          title: 'Public Guide',
+          visibility: 'public',
+          secret_flag: 'nope',
+        });
+      expect(publicDocRes.status).toBe(201);
+
+      const lockedDocRes = await request(server.app)
+        .post('/policy_docs')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          title: 'Locked Internal Memo',
+          visibility: 'private',
+          secret_flag: 'nope',
+        });
+      expect(lockedDocRes.status).toBe(201);
+
+      // Policy 1: depends on secret_flag === 'ok'
+      const secretPolicyRes = await request(server.app)
+        .post('/system/policies')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          name: 'member-secret-flag-read',
+          rules: [
+            {
+              table: 'policy_docs',
+              action: 'read',
+              fields: '*',
+              rowFilter: { secret_flag: { _equals: 'ok' } },
+            },
+          ],
+        });
+      expect(secretPolicyRes.status).toBe(201);
+      const secretPolicyId = readBody<ApiItemResponse<IdRecord>>(secretPolicyRes).data.id;
+
+      // Policy 2: valid sibling read policy on visibility === 'public'
+      const publicPolicyRes = await request(server.app)
+        .post('/system/policies')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          name: 'member-public-visibility-read',
+          rules: [
+            {
+              table: 'policy_docs',
+              action: 'read',
+              fields: ['id', 'title', 'visibility'],
+              rowFilter: { visibility: { _equals: 'public' } },
+            },
+          ],
+        });
+      expect(publicPolicyRes.status).toBe(201);
+      const publicPolicyId = readBody<ApiItemResponse<IdRecord>>(publicPolicyRes).data.id;
+
+      for (const policyId of [secretPolicyId, publicPolicyId]) {
+        const grantRes = await request(server.app)
+          .post('/system/user_policies')
+          .set('Authorization', `Bearer ${adminToken}`)
+          .send({
+            user_id: memberUserId,
+            policy_id: policyId,
+          });
+        expect(grantRes.status).toBe(201);
+      }
+
+      // Before column drop: member sees both 'Secret Flag Only Doc' and 'Public Guide'
+      const beforeDropListRes = await request(server.app)
+        .get('/policy_docs')
+        .set('Authorization', `Bearer ${memberToken}`);
+      expect(beforeDropListRes.status).toBe(200);
+      const beforeTitles = readBody<ApiListResponse<PolicyDocRow>>(beforeDropListRes)
+        .data.map((r) => r.title)
+        .sort();
+      expect(beforeTitles).toEqual(['Public Guide', 'Secret Flag Only Doc']);
+
+      // Admin drops secret_flag
+      const dropFieldRes = await request(server.app)
+        .delete('/system/schema/tables/policy_docs/fields/secret_flag?confirmDelete=true')
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(dropFieldRes.status).toBe(200);
+
+      // Member calling GET /policy_docs does NOT get 400 UNKNOWN_FIELD:
+      // dropped-column rule fails closed to false while valid sibling rule continues working
+      const afterDropListRes = await request(server.app)
+        .get('/policy_docs')
+        .set('Authorization', `Bearer ${memberToken}`);
+      expect(afterDropListRes.status).toBe(200);
+      const afterRows = readBody<ApiListResponse<PolicyDocRow>>(afterDropListRes).data;
+      expect(afterRows).toHaveLength(1);
+      expect(afterRows[0]?.title).toBe('Public Guide');
+    });
+
+    it('rewrites system_policies rules on renameTable and prunes them on deleteTable so a recreated table starts locked down', async () => {
+      // Rename policy_docs -> archived_policy_docs
+      const renameRes = await request(server.app)
+        .patch('/system/schema/tables/policy_docs')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ newName: 'archived_policy_docs' });
+      expect(renameRes.status).toBe(200);
+
+      // Old route is 404, new route retains member access automatically
+      const oldRouteMemberRes = await request(server.app)
+        .get('/policy_docs')
+        .set('Authorization', `Bearer ${memberToken}`);
+      expect(oldRouteMemberRes.status).toBe(404);
+      expect(readBody<ApiErrorResponse>(oldRouteMemberRes).error.code).toBe('NOT_FOUND');
+
+      const renamedRouteMemberRes = await request(server.app)
+        .get('/archived_policy_docs')
+        .set('Authorization', `Bearer ${memberToken}`);
+      expect(renamedRouteMemberRes.status).toBe(200);
+      const renamedRows =
+        readBody<ApiListResponse<PolicyDocRow>>(renamedRouteMemberRes).data;
+      expect(renamedRows).toHaveLength(1);
+      expect(renamedRows[0]?.title).toBe('Public Guide');
+
+      // Delete archived_policy_docs with confirmDelete=true -> prunes rules in system_policies
+      const deleteTableRes = await request(server.app)
+        .delete('/system/schema/tables/archived_policy_docs?confirmDelete=true')
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(deleteTableRes.status).toBe(200);
+
+      // Recreate brand-new table with the exact same name and a row matching the old filter
+      const recreateTableRes = await request(server.app)
+        .post('/system/schema/tables')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          name: 'archived_policy_docs',
+          primaryKey: 'uuid',
+          fields: [
+            { name: 'title', type: 'text', nullable: false },
+            { name: 'visibility', type: 'text', nullable: false },
+          ],
+        });
+      expect(recreateTableRes.status).toBe(201);
+
+      const seedNewRowRes = await request(server.app)
+        .post('/archived_policy_docs')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          title: 'Brand New Sensitive Doc',
+          visibility: 'public',
+        });
+      expect(seedNewRowRes.status).toBe(201);
+
+      // Member starts completely locked down (404 NOT_FOUND) on the recreated table
+      const memberRecreatedRes = await request(server.app)
+        .get('/archived_policy_docs')
+        .set('Authorization', `Bearer ${memberToken}`);
+      expect(memberRecreatedRes.status).toBe(404);
+      expect(readBody<ApiErrorResponse>(memberRecreatedRes).error.code).toBe('NOT_FOUND');
+    });
+  });
+
+  describe('8. Concurrent Schema Mutations & Reserved/Invalid Guardrails', () => {
+    it('executes 5 concurrent POST /system/schema/tables/:table/fields requests cleanly with zero 500 races', async () => {
+      const createTableRes = await request(server.app)
+        .post('/system/schema/tables')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          name: 'concurrent_metrics',
+          primaryKey: 'uuid',
+          fields: [{ name: 'label', type: 'text', nullable: false }],
+        });
+      expect(createTableRes.status).toBe(201);
+
+      const parallelFields = [
+        { name: 'metric_count', type: 'integer', defaultValue: 0, indexed: true },
+        { name: 'metric_code', type: 'text', unique: true },
+        { name: 'is_verified', type: 'boolean', defaultValue: false },
+        {
+          name: 'severity',
+          type: 'enum',
+          enumValues: ['low', 'medium', 'high'],
+          defaultValue: 'low',
+        },
+        { name: 'tags_payload', type: 'jsonb', defaultValue: { batch: 5 } },
+      ];
+
+      const responses = await Promise.all(
+        parallelFields.map((fieldDef) =>
+          request(server.app)
+            .post('/system/schema/tables/concurrent_metrics/fields')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send(fieldDef),
+        ),
+      );
+
+      for (const res of responses) {
+        expect(res.status).toBe(201);
+      }
+
+      const schemaRes = await request(server.app)
+        .get('/system/schema')
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(schemaRes.status).toBe(200);
+      const snapshot = readBody<ApiItemResponse<ManagedSchemaSnapshot>>(schemaRes).data;
+      const metricsTable = snapshot.tables.find((t) => t.name === 'concurrent_metrics');
+      expect(metricsTable).toBeDefined();
+
+      const colNames = (metricsTable?.columns ?? []).map((c) => c.name);
+      for (const fieldDef of parallelFields) {
+        expect(colNames).toContain(fieldDef.name);
+      }
+
+      const insertMetricRes = await request(server.app)
+        .post('/concurrent_metrics')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          label: 'latency-p99',
+          metric_code: 'LAT-99',
+          severity: 'high',
+        });
+      expect(insertMetricRes.status).toBe(201);
+      const inserted =
+        readBody<ApiItemResponse<ConcurrentMetricRow>>(insertMetricRes).data;
+      expect(inserted.metric_count).toBe(0);
+      expect(inserted.metric_code).toBe('LAT-99');
+      expect(inserted.is_verified).toBe(false);
+      expect(inserted.severity).toBe('high');
+      expect(inserted.tags_payload).toEqual({ batch: 5 });
+    });
+
+    it('enforces reserved table names, forbidden identifiers, unique FK target checks, and system_users-only FK target rules', async () => {
+      // Reserved table name 'admin' -> 403 RESERVED_TABLE
+      const adminTableRes = await request(server.app)
+        .post('/system/schema/tables')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ name: 'admin' });
+      expect(adminTableRes.status).toBe(403);
+      expect(readBody<ApiErrorResponse>(adminTableRes).error.code).toBe('RESERVED_TABLE');
+
+      // Forbidden prototype / filter operator identifiers -> 400 BAD_REQUEST
+      const protoTableRes = await request(server.app)
+        .post('/system/schema/tables')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ name: '__proto__' });
+      expect(protoTableRes.status).toBe(400);
+      expect(readBody<ApiErrorResponse>(protoTableRes).error.code).toBe('BAD_REQUEST');
+
+      const andFieldRes = await request(server.app)
+        .post('/system/schema/tables/concurrent_metrics/fields')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ name: '_and', type: 'text' });
+      expect(andFieldRes.status).toBe(400);
+      expect(readBody<ApiErrorResponse>(andFieldRes).error.code).toBe('BAD_REQUEST');
+
+      const protoFieldRes = await request(server.app)
+        .post('/system/schema/tables/concurrent_metrics/fields')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ name: '__proto__', type: 'text' });
+      expect(protoFieldRes.status).toBe(400);
+      expect(readBody<ApiErrorResponse>(protoFieldRes).error.code).toBe('BAD_REQUEST');
+
+      // FK targeting a non-unique column (customers.name) -> 422 VALIDATION_ERROR
+      const nonUniqueRelRes = await request(server.app)
+        .post('/system/schema/relationships')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          kind: 'many-to-one',
+          sourceTable: 'concurrent_metrics',
+          sourceColumn: 'customer_name_ref',
+          targetTable: 'customers',
+          targetColumn: 'name',
+        });
+      expect(nonUniqueRelRes.status).toBe(422);
+      expect(readBody<ApiErrorResponse>(nonUniqueRelRes).error.code).toBe(
+        'VALIDATION_ERROR',
+      );
+
+      const nonUniqueFieldFkRes = await request(server.app)
+        .post('/system/schema/tables/concurrent_metrics/fields')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          name: 'customer_name_fk',
+          type: 'text',
+          references: { table: 'customers', column: 'name' },
+        });
+      expect(nonUniqueFieldFkRes.status).toBe(422);
+      expect(readBody<ApiErrorResponse>(nonUniqueFieldFkRes).error.code).toBe(
+        'VALIDATION_ERROR',
+      );
+
+      // FK targeting system_policies -> 403 RESERVED_TABLE
+      const sysPoliciesRelRes = await request(server.app)
+        .post('/system/schema/relationships')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          kind: 'many-to-one',
+          sourceTable: 'concurrent_metrics',
+          sourceColumn: 'policy_id',
+          targetTable: 'system_policies',
+        });
+      expect(sysPoliciesRelRes.status).toBe(403);
+      expect(readBody<ApiErrorResponse>(sysPoliciesRelRes).error.code).toBe(
+        'RESERVED_TABLE',
+      );
+
+      const sysPoliciesFieldFkRes = await request(server.app)
+        .post('/system/schema/tables/concurrent_metrics/fields')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          name: 'policy_ref_id',
+          type: 'uuid',
+          references: { table: 'system_policies' },
+        });
+      expect(sysPoliciesFieldFkRes.status).toBe(403);
+      expect(readBody<ApiErrorResponse>(sysPoliciesFieldFkRes).error.code).toBe(
+        'RESERVED_TABLE',
+      );
+
+      // FK targeting system_users succeeds via both /relationships and /fields
+      const sysUsersRelRes = await request(server.app)
+        .post('/system/schema/relationships')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          kind: 'many-to-one',
+          sourceTable: 'concurrent_metrics',
+          sourceColumn: 'owner_id',
+          targetTable: 'system_users',
+        });
+      expect(sysUsersRelRes.status).toBe(201);
+      const sysUsersRel =
+        readBody<ApiItemResponse<CreateRelationshipResult>>(sysUsersRelRes).data;
+      expect(sysUsersRel.kind).toBe('many-to-one');
+      if (sysUsersRel.kind !== 'many-to-one') {
+        throw new Error('Expected many-to-one relationship result');
+      }
+      expect(sysUsersRel.targetTable).toBe('system_users');
+      expect(sysUsersRel.targetColumn).toBe('id');
+      expect(sysUsersRel.onDelete).toBe('set_null');
+
+      const sysUsersFieldFkRes = await request(server.app)
+        .post('/system/schema/tables/concurrent_metrics/fields')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          name: 'reviewer_id',
+          type: 'uuid',
+          references: { table: 'system_users' },
+        });
+      expect(sysUsersFieldFkRes.status).toBe(201);
+
+      // Verify live FK insert + relational read against system_users
+      const ownedMetricRes = await request(server.app)
+        .post('/concurrent_metrics')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          label: 'cpu-usage',
+          metric_code: 'CPU-01',
+          owner_id: adminUserId,
+          reviewer_id: memberUserId,
+        });
+      expect(ownedMetricRes.status).toBe(201);
+      const ownedMetricId =
+        readBody<ApiItemResponse<ConcurrentMetricRow>>(ownedMetricRes).data.id;
+
+      const filterParam = encodeURIComponent(
+        JSON.stringify({ id: { _equals: ownedMetricId } }),
+      );
+      const relQueryRes = await request(server.app)
+        .get(`/concurrent_metrics?fields=id,label,owner.email&filter=${filterParam}`)
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(relQueryRes.status).toBe(200);
+      const relRows = readBody<ApiListResponse<ConcurrentMetricRow>>(relQueryRes).data;
+      expect(relRows).toEqual([
+        {
+          id: ownedMetricId,
+          label: 'cpu-usage',
+          owner: { email: 'schema-admin@example.com' },
+        },
+      ]);
     });
   });
 });

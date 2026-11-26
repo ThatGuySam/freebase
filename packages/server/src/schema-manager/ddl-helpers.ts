@@ -7,6 +7,15 @@ import type { ColumnSchema } from '../schema/schema-types.js';
 
 export const IDENTIFIER_PATTERN = /^[a-zA-Z_][a-zA-Z0-9_]{0,62}$/;
 
+const FORBIDDEN_IDENTIFIERS: ReadonlySet<string> = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+  '_and',
+  '_or',
+  '_not',
+]);
+
 const UUID_DEFAULT_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const INTEGER_LITERAL_PATTERN = /^-?\d+$/;
@@ -74,6 +83,13 @@ export function assertValidIdentifier(value: unknown, label = 'Identifier'): str
       { identifier: value },
     );
   }
+  if (FORBIDDEN_IDENTIFIERS.has(value)) {
+    throw new AppError(
+      'BAD_REQUEST',
+      `${label} "${value}" is reserved and cannot be used as an identifier`,
+      { identifier: value },
+    );
+  }
   return value;
 }
 
@@ -86,10 +102,11 @@ export function assertValidUserTableName(value: unknown, label = 'Table name'): 
     );
   }
   assertUserCreatableTableName(value);
-  if (value.toLowerCase() === 'system') {
+  const lower = value.toLowerCase();
+  if (lower === 'system' || lower === 'admin') {
     throw new AppError(
       'RESERVED_TABLE',
-      'Table name "system" is reserved by the platform',
+      `Table name "${value}" is reserved by the platform`,
       { table: value },
     );
   }
@@ -536,12 +553,18 @@ export async function allocateSchemaObjectName(
   trx: Transaction<DynamicDatabase>,
   schemaName: string,
   preferredBase: string,
+  reservedInBatch?: Set<string>,
 ): Promise<string> {
   const base = buildSafeIdentifierBase([preferredBase], 56);
   let attempt = 1;
 
   for (;;) {
     const candidate = attempt === 1 ? base : `${base}_${attempt}`;
+    if (FORBIDDEN_IDENTIFIERS.has(candidate) || reservedInBatch?.has(candidate)) {
+      attempt += 1;
+      continue;
+    }
+
     const existsRes = await sql<{ found: number }>`
       SELECT 1 AS found
       FROM pg_catalog.pg_namespace n
@@ -564,7 +587,9 @@ export async function allocateSchemaObjectName(
     `.execute(trx);
 
     if (existsRes.rows.length === 0) {
-      return assertValidIdentifier(candidate);
+      const valid = assertValidIdentifier(candidate);
+      reservedInBatch?.add(valid);
+      return valid;
     }
     attempt += 1;
   }
@@ -576,34 +601,21 @@ export async function ensureManagedEnumType(
   tableName: string,
   fieldName: string,
   enumValues: readonly string[],
+  reservedInBatch?: Set<string>,
 ): Promise<string> {
   const baseCandidate = buildSafeIdentifierBase([tableName, fieldName, 'enum'], 56);
 
-  // Reclaim orphaned enum type of the same name if no table column uses it
-  const orphanCheck = await sql<{ type_name: string }>`
-    SELECT t.typname AS type_name
-    FROM pg_catalog.pg_type t
-    JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
-    WHERE n.nspname = ${schemaName}
-      AND t.typname = ${baseCandidate}
-      AND t.typtype = 'e'
-      AND NOT EXISTS (
-        SELECT 1
-        FROM pg_catalog.pg_attribute a
-        JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
-        WHERE a.attnum > 0
-          AND NOT a.attisdropped
-          AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
-          AND (a.atttypid = t.oid OR a.atttypid = t.typarray)
-      )
-    LIMIT 1
-  `.execute(trx);
-
-  if (orphanCheck.rows.length > 0) {
-    await sql`DROP TYPE ${sql.id(schemaName, baseCandidate)}`.execute(trx);
+  // Reclaim orphaned enum type of the same name if no database object depends on it
+  if (!reservedInBatch?.has(baseCandidate)) {
+    await cleanupOrphanedEnumTypes(trx, schemaName, [baseCandidate]);
   }
 
-  const enumTypeName = await allocateSchemaObjectName(trx, schemaName, baseCandidate);
+  const enumTypeName = await allocateSchemaObjectName(
+    trx,
+    schemaName,
+    baseCandidate,
+    reservedInBatch,
+  );
   const labelFragments = enumValues.map((label) => buildEscapedStringLiteralSql(label));
 
   await sql`
@@ -641,6 +653,12 @@ export async function cleanupOrphanedEnumTypes(
             AND NOT a.attisdropped
             AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
             AND (a.atttypid = t.oid OR a.atttypid = t.typarray)
+        )
+        AND NOT EXISTS (
+          SELECT 1
+          FROM pg_catalog.pg_depend dep
+          WHERE (dep.refobjid = t.oid OR (t.typarray <> 0 AND dep.refobjid = t.typarray))
+            AND dep.deptype IN ('n', 'a')
         )
       LIMIT 1
     `.execute(trx);

@@ -121,6 +121,44 @@ export function mapDatabaseError(
           'Invalid value format or range for column type',
           baseDetails,
         );
+      case '42830':
+        return new AppError(
+          'VALIDATION_ERROR',
+          'Referenced column must have a primary key or unique constraint',
+          baseDetails,
+        );
+      case '0A000':
+        return new AppError(
+          'CONFLICT',
+          'Operation not supported because another database object (such as a view) depends on this column',
+          baseDetails,
+        );
+      case '42704':
+        return new AppError(
+          'BAD_REQUEST',
+          'Column type does not support B-tree indexing or unique constraints',
+          baseDetails,
+        );
+      case '42P01':
+      case '42703':
+        return new AppError(
+          'NOT_FOUND',
+          pgCode === '42P01' ? 'Table not found' : 'Column not found',
+          baseDetails,
+        );
+      case '54000':
+        return new AppError(
+          'VALIDATION_ERROR',
+          'Existing values exceed Postgres index size limit',
+          baseDetails,
+        );
+      case '55P03':
+      case '40P01':
+        return new AppError(
+          'CONFLICT',
+          'Table is busy with active queries; please retry',
+          baseDetails,
+        );
       case '57014':
         return new AppError(
           'QUERY_TIMEOUT',
