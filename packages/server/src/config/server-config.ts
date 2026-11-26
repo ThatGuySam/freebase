@@ -74,7 +74,7 @@ export function loadServerConfig(
     corsOrigins: overrides.corsOrigins ?? parseCorsOrigins(env.CORS_ORIGINS),
     bootstrapOpenAccess:
       overrides.bootstrapOpenAccess ??
-      parseBoolean(env.BOOTSTRAP_OPEN_ACCESS, true),
+      parseBoolean(env.BOOTSTRAP_OPEN_ACCESS, false),
     logRequests: overrides.logRequests ?? parseBoolean(env.LOG_REQUESTS, true),
   };
 }

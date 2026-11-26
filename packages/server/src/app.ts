@@ -1,0 +1,235 @@
+import type { Server } from 'node:http';
+import cors from 'cors';
+import express, { type Express } from 'express';
+import {
+  createAccessGate,
+  type AccessGate,
+  type PolicyProvider,
+} from './access/access-gate.js';
+import {
+  createAuthMiddleware,
+  type AuthResolver,
+} from './auth/request-actor.js';
+import { loadServerConfig, type ServerConfig } from './config/server-config.js';
+import { createDatabaseClient, type DatabaseClient } from './db/index.js';
+import { createMailer, type Mailer } from './email/index.js';
+import { errorHandler, notFoundHandler } from './middleware/error-handler.js';
+import {
+  createRequestLogger,
+  type RequestLogEntry,
+} from './middleware/request-logger.js';
+import { generateOpenApiDocument } from './openapi/index.js';
+import type { ServerPlugin } from './plugins/server-plugin.js';
+import { createSystemRouter } from './routes/system-routes.js';
+import {
+  createDynamicTableHandlers,
+  createUserTableRouter,
+} from './routes/table-routes.js';
+import { introspectSchema, type SchemaRegistry } from './schema/index.js';
+import {
+  bootstrapSystemTables,
+  createAuthService,
+  createDatabasePolicyProvider,
+  type AuthService,
+} from './system-access/index.js';
+
+export async function createBaasServer(
+  options: CreateBaasServerOptions = {},
+): Promise<BaasServerInstance> {
+  const config = loadServerConfig(options.env ?? process.env, options.config);
+  const dbClient = options.dbClient ?? (await createDatabaseClient(config));
+  const mailer = options.mailer ?? createMailer(config);
+  const plugins = options.plugins ?? [];
+
+  if (config.enableSystemTables) {
+    await bootstrapSystemTables(dbClient, config);
+  }
+
+  let currentSchema = await introspectSchema(dbClient, config.databaseSchema);
+  let currentOpenApi = generateOpenApiDocument(currentSchema);
+
+  logSchemaWarnings(currentSchema, options.onWarning);
+
+  const dbPolicyProvider = config.enableSystemTables
+    ? createDatabasePolicyProvider(dbClient, {
+        databaseSchema: config.databaseSchema,
+        jwtSecret: config.jwtSecret,
+      })
+    : undefined;
+
+  const authResolver: AuthResolver | undefined =
+    options.authResolver ?? dbPolicyProvider;
+
+  const policyProvider: PolicyProvider | undefined =
+    options.policyProvider ??
+    (config.bootstrapOpenAccess ? undefined : dbPolicyProvider);
+
+  const accessGate = createAccessGate({
+    bootstrapOpenAccess: config.bootstrapOpenAccess,
+    policyProvider,
+  });
+
+  const authService: AuthService | undefined =
+    options.authService ??
+    (config.enableSystemTables
+      ? createAuthService({ dbClient, config, mailer })
+      : undefined);
+
+  const refreshSchema = async (): Promise<SchemaRegistry> => {
+    const nextSchema = await introspectSchema(dbClient, config.databaseSchema);
+    const nextOpenApi = generateOpenApiDocument(nextSchema);
+    currentSchema = nextSchema;
+    currentOpenApi = nextOpenApi;
+    logSchemaWarnings(nextSchema, options.onWarning);
+
+    for (const plugin of plugins) {
+      await plugin.onSchemaRefresh?.(nextSchema);
+    }
+
+    return nextSchema;
+  };
+
+  const app = express();
+  app.disable('x-powered-by');
+
+  app.use(
+    cors({
+      origin: config.corsOrigins === '*' ? true : config.corsOrigins,
+      credentials: config.corsOrigins !== '*',
+    }),
+  );
+
+  app.use(express.json({ limit: '2mb' }));
+  app.use(createAuthMiddleware(authResolver));
+  app.use(
+    createRequestLogger({
+      enabled: config.logRequests,
+      onLog: options.onLog,
+    }),
+  );
+
+  const tableHandlers = createDynamicTableHandlers({
+    dbClient,
+    accessGate,
+    config,
+    getSchemaRegistry: () => currentSchema,
+    plugins,
+  });
+
+  app.use(
+    '/system',
+    createSystemRouter({
+      dbClient,
+      accessGate,
+      authService,
+      getSchemaRegistry: () => currentSchema,
+      getOpenApiDocument: () => currentOpenApi,
+      refreshSchema,
+      tableHandlers,
+      plugins,
+    }),
+  );
+
+  app.use(
+    '/',
+    createUserTableRouter(
+      {
+        dbClient,
+        accessGate,
+        config,
+        getSchemaRegistry: () => currentSchema,
+        plugins,
+      },
+      tableHandlers,
+    ),
+  );
+
+  app.use(notFoundHandler);
+  app.use(errorHandler);
+
+  for (const plugin of plugins) {
+    await plugin.onServerStart?.();
+  }
+
+  let httpServer: Server | null = null;
+  const ownsDbClient = !options.dbClient;
+
+  return {
+    app,
+    config,
+    dbClient,
+    mailer,
+    authService,
+    accessGate,
+    getSchemaRegistry: () => currentSchema,
+    getOpenApiDocument: () => currentOpenApi,
+    refreshSchema,
+    async start(port = config.port): Promise<number> {
+      return new Promise((resolve, reject) => {
+        const srv = app.listen(port, () => {
+          httpServer = srv;
+          const address = srv.address();
+          const boundPort =
+            address && typeof address === 'object' ? address.port : port;
+          resolve(boundPort);
+        });
+        srv.on('error', reject);
+      });
+    },
+    async stop(): Promise<void> {
+      if (httpServer) {
+        const srv = httpServer;
+        httpServer = null;
+        await new Promise<void>((resolve, reject) => {
+          srv.close((err) => (err ? reject(err) : resolve()));
+        });
+      }
+
+      for (const plugin of plugins) {
+        await plugin.onServerStop?.();
+      }
+
+      if (ownsDbClient) {
+        await dbClient.close();
+      }
+    },
+  };
+}
+
+function logSchemaWarnings(
+  schema: SchemaRegistry,
+  onWarning?: (message: string) => void,
+): void {
+  for (const warning of schema.warnings) {
+    if (onWarning) {
+      onWarning(warning.message);
+    }
+  }
+}
+
+export interface CreateBaasServerOptions {
+  env?: NodeJS.ProcessEnv;
+  config?: Partial<ServerConfig>;
+  dbClient?: DatabaseClient;
+  mailer?: Mailer;
+  authResolver?: AuthResolver;
+  policyProvider?: PolicyProvider;
+  authService?: AuthService;
+  plugins?: ServerPlugin[];
+  onLog?: (entry: RequestLogEntry) => void;
+  onWarning?: (message: string) => void;
+}
+
+export interface BaasServerInstance {
+  app: Express;
+  config: ServerConfig;
+  dbClient: DatabaseClient;
+  mailer: Mailer;
+  authService?: AuthService;
+  accessGate: AccessGate;
+  getSchemaRegistry: () => SchemaRegistry;
+  getOpenApiDocument: () => Record<string, unknown>;
+  refreshSchema: () => Promise<SchemaRegistry>;
+  start: (port?: number) => Promise<number>;
+  stop: () => Promise<void>;
+}
