@@ -2,6 +2,14 @@
 
 ## 2026-11-26
 
+### Security & Production Cleanup Pass
+
+- Eliminated connection-pool re-entrancy deadlocks by propagating the active Kysely transaction executor through `AccessGate`, `PolicyProvider`, and nested query/filter compilers, and added `connectionTimeoutMillis` to `pg.Pool`.
+- Redacted write-only credentials (`system_users.password_hash`) from all read projections, nested relations, client filters/sorts/aggregates, write responses, plugin lifecycle events, and OpenAPI read schemas.
+- Enforced rule-scoped field permissions on multi-policy reads (`CASE WHEN` SQL masking) and writes (per-field `rowFilter` + `checkFilter` intersection) plus M2M junction table read permissions and `rowFilter` predicates.
+- Hardened `$CURRENT_USER` handling for anonymous callers (fail-closed `false` instead of `IS NULL`), canonical base64url cursor verification, logical AST depth (`32`) and `_in` array (`5000`) caps, production secret validation (`JWT_SECRET`, `CURSOR_SECRET`), PK syntax concealment (`404 NOT_FOUND` on malformed IDs), case-insensitive unique email indexing, and automatic `.env` loading in `cli.ts`.
+- Expanded real-Postgres automated test suite to **100 passing tests** across 9 test files.
+
 ### V1 Core Backend Complete (`@baas/server`, `@baas/filters`, `@baas/test-harness`)
 
 - **Server Foundation:** Built Express 5 request pipeline (`CORS → Auth → Request Logger → Access Gate → Query/Write Engine → Error Handler`), `GET /system/health`, structured error catalog & SQLSTATE mapping (`409` duplicate, `422` constraint/type validation, `504` timeout), and `ServerPlugin` hooks (`onServerStart`, `onSchemaRefresh`, `onAfterWrite`, `onServerStop`).

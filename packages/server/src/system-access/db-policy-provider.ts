@@ -13,7 +13,7 @@ import {
   type RequestActor,
 } from '../auth/request-actor.js';
 import type { ServerConfig } from '../config/server-config.js';
-import type { DatabaseClient } from '../db/database-types.js';
+import type { DatabaseClient, KyselyExecutor } from '../db/database-types.js';
 import { AppError } from '../errors/app-error.js';
 import { verifyAccessToken } from './jwt.js';
 
@@ -103,6 +103,26 @@ function toMatchingPolicyRule(
       (item): item is string => typeof item === 'string' && item.length > 0,
     );
   } else {
+    return null;
+  }
+
+  if (Array.isArray(fields) && fields.length === 0) {
+    return null;
+  }
+
+  if (
+    candidate.rowFilter !== undefined &&
+    candidate.rowFilter !== null &&
+    !isRuleFilterValue(candidate.rowFilter)
+  ) {
+    return null;
+  }
+
+  if (
+    candidate.checkFilter !== undefined &&
+    candidate.checkFilter !== null &&
+    !isRuleFilterValue(candidate.checkFilter)
+  ) {
     return null;
   }
 
@@ -214,15 +234,19 @@ export function createDatabasePolicyProvider(
       actor: RequestActor,
       table: string,
       action: TableAction,
+      executor?: KyselyExecutor,
     ): Promise<PolicyRule[]> {
       if (INTERNAL_SYSTEM_TABLES.has(table)) {
         return [];
       }
 
+      const runQuery = <T>(fn: (exec: KyselyExecutor) => Promise<T>): Promise<T> =>
+        executor ? fn(executor) : dbClient.withTimeout((trx) => fn(trx));
+
       let rows: PolicyRulesRow[];
 
       if (!actor.userId) {
-        const publicPolicies = await dbClient.withTimeout(async (trx) => {
+        const publicPolicies = await runQuery((exec) => {
           return sql<PolicyRulesRow>`
             SELECT DISTINCT p.id, p.rules
             FROM ${sql.id(schema, 'system_roles')} r
@@ -231,7 +255,7 @@ export function createDatabasePolicyProvider(
             INNER JOIN ${sql.id(schema, 'system_policies')} p
               ON p.id = rp.policy_id
             WHERE r.name = 'public'
-          `.execute(trx);
+          `.execute(exec);
         });
         rows = publicPolicies.rows;
       } else {
@@ -239,7 +263,7 @@ export function createDatabasePolicyProvider(
           return [];
         }
 
-        const userPolicies = await dbClient.withTimeout(async (trx) => {
+        const userPolicies = await runQuery((exec) => {
           return sql<PolicyRulesRow>`
             SELECT DISTINCT p.id, p.rules
             FROM ${sql.id(schema, 'system_users')} u
@@ -262,7 +286,7 @@ export function createDatabasePolicyProvider(
               ON p.id = grants.policy_id
             WHERE u.id = ${actor.userId}::uuid
               AND u.status = 'active'
-          `.execute(trx);
+          `.execute(exec);
         });
         rows = userPolicies.rows;
       }
@@ -284,6 +308,7 @@ export function createDatabasePolicyProvider(
     async canPerformSystemAction(
       actor: RequestActor,
       action: SystemAction,
+      executor?: KyselyExecutor,
     ): Promise<boolean> {
       if (action === 'health' || action === 'openapi') {
         return true;
@@ -297,24 +322,27 @@ export function createDatabasePolicyProvider(
         return false;
       }
 
+      const runQuery = <T>(fn: (exec: KyselyExecutor) => Promise<T>): Promise<T> =>
+        executor ? fn(executor) : dbClient.withTimeout((trx) => fn(trx));
+
       if (action === 'batch') {
         if (actor.userId) {
           if (!isUuid(actor.userId)) {
             return false;
           }
-          const activeCheck = await dbClient.withTimeout(async (trx) => {
+          const activeCheck = await runQuery((exec) => {
             return sql<{ id: string }>`
               SELECT id
               FROM ${sql.id(schema, 'system_users')}
               WHERE id = ${actor.userId}::uuid
                 AND status = 'active'
               LIMIT 1
-            `.execute(trx);
+            `.execute(exec);
           });
           return activeCheck.rows.length > 0;
         }
 
-        const publicRoleCheck = await dbClient.withTimeout(async (trx) => {
+        const publicRoleCheck = await runQuery((exec) => {
           return sql<{ id: string }>`
             SELECT r.id
             FROM ${sql.id(schema, 'system_roles')} r
@@ -322,7 +350,7 @@ export function createDatabasePolicyProvider(
               ON rp.role_id = r.id
             WHERE r.name = 'public'
             LIMIT 1
-          `.execute(trx);
+          `.execute(exec);
         });
         return publicRoleCheck.rows.length > 0;
       }

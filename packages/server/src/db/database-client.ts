@@ -53,6 +53,7 @@ export async function createDatabaseClient(
     connectionString: config.databaseUrl,
     max: config.databasePoolMax,
     idleTimeoutMillis: config.databaseIdleTimeoutMs,
+    connectionTimeoutMillis: Math.min(config.queryTimeoutMs, 10_000),
     ssl,
   });
 
@@ -72,6 +73,30 @@ export async function createDatabaseClient(
 
   const queryTimeoutMs = config.queryTimeoutMs;
 
+  async function withTimeout<T>(
+    fn: (trx: Transaction<DynamicDatabase>) => Promise<T>,
+  ): Promise<T> {
+    try {
+      return await db.transaction().execute(async (trx) => {
+        await sql`SELECT set_config('statement_timeout', ${String(queryTimeoutMs)}, true)`.execute(
+          trx,
+        );
+        return await fn(trx);
+      });
+    } catch (err) {
+      if (err instanceof AppError) {
+        throw err;
+      }
+      if (isNodeConnectionError(err)) {
+        throw new AppError('DATABASE_UNAVAILABLE', 'Database connection failed');
+      }
+      if (isPostgresSqlStateError(err)) {
+        throw mapDatabaseError(err);
+      }
+      throw err;
+    }
+  }
+
   return {
     pool,
     db,
@@ -87,56 +112,30 @@ export async function createDatabaseClient(
           await sql`SELECT 1`.execute(trx);
         });
         return true;
-      } catch (err) {
-        throw new AppError(
-          'DATABASE_UNAVAILABLE',
-          'Database health check failed',
-          err instanceof Error ? { cause: err.message } : undefined,
-        );
+      } catch {
+        throw new AppError('DATABASE_UNAVAILABLE', 'Database health check failed');
       }
     },
 
-    async withTimeout<T>(
-      fn: (trx: Transaction<DynamicDatabase>) => Promise<T>,
-    ): Promise<T> {
-      try {
-        return await db.transaction().execute(async (trx) => {
-          await sql`SELECT set_config('statement_timeout', ${String(queryTimeoutMs)}, true)`.execute(
-            trx,
-          );
-          return await fn(trx);
-        });
-      } catch (err) {
-        if (err instanceof AppError) {
-          throw err;
-        }
-        if (isNodeConnectionError(err)) {
-          throw new AppError('DATABASE_UNAVAILABLE', 'Database connection failed');
-        }
-        if (isPostgresSqlStateError(err)) {
-          throw mapDatabaseError(err);
-        }
-        throw err;
-      }
-    },
+    withTimeout,
 
     async ensureSystemTableCreateRights(schemaName: string): Promise<void> {
       let canCreate = false;
       try {
-        const result = await sql<{ can_create: boolean }>`
-          SELECT has_schema_privilege(current_user, ${schemaName}, 'CREATE') AS can_create
-        `.execute(db);
+        const result = await withTimeout(async (trx) => {
+          return sql<{ can_create: boolean }>`
+            SELECT has_schema_privilege(current_user, ${schemaName}, 'CREATE') AS can_create
+          `.execute(trx);
+        });
         canCreate = Boolean(result.rows[0]?.can_create);
       } catch (err) {
-        if (err instanceof AppError) {
+        if (err instanceof AppError && err.code === 'QUERY_TIMEOUT') {
           throw err;
         }
         throw new AppError(
           'DATABASE_UNAVAILABLE',
           `Database user lacks CREATE privilege in schema "${schemaName}" required for system_ tables`,
-          err instanceof Error
-            ? { schema: schemaName, cause: err.message }
-            : { schema: schemaName },
+          { schema: schemaName },
         );
       }
 

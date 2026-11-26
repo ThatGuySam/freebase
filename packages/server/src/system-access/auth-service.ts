@@ -358,11 +358,17 @@ export function createAuthService(
       const resetLink = `${config.passwordResetUrlBase}${separator}token=${encodeURIComponent(rawToken)}`;
       const ttlMinutes = Math.max(1, Math.round(config.passwordResetTtlSeconds / 60));
 
-      await mailer.send({
-        to: user.email,
-        subject: 'Reset your password',
-        text: `Use the following link to reset your password:\n\n${resetLink}\n\nThis link expires in ${ttlMinutes} minutes.`,
-      });
+      try {
+        await mailer.send({
+          to: user.email,
+          subject: 'Reset your password',
+          text: `Use the following link to reset your password:\n\n${resetLink}\n\nThis link expires in ${ttlMinutes} minutes.`,
+        });
+      } catch {
+        process.stderr.write(
+          `${JSON.stringify({ level: 'error', event: 'email.send_failed' })}\n`,
+        );
+      }
 
       return { success: true };
     },

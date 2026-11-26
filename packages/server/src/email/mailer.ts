@@ -99,6 +99,7 @@ export function createMailer(config: MailerConfig): Mailer {
               from: config.emailFrom,
               ...msg,
             }),
+            signal: AbortSignal.timeout(10_000),
           });
           if (!response.ok) {
             throw new AppError(

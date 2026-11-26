@@ -73,6 +73,12 @@ export async function bootstrapSystemTables(
     `.execute(trx);
 
     await sql`
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_system_users_email_lower
+      ON ${sql.id(schema, 'system_users')} (LOWER(email))
+      WHERE email IS NOT NULL
+    `.execute(trx);
+
+    await sql`
       CREATE TABLE IF NOT EXISTS ${sql.id(schema, 'system_roles')} (
         id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
         name text NOT NULL UNIQUE,
@@ -222,7 +228,7 @@ export async function bootstrapSystemTables(
               true,
               'active'
             )
-            ON CONFLICT (email) DO NOTHING
+            ON CONFLICT DO NOTHING
           `.execute(trx);
         }
       });

@@ -7,6 +7,30 @@ export function loadServerConfig(
     throw new Error('DATABASE_URL environment variable is required');
   }
 
+  const enableSystemTables =
+    overrides.enableSystemTables ?? parseBoolean(env.ENABLE_SYSTEM_TABLES, true);
+  const rawCursorSecret = overrides.cursorSecret ?? env.CURSOR_SECRET;
+  const rawJwtSecret = overrides.jwtSecret ?? env.JWT_SECRET;
+
+  if (env.NODE_ENV === 'production') {
+    if (
+      !rawCursorSecret ||
+      rawCursorSecret.trim().length === 0 ||
+      rawCursorSecret === 'dev-cursor-secret-change-in-production'
+    ) {
+      throw new Error('CURSOR_SECRET must be set to a strong secret in production');
+    }
+
+    if (
+      enableSystemTables &&
+      (!rawJwtSecret ||
+        rawJwtSecret.trim().length === 0 ||
+        rawJwtSecret === 'dev-jwt-secret-change-in-production')
+    ) {
+      throw new Error('JWT_SECRET must be set to a strong secret in production');
+    }
+  }
+
   return {
     port: overrides.port ?? parsePositiveInt(env.PORT, 3000),
     databaseUrl,
@@ -24,12 +48,8 @@ export function loadServerConfig(
       overrides.startupMaxRetries ?? parseNonNegativeInt(env.STARTUP_MAX_RETRIES, 5),
     startupRetryDelayMs:
       overrides.startupRetryDelayMs ?? parsePositiveInt(env.STARTUP_RETRY_DELAY_MS, 500),
-    cursorSecret:
-      overrides.cursorSecret ??
-      env.CURSOR_SECRET ??
-      'dev-cursor-secret-change-in-production',
-    jwtSecret:
-      overrides.jwtSecret ?? env.JWT_SECRET ?? 'dev-jwt-secret-change-in-production',
+    cursorSecret: rawCursorSecret ?? 'dev-cursor-secret-change-in-production',
+    jwtSecret: rawJwtSecret ?? 'dev-jwt-secret-change-in-production',
     accessTokenTtlSeconds:
       overrides.accessTokenTtlSeconds ??
       parsePositiveInt(env.ACCESS_TOKEN_TTL_SECONDS, 900),
@@ -41,8 +61,7 @@ export function loadServerConfig(
       parsePositiveInt(env.PASSWORD_RESET_TTL_SECONDS, 3600),
     adminEmail: overrides.adminEmail ?? env.ADMIN_EMAIL ?? undefined,
     adminPassword: overrides.adminPassword ?? env.ADMIN_PASSWORD ?? undefined,
-    enableSystemTables:
-      overrides.enableSystemTables ?? parseBoolean(env.ENABLE_SYSTEM_TABLES, true),
+    enableSystemTables,
     emailTransport: overrides.emailTransport ?? parseEmailTransport(env.EMAIL_TRANSPORT),
     emailFrom: overrides.emailFrom ?? env.EMAIL_FROM ?? 'noreply@localhost',
     smtpHost: overrides.smtpHost ?? env.SMTP_HOST ?? undefined,

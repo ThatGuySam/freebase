@@ -1,4 +1,54 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { createBaasServer } from './app.js';
+
+function loadDotEnvIfPresent(): void {
+  const candidates = [
+    path.resolve(process.cwd(), '.env'),
+    path.resolve(process.cwd(), '../../.env'),
+  ];
+
+  const envFilePath = candidates.find((candidate) => fs.existsSync(candidate));
+  if (!envFilePath) {
+    return;
+  }
+
+  const content = fs.readFileSync(envFilePath, 'utf8');
+  for (const rawLine of content.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (trimmed.length === 0 || trimmed.startsWith('#')) {
+      continue;
+    }
+
+    const normalized = trimmed.startsWith('export ')
+      ? trimmed.slice('export '.length).trim()
+      : trimmed;
+    const eqIndex = normalized.indexOf('=');
+    if (eqIndex <= 0) {
+      continue;
+    }
+
+    const key = normalized.slice(0, eqIndex).trim();
+    if (key.length === 0) {
+      continue;
+    }
+
+    let value = normalized.slice(eqIndex + 1).trim();
+    if (
+      value.length >= 2 &&
+      ((value.startsWith('"') && value.endsWith('"')) ||
+        (value.startsWith("'") && value.endsWith("'")))
+    ) {
+      value = value.slice(1, -1);
+    }
+
+    if (process.env[key] === undefined) {
+      process.env[key] = value;
+    }
+  }
+}
+
+loadDotEnvIfPresent();
 
 async function main(): Promise<void> {
   const server = await createBaasServer({
