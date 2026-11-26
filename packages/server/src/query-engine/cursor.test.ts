@@ -1,0 +1,1103 @@
+import { parseFilterInput } from '@baas/filters';
+import {
+  DummyDriver,
+  Kysely,
+  PostgresAdapter,
+  PostgresIntrospector,
+  PostgresQueryCompiler,
+  sql,
+  type CompiledQuery,
+  type DatabaseConnection,
+  type Driver,
+  type QueryResult,
+} from 'kysely';
+import { describe, expect, it } from 'vitest';
+import { createAccessGate, type PolicyProvider } from '../access/access-gate.js';
+import type { RequestActor } from '../auth/request-actor.js';
+import type { DynamicDatabase } from '../db/database-types.js';
+import { AppError } from '../errors/app-error.js';
+import type {
+  ColumnSchema,
+  RelationSchema,
+  SchemaRegistry,
+  TableSchema,
+} from '../schema/schema-types.js';
+import {
+  buildCursorWhereExpression,
+  buildOrderByClause,
+  decodeCursor,
+  encodeCursor,
+  normalizeSortWithTiebreaker,
+  parseSortInput,
+  type SortSpec,
+} from './cursor.js';
+import { compileFilterToSql } from './filter-compiler.js';
+import {
+  buildJsonObjectSql,
+  executeAggregateQuery,
+  executeGetByIdQuery,
+  executeListQuery,
+  type QueryEngineConfig,
+} from './query-executor.js';
+
+const TEST_SECRET = 'test-hmac-cursor-secret-key-2026';
+
+const TEST_CONFIG: QueryEngineConfig = {
+  cursorSecret: TEST_SECRET,
+  defaultPageLimit: 100,
+  maxPageLimit: 1000,
+  maxNestingDepth: 3,
+  maxFieldsPerRequest: 70,
+};
+
+const ADMIN_ACTOR: RequestActor = {
+  userId: 'admin-1',
+  isAdmin: true,
+  roleIds: ['admin'],
+};
+
+const USER_ACTOR: RequestActor = {
+  userId: 'user-42',
+  isAdmin: false,
+  roleIds: ['member'],
+};
+
+function createMockDb(
+  handler?: (compiled: CompiledQuery) => QueryResult<Record<string, unknown>>,
+): { db: Kysely<DynamicDatabase>; queries: CompiledQuery[] } {
+  const queries: CompiledQuery[] = [];
+
+  const connection: DatabaseConnection = {
+    async executeQuery<R>(compiledQuery: CompiledQuery): Promise<QueryResult<R>> {
+      queries.push(compiledQuery);
+      if (handler) {
+        return handler(compiledQuery) as unknown as QueryResult<R>;
+      }
+      return { rows: [] };
+    },
+    streamQuery(): AsyncIterableIterator<never> {
+      throw new Error('Streaming not used');
+    },
+  };
+
+  const driver: Driver = {
+    async init() {},
+    async acquireConnection() {
+      return connection;
+    },
+    async beginTransaction() {},
+    async commitTransaction() {},
+    async rollbackTransaction() {},
+    async releaseConnection() {},
+    async destroy() {},
+  };
+
+  const db = new Kysely<DynamicDatabase>({
+    dialect: {
+      createAdapter: () => new PostgresAdapter(),
+      createDriver: () => driver,
+      createIntrospector: (k) => new PostgresIntrospector(k),
+      createQueryCompiler: () => new PostgresQueryCompiler(),
+    },
+  });
+
+  return { db, queries };
+}
+
+function createCompileOnlyDb(): Kysely<DynamicDatabase> {
+  return new Kysely<DynamicDatabase>({
+    dialect: {
+      createAdapter: () => new PostgresAdapter(),
+      createDriver: () => new DummyDriver(),
+      createIntrospector: (k) => new PostgresIntrospector(k),
+      createQueryCompiler: () => new PostgresQueryCompiler(),
+    },
+  });
+}
+
+function makeCol(
+  name: string,
+  overrides: Partial<ColumnSchema> = {},
+): ColumnSchema {
+  return {
+    name,
+    dataType: 'text',
+    udtName: 'text',
+    jsonType: 'string',
+    isNullable: false,
+    hasDefault: false,
+    isPrimaryKey: false,
+    isEnum: false,
+    isLargeInteger: false,
+    ...overrides,
+  };
+}
+
+function makeTable(
+  name: string,
+  columns: ColumnSchema[],
+  relations: RelationSchema[] = [],
+  primaryKey = ['id'],
+): TableSchema {
+  return {
+    name,
+    schemaName: 'public',
+    routePath: `/${name}`,
+    routeSlug: name,
+    isSystem: false,
+    isView: false,
+    isInternal: false,
+    primaryKey,
+    columns: new Map(columns.map((c) => [c.name, c])),
+    foreignKeys: [],
+    relations: new Map(relations.map((r) => [r.name, r])),
+  };
+}
+
+function buildBlogRegistry(): {
+  registry: SchemaRegistry;
+  usersTable: TableSchema;
+  postsTable: TableSchema;
+  tagsTable: TableSchema;
+  postTagsTable: TableSchema;
+} {
+  const usersTable = makeTable(
+    'users',
+    [
+      makeCol('id', {
+        dataType: 'bigint',
+        udtName: 'int8',
+        jsonType: 'string',
+        isPrimaryKey: true,
+        isLargeInteger: true,
+      }),
+      makeCol('name'),
+      makeCol('country', { isNullable: true }),
+      makeCol('secret_hash'),
+      makeCol('is_active', {
+        dataType: 'boolean',
+        udtName: 'bool',
+        jsonType: 'boolean',
+      }),
+    ],
+    [
+      {
+        kind: 'one-to-many',
+        name: 'posts',
+        sourceTable: 'users',
+        sourceColumn: 'id',
+        targetTable: 'posts',
+        targetColumn: 'author_id',
+      },
+    ],
+  );
+
+  const postsTable = makeTable(
+    'posts',
+    [
+      makeCol('id', {
+        dataType: 'bigint',
+        udtName: 'int8',
+        jsonType: 'string',
+        isPrimaryKey: true,
+        isLargeInteger: true,
+      }),
+      makeCol('title'),
+      makeCol('score', {
+        dataType: 'integer',
+        udtName: 'int4',
+        jsonType: 'integer',
+        isNullable: true,
+      }),
+      makeCol('name', { isNullable: true }),
+      makeCol('author_id', {
+        dataType: 'bigint',
+        udtName: 'int8',
+        jsonType: 'string',
+        isNullable: true,
+        isLargeInteger: true,
+      }),
+      makeCol('owner_id'),
+      makeCol('created_at', {
+        dataType: 'timestamp with time zone',
+        udtName: 'timestamptz',
+        jsonType: 'string',
+      }),
+    ],
+    [
+      {
+        kind: 'many-to-one',
+        name: 'author',
+        sourceTable: 'posts',
+        sourceColumn: 'author_id',
+        targetTable: 'users',
+        targetColumn: 'id',
+      },
+      {
+        kind: 'many-to-many',
+        name: 'tags',
+        sourceTable: 'posts',
+        sourceColumn: 'id',
+        junctionTable: 'post_tags',
+        junctionSourceColumn: 'post_id',
+        junctionTargetColumn: 'tag_id',
+        targetTable: 'tags',
+        targetColumn: 'id',
+      },
+    ],
+  );
+
+  const tagsTable = makeTable('tags', [
+    makeCol('id', {
+      dataType: 'integer',
+      udtName: 'int4',
+      jsonType: 'integer',
+      isPrimaryKey: true,
+    }),
+    makeCol('label'),
+  ]);
+
+  const postTagsTable = makeTable(
+    'post_tags',
+    [
+      makeCol('post_id', {
+        dataType: 'bigint',
+        udtName: 'int8',
+        isPrimaryKey: true,
+        isLargeInteger: true,
+      }),
+      makeCol('tag_id', {
+        dataType: 'integer',
+        udtName: 'int4',
+        isPrimaryKey: true,
+      }),
+    ],
+    [],
+    ['post_id', 'tag_id'],
+  );
+
+  const tables = new Map<string, TableSchema>([
+    ['users', usersTable],
+    ['posts', postsTable],
+    ['tags', tagsTable],
+    ['post_tags', postTagsTable],
+  ]);
+
+  const registry: SchemaRegistry = {
+    schemaName: 'public',
+    tables,
+    userRouteMap: tables,
+    systemRouteMap: new Map(),
+    warnings: [],
+    refreshedAt: new Date().toISOString(),
+  };
+
+  return { registry, usersTable, postsTable, tagsTable, postTagsTable };
+}
+
+/**
+ * Evaluates exact Postgres ORDER BY (`ASC NULLS LAST` / `DESC NULLS FIRST`)
+ * and evaluates the SQL predicate generated by `buildCursorWhereExpression`
+ * to prove page-walking equivalence over arbitrary mixed-direction + nullable datasets.
+ */
+interface SyntheticRow {
+  id: number;
+  score: number | null;
+  name: string | null;
+}
+
+function comparePostgresOrder(
+  a: SyntheticRow,
+  b: SyntheticRow,
+  sort: readonly SortSpec[],
+): number {
+  for (const spec of sort) {
+    const va = a[spec.field as keyof SyntheticRow];
+    const vb = b[spec.field as keyof SyntheticRow];
+    if (va === vb) {
+      continue;
+    }
+
+    if (spec.direction === 'asc') {
+      // ASC NULLS LAST
+      if (va === null) return 1;
+      if (vb === null) return -1;
+      return va < vb ? -1 : 1;
+    } else {
+      // DESC NULLS FIRST
+      if (va === null) return -1;
+      if (vb === null) return 1;
+      return va > vb ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
+/**
+ * Compiles `buildCursorWhereExpression` through Kysely's PostgresQueryCompiler,
+ * binds `$1, $2, ...` from `compiled.parameters`, and evaluates the compiled SQL boolean
+ * expression directly using exact Postgres three-valued NULL semantics.
+ */
+function evaluateCompiledPostgresWhere(
+  compiled: CompiledQuery,
+  row: Record<string, string | number | null>,
+  alias: string,
+): boolean {
+  // Parse recursive boolean SQL grammar produced by PostgresQueryCompiler:
+  // Identifiers `"alias"."col"`, params `$1`, `IS NULL`, `IS NOT NULL`, `=`, `<`, `>`, `<=`, `>=`, `AND`, `OR`, parentheses, `false`.
+  const tokens = tokenizeCompiledSql(compiled.sql);
+  let pos = 0;
+
+  function peek(): string | undefined {
+    return tokens[pos];
+  }
+
+  function consume(expected?: string): string {
+    const tok = tokens[pos];
+    if (tok === undefined) {
+      throw new Error(`Unexpected end of SQL: ${compiled.sql}`);
+    }
+    if (expected !== undefined && tok !== expected) {
+      throw new Error(
+        `Expected "${expected}" but found "${tok}" in SQL: ${compiled.sql}`,
+      );
+    }
+    pos += 1;
+    return tok;
+  }
+
+  // Three-valued SQL logic: true | false | null (UNKNOWN)
+  type SqlTruth = boolean | null;
+
+  function sqlOr(left: SqlTruth, right: SqlTruth): SqlTruth {
+    if (left === true || right === true) return true;
+    if (left === false && right === false) return false;
+    return null;
+  }
+
+  function sqlAnd(left: SqlTruth, right: SqlTruth): SqlTruth {
+    if (left === false || right === false) return false;
+    if (left === true && right === true) return true;
+    return null;
+  }
+
+  function parseOr(): SqlTruth {
+    let left = parseAnd();
+    while (peek() === 'OR') {
+      consume('OR');
+      const right = parseAnd();
+      left = sqlOr(left, right);
+    }
+    return left;
+  }
+
+  function parseAnd(): SqlTruth {
+    let left = parseAtom();
+    while (peek() === 'AND') {
+      consume('AND');
+      const right = parseAtom();
+      left = sqlAnd(left, right);
+    }
+    return left;
+  }
+
+  function parseAtom(): SqlTruth {
+    if (peek() === '(') {
+      consume('(');
+      const inner = parseOr();
+      consume(')');
+      return inner;
+    }
+
+    if (peek() === 'false') {
+      consume('false');
+      return false;
+    }
+
+    if (peek() === 'true') {
+      consume('true');
+      return true;
+    }
+
+    // Column reference `"alias"."col"`
+    const colTok = consume();
+    const prefix = `"${alias}".`;
+    if (!colTok.startsWith(prefix)) {
+      throw new Error(`Unexpected column token ${colTok} in ${compiled.sql}`);
+    }
+    const colName = colTok.slice(prefix.length).replace(/^"|"$/g, '');
+    const colVal = row[colName] ?? null;
+
+    if (peek() === 'IS') {
+      consume('IS');
+      if (peek() === 'NOT') {
+        consume('NOT');
+        consume('NULL');
+        return colVal !== null;
+      }
+      consume('NULL');
+      return colVal === null;
+    }
+
+    const op = consume();
+    const paramTok = consume();
+    if (!paramTok.startsWith('$')) {
+      throw new Error(`Expected parameter token, got ${paramTok}`);
+    }
+    const paramIdx = Number.parseInt(paramTok.slice(1), 10) - 1;
+    const paramVal = compiled.parameters[paramIdx] as string | number | null;
+
+    if (colVal === null || paramVal === null) {
+      return null; // SQL UNKNOWN
+    }
+
+    switch (op) {
+      case '=':
+        return colVal === paramVal;
+      case '<':
+        return colVal < paramVal;
+      case '<=':
+        return colVal <= paramVal;
+      case '>':
+        return colVal > paramVal;
+      case '>=':
+        return colVal >= paramVal;
+      default:
+        throw new Error(`Unsupported operator ${op} in ${compiled.sql}`);
+    }
+  }
+
+  const result = parseOr();
+  if (pos !== tokens.length) {
+    throw new Error(`Unparsed trailing SQL at ${tokens[pos]} in ${compiled.sql}`);
+  }
+  // WHERE treats TRUE as matching, FALSE and UNKNOWN as non-matching
+  return result === true;
+}
+
+function tokenizeCompiledSql(sqlText: string): string[] {
+  const re = /"[^"]+"\."[^"]+"|<=|>=|=|<|>|\(|\)|\$\d+|[A-Za-z_]+/g;
+  return sqlText.match(re) ?? [];
+}
+
+describe('Cursor & Sort Helpers', () => {
+  it('parses sort strings and normalizes deterministic PK tiebreakers', () => {
+    const parsed = parseSortInput('-score, name, +score');
+    expect(parsed).toEqual([
+      { field: 'score', direction: 'desc' },
+      { field: 'name', direction: 'asc' },
+    ]);
+
+    const withSinglePk = normalizeSortWithTiebreaker(parsed, ['id']);
+    expect(withSinglePk).toEqual([
+      { field: 'score', direction: 'desc' },
+      { field: 'name', direction: 'asc' },
+      { field: 'id', direction: 'asc' },
+    ]);
+
+    // Preserves explicit descending PK direction when user already sorted by -id
+    const explicitDescPk = normalizeSortWithTiebreaker(
+      parseSortInput('-id'),
+      ['id'],
+    );
+    expect(explicitDescPk).toEqual([{ field: 'id', direction: 'desc' }]);
+
+    // Appends remaining composite PK columns in order
+    const composite = normalizeSortWithTiebreaker(
+      parseSortInput('-tag_id'),
+      ['post_id', 'tag_id'],
+    );
+    expect(composite).toEqual([
+      { field: 'tag_id', direction: 'desc' },
+      { field: 'post_id', direction: 'asc' },
+    ]);
+  });
+
+  it('encodes and verifies HMAC-SHA256 signed cursors and rejects tampering or mismatches', () => {
+    const sort: SortSpec[] = [
+      { field: 'score', direction: 'desc' },
+      { field: 'id', direction: 'asc' },
+    ];
+
+    const token = encodeCursor(
+      {
+        v: 1,
+        t: 'posts',
+        s: [
+          ['score', 'desc'],
+          ['id', 'asc'],
+        ],
+        vals: [null, '9007199254740993'],
+      },
+      TEST_SECRET,
+    );
+
+    const decoded = decodeCursor(token, 'posts', sort, TEST_SECRET);
+    expect(decoded.vals).toEqual([null, '9007199254740993']);
+
+    // Tampered signature
+    const [pB64, sB64] = token.split('.');
+    const flippedSig =
+      (sB64![0] === 'A' ? 'B' : 'A') + sB64!.slice(1);
+    expect(() =>
+      decodeCursor(`${pB64}.${flippedSig}`, 'posts', sort, TEST_SECRET),
+    ).toThrowError(AppError);
+
+    try {
+      decodeCursor(`${pB64}.${flippedSig}`, 'posts', sort, TEST_SECRET);
+    } catch (err) {
+      expect(err).toBeInstanceOf(AppError);
+      expect((err as AppError).code).toBe('INVALID_CURSOR');
+      expect((err as AppError).status).toBe(400);
+    }
+
+    // Tampered payload
+    const forgedPayload = Buffer.from(
+      JSON.stringify({
+        v: 1,
+        t: 'posts',
+        s: [
+          ['score', 'desc'],
+          ['id', 'asc'],
+        ],
+        vals: [999, '1'],
+      }),
+    ).toString('base64url');
+    expect(() =>
+      decodeCursor(`${forgedPayload}.${sB64}`, 'posts', sort, TEST_SECRET),
+    ).toThrow(/Invalid, tampered, or mismatched pagination cursor/);
+
+    // Wrong table
+    expect(() =>
+      decodeCursor(token, 'users', sort, TEST_SECRET),
+    ).toThrow(/Invalid, tampered, or mismatched pagination cursor/);
+
+    // Mismatched sort order
+    expect(() =>
+      decodeCursor(
+        token,
+        'posts',
+        [
+          { field: 'score', direction: 'asc' },
+          { field: 'id', direction: 'asc' },
+        ],
+        TEST_SECRET,
+      ),
+    ).toThrow(/Invalid, tampered, or mismatched pagination cursor/);
+
+    // Wrong secret
+    expect(() =>
+      decodeCursor(token, 'posts', sort, 'wrong-secret'),
+    ).toThrow(/Invalid, tampered, or mismatched pagination cursor/);
+
+    // Malformed strings
+    for (const bad of ['', 'no-dot', 'a.b.c', '!.@']) {
+      expect(() => decodeCursor(bad, 'posts', sort, TEST_SECRET)).toThrow(
+        AppError,
+      );
+    }
+  });
+
+  it('emits B-tree index-friendly leading hints and binds all cursor values as parameters', () => {
+    const db = createCompileOnlyDb();
+    const { postsTable } = buildBlogRegistry();
+
+    // DESC on nullable score with non-null cursor value -> exact `<= $1` hint without OR IS NULL!
+    const descExpr = buildCursorWhereExpression(
+      'p',
+      postsTable,
+      [
+        { field: 'score', direction: 'desc' },
+        { field: 'id', direction: 'asc' },
+      ],
+      [42, '100'],
+    );
+    const compiledDesc = sql`${descExpr}`.compile(db);
+    expect(compiledDesc.sql).toBe(
+      `("p"."score" <= $1 AND ("p"."score" < $2 OR ("p"."score" = $3 AND "p"."id" > $4)))`,
+    );
+    expect(compiledDesc.parameters).toEqual([42, 42, 42, '100']);
+
+    // ASC on non-nullable created_at -> exact `>= $1` range hint!
+    const ascNotNullExpr = buildCursorWhereExpression(
+      'p',
+      postsTable,
+      [
+        { field: 'created_at', direction: 'asc' },
+        { field: 'id', direction: 'asc' },
+      ],
+      ['2026-11-25T00:00:00.000000Z', '55'],
+    );
+    const compiledAsc = sql`${ascNotNullExpr}`.compile(db);
+    expect(compiledAsc.sql).toBe(
+      `("p"."created_at" >= $1 AND ("p"."created_at" > $2 OR ("p"."created_at" = $3 AND "p"."id" > $4)))`,
+    );
+
+    // ORDER BY clause matches Postgres default B-tree null order
+    const orderCompiled = buildOrderByClause('p', [
+      { field: 'score', direction: 'desc' },
+      { field: 'name', direction: 'asc' },
+      { field: 'id', direction: 'asc' },
+    ]).compile(db);
+    expect(orderCompiled.sql).toBe(
+      `"p"."score" DESC NULLS FIRST, "p"."name" ASC NULLS LAST, "p"."id" ASC NULLS LAST`,
+    );
+  });
+
+  it('walks mixed-direction nullable datasets page-by-page with zero duplicates and zero skipped rows', () => {
+    const db = createCompileOnlyDb();
+    const table = makeTable('items', [
+      makeCol('id', {
+        dataType: 'integer',
+        udtName: 'int4',
+        jsonType: 'integer',
+        isPrimaryKey: true,
+        isNullable: false,
+      }),
+      makeCol('score', {
+        dataType: 'integer',
+        udtName: 'int4',
+        jsonType: 'integer',
+        isNullable: true,
+      }),
+      makeCol('name', {
+        dataType: 'text',
+        udtName: 'text',
+        jsonType: 'string',
+        isNullable: true,
+      }),
+    ]);
+
+    // Dataset covering every combination of ties and NULLs across columns
+    const scores: Array<number | null> = [null, 100, 50, 10];
+    const names: Array<string | null> = [null, 'ada', 'grace', 'linus'];
+    const dataset: SyntheticRow[] = [];
+    let nextId = 1;
+    for (const s of scores) {
+      for (const n of names) {
+        // Two rows per (score, name) pair to force tiebreaking on `id`
+        dataset.push({ id: nextId++, score: s, name: n });
+        dataset.push({ id: nextId++, score: s, name: n });
+      }
+    }
+    expect(dataset.length).toBe(32);
+
+    const sortConfigurations: SortSpec[][] = [
+      normalizeSortWithTiebreaker(parseSortInput('-score,name'), ['id']),
+      normalizeSortWithTiebreaker(parseSortInput('name,-score'), ['id']),
+      normalizeSortWithTiebreaker(parseSortInput('-score,-name,-id'), ['id']),
+      normalizeSortWithTiebreaker(parseSortInput('score,name,id'), ['id']),
+      normalizeSortWithTiebreaker(parseSortInput('-id'), ['id']),
+    ];
+
+    const pageSizes = [1, 2, 3, 5, 7, 16, 32, 50];
+
+    for (const sort of sortConfigurations) {
+      const expectedSorted = [...dataset].sort((a, b) =>
+        comparePostgresOrder(a, b, sort),
+      );
+
+      for (const pageSize of pageSizes) {
+        const collected: SyntheticRow[] = [];
+        let cursorToken: string | null = null;
+        let safetyIterations = 0;
+
+        while (true) {
+          safetyIterations += 1;
+          expect(safetyIterations).toBeLessThanOrEqual(dataset.length + 2);
+
+          let matchingRows = expectedSorted;
+
+          if (cursorToken !== null) {
+            const decoded = decodeCursor(
+              cursorToken,
+              table.name,
+              sort,
+              TEST_SECRET,
+            );
+            const whereExpr = buildCursorWhereExpression(
+              't',
+              table,
+              sort,
+              decoded.vals,
+            );
+            const compiled = sql`${whereExpr}`.compile(db);
+
+            matchingRows = expectedSorted.filter((row) =>
+              evaluateCompiledPostgresWhere(
+                compiled,
+                { id: row.id, score: row.score, name: row.name },
+                't',
+              ),
+            );
+          }
+
+          // Simulate `limit + 1` probe
+          const fetched = matchingRows.slice(0, pageSize + 1);
+          const hasMore = fetched.length > pageSize;
+          const page = hasMore ? fetched.slice(0, pageSize) : fetched;
+          collected.push(...page);
+
+          if (!hasMore || page.length === 0) {
+            cursorToken = null;
+            break;
+          }
+
+          const lastRow = page[page.length - 1]!;
+          cursorToken = encodeCursor(
+            {
+              v: 1,
+              t: table.name,
+              s: sort.map((s) => [s.field, s.direction]),
+              vals: sort.map((s) => lastRow[s.field as keyof SyntheticRow]),
+            },
+            TEST_SECRET,
+          );
+        }
+
+        expect(collected).toEqual(expectedSorted);
+      }
+    }
+  });
+});
+
+describe('Filter Compiler & Query Executor', () => {
+  it('compiles comparisons, LIKE escaping, $CURRENT_USER, hidden field checks, and M2O/O2M/M2M EXISTS subqueries', async () => {
+    const db = createCompileOnlyDb();
+    const { registry, postsTable } = buildBlogRegistry();
+
+    const policyProvider: PolicyProvider = {
+      getRulesForActor(_actor, tableName) {
+        if (tableName === 'posts') {
+          return [
+            {
+              table: 'posts',
+              action: 'read',
+              // Note: `owner_id` is hidden from client `allowedFields`!
+              fields: ['id', 'title', 'score', 'author_id', 'created_at'],
+              rowFilter: { owner_id: { _eq: '$CURRENT_USER' } },
+            },
+          ];
+        }
+        if (tableName === 'users') {
+          return [
+            {
+              table: 'users',
+              action: 'read',
+              fields: ['id', 'name', 'country'],
+              rowFilter: { is_active: { _eq: true } },
+            },
+          ];
+        }
+        if (tableName === 'tags') {
+          return [{ table: 'tags', action: 'read', fields: '*' }];
+        }
+        return [];
+      },
+    };
+
+    const accessGate = createAccessGate({
+      bootstrapOpenAccess: false,
+      policyProvider,
+    });
+
+    // 1. Policy rowFilter CAN filter on hidden `owner_id` when enforceFieldVisibility is false
+    const policyAst = parseFilterInput({ owner_id: { _eq: '$CURRENT_USER' } })!;
+    const policyExpr = await compileFilterToSql(policyAst, postsTable, {
+      schemaRegistry: registry,
+      accessGate,
+      actor: USER_ACTOR,
+      alias: 'p',
+    });
+    const compiledPolicy = sql`${policyExpr}`.compile(db);
+    expect(compiledPolicy.sql).toBe(`"p"."owner_id" = $1`);
+    expect(compiledPolicy.parameters).toEqual(['user-42']);
+
+    // 2. Client filter on hidden `owner_id` is rejected with UNKNOWN_FIELD!
+    await expect(
+      compileFilterToSql(policyAst, postsTable, {
+        schemaRegistry: registry,
+        accessGate,
+        actor: USER_ACTOR,
+        alias: 'p',
+        enforceFieldVisibility: true,
+      }),
+    ).rejects.toMatchObject({ code: 'UNKNOWN_FIELD', status: 400 });
+
+    // 3. Complex filter with LIKE escaping + M2O + M2M nested relation filters + target rowFilter
+    const clientAst = parseFilterInput({
+      _and: [
+        { title: { _icontains: '100%_real\\test' } },
+        { score: { _neq: 5 } },
+        { author: { name: { _starts_with: 'Ada' } } },
+        { tags: { label: { _in: ['ts', 'sql'] } } },
+      ],
+    })!;
+
+    const clientExpr = await compileFilterToSql(clientAst, postsTable, {
+      schemaRegistry: registry,
+      accessGate,
+      actor: USER_ACTOR,
+      alias: 'p',
+      enforceFieldVisibility: true,
+    });
+    const compiledClient = sql`${clientExpr}`.compile(db);
+
+    expect(compiledClient.sql).toContain(`ESCAPE '\\'`);
+    expect(compiledClient.sql).toContain(`EXISTS (SELECT 1 FROM "public"."users"`);
+    expect(compiledClient.sql).toContain(`"is_active" = `);
+    expect(compiledClient.sql).toContain(
+      `EXISTS (SELECT 1 FROM "public"."post_tags"`,
+    );
+    expect(compiledClient.parameters).toEqual([
+      '%100\\%\\_real\\\\test%',
+      5,
+      'Ada%',
+      true,
+      'ts',
+      'sql',
+    ]);
+  });
+
+  it('chunks wide tables (65 columns) across jsonb_build_object || concatenation to avoid Postgres 100-arg limit', () => {
+    const db = createCompileOnlyDb();
+    const entries = Array.from({ length: 65 }, (_, idx) => [
+      `col_${idx}`,
+      sql`${sql.id('t', `col_${idx}`)}`,
+    ] as const);
+
+    const wideJson = buildJsonObjectSql(entries).compile(db);
+    expect(wideJson.sql).toContain(' || ');
+    expect(wideJson.parameters.length).toBe(65);
+  });
+
+  it('executes single-SQL list queries, get-by-id, and M2O aggregates with strict limits and permissions', async () => {
+    const { registry, postsTable } = buildBlogRegistry();
+    const accessGate = createAccessGate({ bootstrapOpenAccess: true });
+
+    const { db, queries } = createMockDb((compiled) => {
+      if (compiled.sql.includes('count(*)')) {
+        return { rows: [{ total: '2' }] };
+      }
+      return {
+        rows: [
+          {
+            __row: {
+              id: '9007199254740993',
+              title: 'First',
+              author: { id: '10', name: 'Ada' },
+              tags: [{ id: 1, label: 'db' }],
+            },
+            __ord_0: '9007199254740993',
+          },
+          {
+            __row: {
+              id: '9007199254740994',
+              title: 'Second',
+              author: null,
+              tags: [],
+            },
+            __ord_0: '9007199254740994',
+          },
+        ],
+      };
+    });
+
+    const listRes = await executeListQuery({
+      db,
+      schemaRegistry: registry,
+      accessGate,
+      config: TEST_CONFIG,
+      actor: ADMIN_ACTOR,
+      table: postsTable,
+      fields: 'id,title,author.id,author.name,tags.id,tags.label',
+      deep: { tags: { _limit: 3, _sort: 'label' } },
+      limit: 1,
+      meta: 'total_count,cursor',
+    });
+
+    // Only 2 SQL queries executed: 1 for root + nested M2O + nested M2M, and 1 for total_count!
+    expect(queries.length).toBe(2);
+    // Verify int8 cast to ::text inside jsonb_build_object
+    expect(queries[0]!.sql).toContain(`("__root"."id")::text`);
+    expect(listRes.data).toHaveLength(1);
+    expect(listRes.data[0]?.id).toBe('9007199254740993');
+    expect(listRes.meta?.total_count).toBe(2);
+    expect(typeof listRes.meta?.next_cursor).toBe('string');
+
+    // Rejects combining offset > 0 and after cursor
+    await expect(
+      executeListQuery({
+        db,
+        schemaRegistry: registry,
+        accessGate,
+        config: TEST_CONFIG,
+        actor: ADMIN_ACTOR,
+        table: postsTable,
+        offset: 10,
+        after: listRes.meta!.next_cursor!,
+      }),
+    ).rejects.toMatchObject({ code: 'BAD_REQUEST' });
+
+    // Get by ID throws NOT_FOUND when 0 rows match
+    const emptyMock = createMockDb(() => ({ rows: [] }));
+    await expect(
+      executeGetByIdQuery({
+        db: emptyMock.db,
+        schemaRegistry: registry,
+        accessGate,
+        config: TEST_CONFIG,
+        actor: ADMIN_ACTOR,
+        table: postsTable,
+        id: '999',
+      }),
+    ).rejects.toMatchObject({ code: 'NOT_FOUND', status: 404 });
+
+    // Aggregate with M2O groupBy `author.country`
+    const aggMock = createMockDb(() => ({
+      rows: [
+        {
+          __row: {
+            'author.country': 'UK',
+            count: { '*': 5 },
+            avg: { score: 88.5 },
+          },
+        },
+      ],
+    }));
+
+    const aggRes = await executeAggregateQuery({
+      db: aggMock.db,
+      schemaRegistry: registry,
+      accessGate,
+      config: TEST_CONFIG,
+      actor: ADMIN_ACTOR,
+      table: postsTable,
+      aggregate: { count: ['*'], avg: ['score'] },
+      groupBy: ['author.country'],
+    });
+
+    expect(aggMock.queries).toHaveLength(1);
+    expect(aggMock.queries[0]!.sql).toContain(
+      `LEFT JOIN "public"."users" AS "__grp_1"`,
+    );
+    expect(aggRes.data).toEqual([
+      {
+        'author.country': 'UK',
+        count: { '*': 5 },
+        avg: { score: 88.5 },
+      },
+    ]);
+  });
+
+  it('handles empty _in/_nin, null operators, $NOW, O2M subqueries, final-page null cursor, and request limits', async () => {
+    const compileDb = createCompileOnlyDb();
+    const { registry, usersTable, postsTable } = buildBlogRegistry();
+    const accessGate = createAccessGate({ bootstrapOpenAccess: true });
+
+    const fixedNow = new Date('2026-11-25T15:30:00.000Z');
+    const edgeFilterAst = parseFilterInput({
+      _and: [
+        { score: { _in: [] } },
+        { title: { _nin: [] } },
+        { author_id: { _eq: null } },
+        { name: { _neq: null } },
+        { score: { _null: false } },
+        { name: { _nnull: false } },
+        { created_at: { _lte: '$NOW' } },
+      ],
+    })!;
+
+    const compiledEdge = sql`${await compileFilterToSql(
+      edgeFilterAst,
+      postsTable,
+      {
+        schemaRegistry: registry,
+        accessGate,
+        actor: ADMIN_ACTOR,
+        alias: 'p',
+        enforceFieldVisibility: true,
+        now: fixedNow,
+      },
+    )}`.compile(compileDb);
+
+    expect(compiledEdge.sql).toBe(
+      `(false AND true AND "p"."author_id" IS NULL AND "p"."name" IS NOT NULL AND "p"."score" IS NOT NULL AND "p"."name" IS NULL AND "p"."created_at" <= $1)`,
+    );
+    expect(compiledEdge.parameters).toEqual(['2026-11-25T15:30:00.000Z']);
+
+    // O2M correlated jsonb_agg subquery + final page next_cursor === null
+    const o2mMock = createMockDb(() => ({
+      rows: [
+        {
+          __row: {
+            id: '10',
+            name: 'Ada',
+            posts: [{ id: '1', title: 'Hello' }],
+          },
+          __ord_0: '10',
+        },
+      ],
+    }));
+
+    const o2mRes = await executeListQuery({
+      db: o2mMock.db,
+      schemaRegistry: registry,
+      accessGate,
+      config: TEST_CONFIG,
+      actor: ADMIN_ACTOR,
+      table: usersTable,
+      fields: 'id,name,posts.id,posts.title',
+      deep: {
+        posts: {
+          _sort: '-created_at',
+          _limit: 5,
+          _filter: { score: { _gte: 10 } },
+        },
+      },
+      limit: 5,
+      meta: 'cursor',
+    });
+
+    expect(o2mMock.queries[0]!.sql).toContain(`COALESCE((SELECT jsonb_agg(`);
+    expect(o2mMock.queries[0]!.sql).toContain(`'[]'::jsonb)`);
+    expect(o2mRes.meta?.next_cursor).toBeNull();
+
+    // Enforces maxPageLimit, maxNestingDepth, and maxFieldsPerRequest
+    await expect(
+      executeListQuery({
+        db: o2mMock.db,
+        schemaRegistry: registry,
+        accessGate,
+        config: TEST_CONFIG,
+        actor: ADMIN_ACTOR,
+        table: usersTable,
+        limit: 5000,
+      }),
+    ).rejects.toMatchObject({ code: 'LIMIT_EXCEEDED' });
+
+    await expect(
+      executeListQuery({
+        db: o2mMock.db,
+        schemaRegistry: registry,
+        accessGate,
+        config: TEST_CONFIG,
+        actor: usersTable.name === 'users' ? ADMIN_ACTOR : USER_ACTOR,
+        table: usersTable,
+        fields: 'posts.author.posts.author.name',
+      }),
+    ).rejects.toMatchObject({ code: 'LIMIT_EXCEEDED' });
+
+    await expect(
+      executeListQuery({
+        db: o2mMock.db,
+        schemaRegistry: registry,
+        accessGate,
+        config: { ...TEST_CONFIG, maxFieldsPerRequest: 2 },
+        actor: ADMIN_ACTOR,
+        table: usersTable,
+        fields: 'id,name,country',
+      }),
+    ).rejects.toMatchObject({ code: 'LIMIT_EXCEEDED' });
+  });
+});
