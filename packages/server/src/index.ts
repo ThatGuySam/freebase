@@ -11,6 +11,7 @@ export * from './middleware/request-logger.js';
 export * from './middleware/error-handler.js';
 export * from './db/index.js';
 export * from './schema/index.js';
+export * from './schema-manager/index.js';
 export * from './query-engine/index.js';
 export * from './write-engine/index.js';
 export * from './openapi/index.js';

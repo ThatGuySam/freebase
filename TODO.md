@@ -67,7 +67,7 @@
 
 - [ ] Write Admin UI spec
 - [ ] Build React data grid, React Flow schema viewer/editor, content editing views, and policy assignment screens
-      Definition of Done: Admins can browse/edit data in a grid, inspect relations visually, and manage users/roles/policies in the browser.
+      Definition of Done: Admins can browse/edit data in a grid, manage tables/fields/relationships visually, and manage users/roles/policies in the browser.
 
 ### Realtime Subscriptions
 

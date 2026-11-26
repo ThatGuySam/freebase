@@ -80,7 +80,10 @@ export function createAccessGate(options: AccessGateOptions): AccessGate {
       }
 
       if (options.bootstrapOpenAccess) {
-        if (options.policyProvider && action === 'schema:refresh') {
+        if (
+          options.policyProvider &&
+          (action === 'schema:refresh' || action === 'schema:manage')
+        ) {
           if (options.policyProvider.canPerformSystemAction) {
             return options.policyProvider.canPerformSystemAction(actor, action, executor);
           }
@@ -225,7 +228,8 @@ const ALLOW_ALL_DECISION: AccessDecision = {
 };
 
 export type TableAction = 'read' | 'create' | 'update' | 'delete';
-export type SystemAction = 'health' | 'openapi' | 'schema:refresh' | 'batch';
+export type SystemAction =
+  'health' | 'openapi' | 'schema:refresh' | 'schema:manage' | 'batch';
 
 export interface PolicyRule {
   table: string;

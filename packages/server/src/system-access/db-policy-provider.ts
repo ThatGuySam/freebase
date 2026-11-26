@@ -324,6 +324,10 @@ export function createDatabasePolicyProvider(
         return true;
       }
 
+      if (action === 'schema:refresh' || action === 'schema:manage') {
+        return false;
+      }
+
       const actionName: string = action;
       if (actionName !== 'batch') {
         return false;

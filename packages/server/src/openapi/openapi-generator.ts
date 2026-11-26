@@ -26,6 +26,7 @@ export interface OpenApiTablePermissions {
 
 export interface OpenApiPermissionsSnapshot {
   canRefreshSchema: boolean;
+  canManageSchema?: boolean;
   canBatch: boolean;
   tables: ReadonlyMap<string, OpenApiTablePermissions>;
 }
@@ -48,7 +49,10 @@ const DENIED_ACTION_PERMISSION: OpenApiActionPermission = {
 const RESERVED_PLATFORM_PATHS: ReadonlySet<string> = new Set([
   '/system/health',
   '/system/openapi.json',
+  '/system/schema',
   '/system/schema/refresh',
+  '/system/schema/tables',
+  '/system/schema/relationships',
   '/system/batch',
   '/system/login',
   '/system/refresh',
@@ -68,8 +72,9 @@ export async function generateScopedOpenApiDocument(
   options?: Omit<OpenApiGeneratorOptions, 'permissions'>,
 ): Promise<OpenApiDocument> {
   const includeSystemTables = options?.enableSystemTables !== false;
-  const [canRefreshSchema, canBatch] = await Promise.all([
+  const [canRefreshSchema, canManageSchema, canBatch] = await Promise.all([
     accessGate.authorizeSystemAction(actor, 'schema:refresh'),
+    accessGate.authorizeSystemAction(actor, 'schema:manage'),
     accessGate.authorizeSystemAction(actor, 'batch'),
   ]);
 
@@ -112,6 +117,7 @@ export async function generateScopedOpenApiDocument(
     ...options,
     permissions: {
       canRefreshSchema,
+      canManageSchema,
       canBatch,
       tables,
     },
@@ -912,6 +918,13 @@ function buildPlatformPaths(
     };
   }
 
+  const canManageSchema =
+    !permissions || (permissions.canManageSchema ?? permissions.canRefreshSchema);
+
+  if (canManageSchema) {
+    Object.assign(paths, buildSchemaBuilderPaths());
+  }
+
   if (!permissions || permissions.canBatch) {
     paths['/system/batch'] = {
       post: {
@@ -1142,6 +1155,421 @@ function errorResponseRef(description: string): Record<string, unknown> {
       'application/json': {
         schema: {
           $ref: '#/components/schemas/ApiError',
+        },
+      },
+    },
+  };
+}
+
+function buildSchemaBuilderPaths(): Record<string, unknown> {
+  const managedFieldTypes = [
+    'text',
+    'integer',
+    'bigint',
+    'numeric',
+    'boolean',
+    'uuid',
+    'timestamptz',
+    'date',
+    'jsonb',
+    'enum',
+  ];
+
+  const createFieldSchema: Record<string, unknown> = {
+    type: 'object',
+    required: ['name', 'type'],
+    properties: {
+      name: { type: 'string' },
+      type: { type: 'string', enum: managedFieldTypes },
+      nullable: { type: 'boolean' },
+      defaultValue: {},
+      unique: { type: 'boolean' },
+      indexed: { type: 'boolean' },
+      enumValues: {
+        type: 'array',
+        items: { type: 'string' },
+      },
+      references: {
+        type: 'object',
+        required: ['table'],
+        properties: {
+          table: { type: 'string' },
+          column: { type: 'string' },
+          onDelete: {
+            type: 'string',
+            enum: ['restrict', 'cascade', 'set_null'],
+          },
+        },
+        additionalProperties: false,
+      },
+    },
+    additionalProperties: false,
+  };
+
+  const dataObjectEnvelope = (description: string): Record<string, unknown> => ({
+    description,
+    content: {
+      'application/json': {
+        schema: {
+          type: 'object',
+          required: ['data'],
+          properties: {
+            data: {
+              type: 'object',
+              additionalProperties: true,
+            },
+          },
+        },
+      },
+    },
+  });
+
+  const tablePathParam = {
+    name: 'table',
+    in: 'path',
+    required: true,
+    description: 'User table name',
+    schema: { type: 'string' },
+  };
+
+  const fieldPathParam = {
+    name: 'field',
+    in: 'path',
+    required: true,
+    description: 'Column name',
+    schema: { type: 'string' },
+  };
+
+  return {
+    '/system/schema': {
+      get: {
+        tags: ['Schema Builder'],
+        summary:
+          'Inspect live tables, columns, defaults, indexes, foreign keys, and relations',
+        responses: {
+          '200': dataObjectEnvelope('Managed schema snapshot'),
+          '404': errorResponseRef('Access denied'),
+        },
+      },
+    },
+    '/system/schema/tables': {
+      post: {
+        tags: ['Schema Builder'],
+        summary:
+          'Create a new user table with primary key, timestamps, and initial fields',
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                required: ['name'],
+                properties: {
+                  name: { type: 'string' },
+                  primaryKey: { type: 'string', enum: ['bigint', 'uuid'] },
+                  timestamps: { type: 'boolean' },
+                  fields: {
+                    type: 'array',
+                    items: createFieldSchema,
+                  },
+                },
+                additionalProperties: false,
+              },
+            },
+          },
+        },
+        responses: {
+          '201': dataObjectEnvelope('Created table schema'),
+          '400': errorResponseRef('Invalid table or field specification'),
+          '403': errorResponseRef('Reserved system_ table or insufficient DB privileges'),
+          '404': errorResponseRef('Access denied or referenced table not found'),
+          '409': errorResponseRef('Table already exists'),
+          '422': errorResponseRef('Invalid default or enum specification'),
+        },
+      },
+    },
+    '/system/schema/tables/{table}': {
+      patch: {
+        tags: ['Schema Builder'],
+        summary: 'Rename an existing user table',
+        parameters: [tablePathParam],
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                required: ['newName'],
+                properties: {
+                  newName: { type: 'string' },
+                },
+                additionalProperties: false,
+              },
+            },
+          },
+        },
+        responses: {
+          '200': dataObjectEnvelope('Renamed table schema'),
+          '400': errorResponseRef('Invalid table name'),
+          '403': errorResponseRef(
+            'Reserved system_ table, view, or insufficient DB privileges',
+          ),
+          '404': errorResponseRef('Table not found or access denied'),
+          '409': errorResponseRef('Target table name already exists'),
+        },
+      },
+      delete: {
+        tags: ['Schema Builder'],
+        summary: 'Delete a user table with non-empty row-count guard',
+        parameters: [
+          tablePathParam,
+          {
+            name: 'confirmDelete',
+            in: 'query',
+            required: false,
+            schema: { type: 'boolean' },
+          },
+          {
+            name: 'cascade',
+            in: 'query',
+            required: false,
+            schema: { type: 'boolean' },
+          },
+        ],
+        requestBody: {
+          required: false,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                properties: {
+                  confirmDelete: { type: 'boolean' },
+                  cascade: { type: 'boolean' },
+                },
+                additionalProperties: false,
+              },
+            },
+          },
+        },
+        responses: {
+          '200': dataObjectEnvelope('Deleted table confirmation'),
+          '403': errorResponseRef(
+            'Reserved system_ table, view, or insufficient DB privileges',
+          ),
+          '404': errorResponseRef('Table not found or access denied'),
+          '409': errorResponseRef('Table contains rows or has dependent objects'),
+        },
+      },
+    },
+    '/system/schema/tables/{table}/fields': {
+      post: {
+        tags: ['Schema Builder'],
+        summary: 'Add a field to an existing user table',
+        parameters: [tablePathParam],
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: createFieldSchema,
+            },
+          },
+        },
+        responses: {
+          '201': dataObjectEnvelope('Created column metadata'),
+          '400': errorResponseRef('Invalid field specification'),
+          '403': errorResponseRef(
+            'Reserved system_ table, view, or insufficient DB privileges',
+          ),
+          '404': errorResponseRef('Table not found or access denied'),
+          '409': errorResponseRef('Field already exists'),
+          '422': errorResponseRef('Validation constraint failure'),
+        },
+      },
+    },
+    '/system/schema/tables/{table}/fields/{field}': {
+      patch: {
+        tags: ['Schema Builder'],
+        summary: 'Update a non-primary-key field on a user table',
+        parameters: [tablePathParam, fieldPathParam],
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                properties: {
+                  newName: { type: 'string' },
+                  type: { type: 'string', enum: managedFieldTypes },
+                  nullable: { type: 'boolean' },
+                  defaultValue: {},
+                  unique: { type: 'boolean' },
+                  indexed: { type: 'boolean' },
+                  enumValues: {
+                    type: 'array',
+                    items: { type: 'string' },
+                  },
+                },
+                additionalProperties: false,
+              },
+            },
+          },
+        },
+        responses: {
+          '200': dataObjectEnvelope('Updated column metadata'),
+          '400': errorResponseRef('Invalid update or primary key modification attempt'),
+          '403': errorResponseRef(
+            'Reserved system_ table, view, or insufficient DB privileges',
+          ),
+          '404': errorResponseRef('Table or field not found'),
+          '409': errorResponseRef('Target field name or unique constraint conflict'),
+          '422': errorResponseRef('Existing data cannot satisfy new type or constraint'),
+        },
+      },
+      delete: {
+        tags: ['Schema Builder'],
+        summary: 'Delete a non-primary-key field from a user table',
+        parameters: [
+          tablePathParam,
+          fieldPathParam,
+          {
+            name: 'confirmDelete',
+            in: 'query',
+            required: false,
+            schema: { type: 'boolean' },
+          },
+        ],
+        requestBody: {
+          required: false,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                properties: {
+                  confirmDelete: { type: 'boolean' },
+                },
+                additionalProperties: false,
+              },
+            },
+          },
+        },
+        responses: {
+          '200': dataObjectEnvelope('Deleted field confirmation'),
+          '400': errorResponseRef('Cannot drop primary key column'),
+          '403': errorResponseRef(
+            'Reserved system_ table, view, or insufficient DB privileges',
+          ),
+          '404': errorResponseRef('Table or field not found'),
+          '409': errorResponseRef('Table contains rows or has dependent objects'),
+        },
+      },
+    },
+    '/system/schema/relationships': {
+      post: {
+        tags: ['Schema Builder'],
+        summary:
+          'Create a many-to-one foreign key or many-to-many join table with covering indexes',
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    required: ['kind', 'sourceTable', 'sourceColumn', 'targetTable'],
+                    properties: {
+                      kind: { type: 'string', enum: ['many-to-one'] },
+                      sourceTable: { type: 'string' },
+                      sourceColumn: { type: 'string' },
+                      targetTable: { type: 'string' },
+                      targetColumn: { type: 'string' },
+                      nullable: { type: 'boolean' },
+                      onDelete: {
+                        type: 'string',
+                        enum: ['restrict', 'cascade', 'set_null'],
+                      },
+                    },
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    required: ['kind', 'sourceTable', 'targetTable'],
+                    properties: {
+                      kind: { type: 'string', enum: ['many-to-many'] },
+                      sourceTable: { type: 'string' },
+                      targetTable: { type: 'string' },
+                      junctionTable: { type: 'string' },
+                      sourceColumn: { type: 'string' },
+                      targetColumn: { type: 'string' },
+                    },
+                    additionalProperties: false,
+                  },
+                ],
+              },
+            },
+          },
+        },
+        responses: {
+          '201': dataObjectEnvelope('Created relationship metadata'),
+          '400': errorResponseRef('Invalid relationship specification'),
+          '403': errorResponseRef(
+            'Reserved system_ table, view, or insufficient DB privileges',
+          ),
+          '404': errorResponseRef('Table not found or access denied'),
+          '409': errorResponseRef('Relationship or junction table already exists'),
+        },
+      },
+    },
+    '/system/schema/relationships/{table}/{constraintName}': {
+      delete: {
+        tags: ['Schema Builder'],
+        summary:
+          'Delete a foreign key constraint and optionally drop its underlying column',
+        parameters: [
+          tablePathParam,
+          {
+            name: 'constraintName',
+            in: 'path',
+            required: true,
+            description: 'Foreign key constraint name',
+            schema: { type: 'string' },
+          },
+          {
+            name: 'dropColumn',
+            in: 'query',
+            required: false,
+            schema: { type: 'boolean' },
+          },
+          {
+            name: 'confirmDelete',
+            in: 'query',
+            required: false,
+            schema: { type: 'boolean' },
+          },
+        ],
+        requestBody: {
+          required: false,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                properties: {
+                  dropColumn: { type: 'boolean' },
+                  confirmDelete: { type: 'boolean' },
+                },
+                additionalProperties: false,
+              },
+            },
+          },
+        },
+        responses: {
+          '200': dataObjectEnvelope('Deleted relationship confirmation'),
+          '400': errorResponseRef('Invalid constraint or primary key drop attempt'),
+          '403': errorResponseRef(
+            'Reserved system_ table, view, or insufficient DB privileges',
+          ),
+          '404': errorResponseRef('Table or foreign key constraint not found'),
+          '409': errorResponseRef('Table contains rows when dropColumn is requested'),
         },
       },
     },

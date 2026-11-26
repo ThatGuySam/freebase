@@ -1,4 +1,4 @@
-import { Router as createExpressRouter, type Router } from 'express';
+import { Router as createExpressRouter, type Request, type Router } from 'express';
 import type { AccessGate } from '../access/access-gate.js';
 import type { RequestActor } from '../auth/request-actor.js';
 import type { ServerConfig } from '../config/server-config.js';
@@ -6,6 +6,14 @@ import type { DatabaseClient } from '../db/database-types.js';
 import { AppError } from '../errors/app-error.js';
 import type { ServerPlugin } from '../plugins/server-plugin.js';
 import { compileFilterToSql } from '../query-engine/index.js';
+import {
+  createSchemaManager,
+  type CreateFieldInput,
+  type CreateRelationshipRequest,
+  type CreateTableRequest,
+  type RenameTableRequest,
+  type UpdateFieldRequest,
+} from '../schema-manager/index.js';
 import type { SchemaRegistry, TableSchema } from '../schema/schema-types.js';
 import type { AuthService } from '../system-access/index.js';
 import { executeBatchWrites, type BatchWriteRequest } from '../write-engine/index.js';
@@ -13,6 +21,19 @@ import type { TableHandlers } from './table-routes.js';
 
 export function createSystemRouter(deps: SystemRouteDependencies): Router {
   const router = createExpressRouter();
+  const schemaManager = createSchemaManager({
+    dbClient: deps.dbClient,
+    getSchemaRegistry: deps.getSchemaRegistry,
+    refreshSchema: deps.refreshSchema,
+    enableSystemTables: deps.config.enableSystemTables,
+  });
+
+  const requireSchemaManage = async (actor: RequestActor): Promise<void> => {
+    const allowed = await deps.accessGate.authorizeSystemAction(actor, 'schema:manage');
+    if (!allowed) {
+      throw new AppError('NOT_FOUND');
+    }
+  };
 
   router.get('/health', async (req, res) => {
     const allowed = await deps.accessGate.authorizeSystemAction(req.actor, 'health');
@@ -57,6 +78,89 @@ export function createSystemRouter(deps: SystemRouteDependencies): Router {
         warnings: refreshed.warnings,
       },
     });
+  });
+
+  router.get('/schema', async (req, res) => {
+    await requireSchemaManage(req.actor);
+    const snapshot = await schemaManager.inspectSchema();
+    res.status(200).json({ data: snapshot });
+  });
+
+  router.post('/schema/tables', async (req, res) => {
+    await requireSchemaManage(req.actor);
+    const created = await schemaManager.createTable(req.body as CreateTableRequest);
+    res.status(201).json({ data: created });
+  });
+
+  router.patch('/schema/tables/:table', async (req, res) => {
+    await requireSchemaManage(req.actor);
+    const renamed = await schemaManager.renameTable(
+      req.params.table,
+      req.body as RenameTableRequest,
+    );
+    res.status(200).json({ data: renamed });
+  });
+
+  router.delete('/schema/tables/:table', async (req, res) => {
+    await requireSchemaManage(req.actor);
+    const body = parseOptionalObjectBody(req.body);
+    const confirmDelete = readBooleanFlag(req.query, body, 'confirmDelete');
+    const cascade = readBooleanFlag(req.query, body, 'cascade');
+    const deleted = await schemaManager.deleteTable(req.params.table, {
+      confirmDelete,
+      cascade,
+    });
+    res.status(200).json({ data: deleted });
+  });
+
+  router.post('/schema/tables/:table/fields', async (req, res) => {
+    await requireSchemaManage(req.actor);
+    const created = await schemaManager.createField(
+      req.params.table,
+      req.body as CreateFieldInput,
+    );
+    res.status(201).json({ data: created });
+  });
+
+  router.patch('/schema/tables/:table/fields/:field', async (req, res) => {
+    await requireSchemaManage(req.actor);
+    const updated = await schemaManager.updateField(
+      req.params.table,
+      req.params.field,
+      req.body as UpdateFieldRequest,
+    );
+    res.status(200).json({ data: updated });
+  });
+
+  router.delete('/schema/tables/:table/fields/:field', async (req, res) => {
+    await requireSchemaManage(req.actor);
+    const body = parseOptionalObjectBody(req.body);
+    const confirmDelete = readBooleanFlag(req.query, body, 'confirmDelete');
+    const deleted = await schemaManager.deleteField(req.params.table, req.params.field, {
+      confirmDelete,
+    });
+    res.status(200).json({ data: deleted });
+  });
+
+  router.post('/schema/relationships', async (req, res) => {
+    await requireSchemaManage(req.actor);
+    const created = await schemaManager.createRelationship(
+      req.body as CreateRelationshipRequest,
+    );
+    res.status(201).json({ data: created });
+  });
+
+  router.delete('/schema/relationships/:table/:constraintName', async (req, res) => {
+    await requireSchemaManage(req.actor);
+    const body = parseOptionalObjectBody(req.body);
+    const dropColumn = readBooleanFlag(req.query, body, 'dropColumn');
+    const confirmDelete = readBooleanFlag(req.query, body, 'confirmDelete');
+    const deleted = await schemaManager.deleteRelationship(
+      req.params.table,
+      req.params.constraintName,
+      { dropColumn, confirmDelete },
+    );
+    res.status(200).json({ data: deleted });
   });
 
   router.post('/batch', async (req, res) => {
@@ -197,6 +301,54 @@ function ensureObjectBody(body: unknown): Record<string, unknown> {
     throw new AppError('BAD_REQUEST', 'Request body must be a JSON object');
   }
   return body as Record<string, unknown>;
+}
+
+function parseOptionalObjectBody(body: unknown): Record<string, unknown> {
+  if (body === undefined || body === null) {
+    return {};
+  }
+  return ensureObjectBody(body);
+}
+
+function readBooleanFlag(
+  query: Request['query'],
+  body: Record<string, unknown>,
+  flagName: string,
+): boolean | undefined {
+  const rawBodyVal = body[flagName];
+  let bodyBool: boolean | undefined;
+  if (rawBodyVal !== undefined) {
+    if (typeof rawBodyVal !== 'boolean') {
+      throw new AppError(
+        'BAD_REQUEST',
+        `Field "${flagName}" in request body must be a boolean`,
+      );
+    }
+    bodyBool = rawBodyVal;
+  }
+
+  const rawQueryVal = query[flagName];
+  let queryBool: boolean | undefined;
+  if (rawQueryVal !== undefined) {
+    const strVal =
+      typeof rawQueryVal === 'string'
+        ? rawQueryVal
+        : Array.isArray(rawQueryVal) && typeof rawQueryVal[0] === 'string'
+          ? rawQueryVal[0]
+          : undefined;
+    if (strVal === 'true' || strVal === '1') {
+      queryBool = true;
+    } else if (strVal === 'false' || strVal === '0') {
+      queryBool = false;
+    } else {
+      throw new AppError(
+        'BAD_REQUEST',
+        `Query parameter "${flagName}" must be "true" or "false"`,
+      );
+    }
+  }
+
+  return bodyBool ?? queryBool;
 }
 
 export interface SystemRouteDependencies {

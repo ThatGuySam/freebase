@@ -2,6 +2,13 @@
 
 ## 2026-11-26
 
+### Schema Builder API
+
+- **Inspect and manage tables over HTTP:** Admins, scripts, and AI tools can read the full live schema and create, rename, or drop user tables — no raw SQL, no restarts.
+- **Add, edit, and drop fields:** Manage text, number, boolean, UUID, date/timestamp, JSON, and enum columns — plus defaults, nullability, unique rules, and indexes — in one transaction.
+- **Wire relationships in one step:** Create parent-child foreign keys (adding the link column automatically when missing) or many-to-many join tables, with automatic indexes so joins stay fast.
+- **Safety brakes & live sync:** Protects platform tables and views, stops non-empty table or column drops with the live row count unless confirmed, reloads REST routes and OpenAPI docs right away, and expands real-Postgres coverage to **137 passing tests**.
+
 ### Final Production Cleanup
 
 - **Caller-scoped API docs:** Filtered live OpenAPI docs to each caller's permissions so people and tools only see tables, actions, and fields they are allowed to use.

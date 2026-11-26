@@ -55,6 +55,7 @@ Realtime, workflows, and file storage plug into the same server later via post-w
 | `system_user_roles` | `/system/user_roles`, `/system/user_roles/:id`                      |
 | `system_sessions`   | _(internal — no route)_                                             |
 | Health check        | `GET /system/health`                                                |
+| Schema management   | `GET /system/schema`, `/system/schema/*`                            |
 | Schema refresh      | `POST /system/schema/refresh`                                       |
 | Live OpenAPI        | `GET /system/openapi.json`                                          |
 | Batch writes        | `POST /system/batch`                                                |
@@ -65,14 +66,14 @@ Realtime, workflows, and file storage plug into the same server later via post-w
 
 ## Current Implementation (✅ Built — V1)
 
-Full wire details live in [`rest-api-and-foundation.md`](rest-api-and-foundation.md) and [`access-and-platform.md`](access-and-platform.md).
+Full wire details live in [`rest-api-and-foundation.md`](rest-api-and-foundation.md), [`schema-management.md`](schema-management.md), and [`access-and-platform.md`](access-and-platform.md).
 
 ### Foundation & Database
 
 - **Live schema discovery:** Tables, views, columns, keys, and enums read at boot; warns on foreign keys missing an index.
 - **Connection pool:** Configurable pool size, SSL + custom CA cert, boot retries, per-request timeouts, clean shutdown.
 - **Errors & logs:** Secret-free request logs; clean database error mapping (`409` duplicate, `422` invalid data, `504` timeout).
-- **Tested on real Postgres:** 121 unit and integration tests against Postgres 14 and 16+.
+- **Tested on real Postgres:** 137 unit and integration tests against Postgres 14 and 16+.
 
 ### Instant REST API
 
@@ -90,12 +91,19 @@ Full wire details live in [`rest-api-and-foundation.md`](rest-api-and-foundation
 - **Sign-in & reset:** Server-hashed passwords when creating or updating users, email + password login, 15-minute access tokens, rotating refresh sessions, instant logout, and emailed reset links (magic links deferred to later).
 - **Deploy:** Env-var CORS and email delivery (SMTP, webhook, or console log), plus a non-root Alpine `Dockerfile` with a built-in health check.
 
+### Schema Builder API
+
+- **Inspect & edit over HTTP:** Admin-only `/system/schema` and `/system/schema/*` routes to inspect live schema and create, rename, edit, or drop tables, fields, and relationships — no raw SQL or restarts.
+- **Safe by default:** Automatic indexes on new foreign keys and join tables, row-count confirmation brakes before dropping non-empty tables or fields, `system_*` protection, and instant REST + OpenAPI reload.
+
 ---
 
 ## Planned Next
 
-Public V1 launch checklist lives in [`TODO.md`](../../TODO.md). After that:
+Public V1 launch checklist and upcoming milestones live in [`TODO.md`](../../TODO.md).
+
+After V1 ships:
 
 - **API & data:** Many-to-any links; nested writes compiled to batches; materialized views, partitions, scheduled refresh, read replicas, extra schemas.
 - **Access & ops:** Long-lived API tokens; magic links, Google, GitHub, Clerk, SSO; expiring grants & approvals; column display/validation settings; git config export; platform table upgrade migrations; rate limiting; optional Valkey cache.
-- **Built on top:** AI / MCP server running under normal user policies; spreadsheet Admin UI + schema map; policy-filtered Realtime (WebSockets/SSE); Postgres-backed Workflows (no Redis); S3 / local File Storage.
+- **Built on top:** AI / MCP server running under normal user policies; spreadsheet Admin UI + visual schema editor; policy-filtered Realtime (WebSockets/SSE); Postgres-backed Workflows (no Redis); S3 / local File Storage.

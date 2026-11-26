@@ -533,6 +533,67 @@ describe('generateOpenApiDocument', () => {
     expect(disabledPaths['/posts']).toBeDefined();
   });
 
+  it('includes Schema Builder routes for admins/unscoped docs and omits them when canRefreshSchema is false', () => {
+    const registry = createFixtureRegistry();
+
+    // Unscoped / admin OpenAPI document includes all Schema Builder endpoints
+    const adminDoc = generateOpenApiDocument(registry);
+    const adminPaths = adminDoc.paths as Record<string, Record<string, unknown>>;
+
+    expect(adminPaths['/system/schema']?.get).toBeDefined();
+    expect(adminPaths['/system/schema/tables']?.post).toBeDefined();
+    expect(adminPaths['/system/schema/tables/{table}']?.patch).toBeDefined();
+    expect(adminPaths['/system/schema/tables/{table}']?.delete).toBeDefined();
+    expect(adminPaths['/system/schema/tables/{table}/fields']?.post).toBeDefined();
+    expect(
+      adminPaths['/system/schema/tables/{table}/fields/{field}']?.patch,
+    ).toBeDefined();
+    expect(
+      adminPaths['/system/schema/tables/{table}/fields/{field}']?.delete,
+    ).toBeDefined();
+    expect(adminPaths['/system/schema/relationships']?.post).toBeDefined();
+    expect(
+      adminPaths['/system/schema/relationships/{table}/{constraintName}']?.delete,
+    ).toBeDefined();
+
+    // Explicit permissions snapshot with canRefreshSchema: true exposes Schema Builder routes
+    const permittedDoc = generateOpenApiDocument(registry, {
+      permissions: {
+        canRefreshSchema: true,
+        canBatch: true,
+        tables: new Map(),
+      },
+    });
+    const permittedPaths = permittedDoc.paths as Record<string, Record<string, unknown>>;
+    expect(permittedPaths['/system/schema']?.get).toBeDefined();
+    expect(permittedPaths['/system/schema/tables']?.post).toBeDefined();
+    expect(permittedPaths['/system/schema/relationships']?.post).toBeDefined();
+
+    // When canRefreshSchema: false (and canManageSchema is not true), Schema Builder routes are omitted
+    const restrictedDoc = generateOpenApiDocument(registry, {
+      permissions: {
+        canRefreshSchema: false,
+        canBatch: true,
+        tables: new Map(),
+      },
+    });
+    const restrictedPaths = restrictedDoc.paths as Record<string, unknown>;
+
+    expect(restrictedPaths['/system/schema']).toBeUndefined();
+    expect(restrictedPaths['/system/schema/tables']).toBeUndefined();
+    expect(restrictedPaths['/system/schema/tables/{table}']).toBeUndefined();
+    expect(restrictedPaths['/system/schema/tables/{table}/fields']).toBeUndefined();
+    expect(
+      restrictedPaths['/system/schema/tables/{table}/fields/{field}'],
+    ).toBeUndefined();
+    expect(restrictedPaths['/system/schema/relationships']).toBeUndefined();
+    expect(
+      restrictedPaths['/system/schema/relationships/{table}/{constraintName}'],
+    ).toBeUndefined();
+    expect(restrictedPaths['/system/schema/refresh']).toBeUndefined();
+    expect(restrictedPaths['/system/batch']).toBeDefined();
+  });
+
   it('documents collection DELETE /post_tags (?filter=...) on composite-PK post_tags and password on SystemUsersWriteInput', () => {
     const doc = generateOpenApiDocument(createFixtureRegistry());
     const paths = doc.paths as Record<string, Record<string, unknown>>;
@@ -772,5 +833,66 @@ describe('generateScopedOpenApiDocument', () => {
       'password',
     ]);
     expect(schemas.SystemUsersRow?.properties).toEqual({});
+  });
+
+  it('exposes Schema Builder endpoints in scoped OpenAPI for admins and conceals them from non-admins', async () => {
+    const registry = createFixtureRegistry();
+    const accessGate = createAccessGate({
+      bootstrapOpenAccess: false,
+      policyProvider: {
+        getRulesForActor: () => [],
+        canPerformSystemAction: (_actor, action) =>
+          action === 'health' || action === 'openapi',
+      },
+    });
+
+    const adminActor: RequestActor = {
+      userId: '00000000-0000-0000-0000-000000000001',
+      isAdmin: true,
+      roleIds: [],
+    };
+    const memberActor: RequestActor = {
+      userId: '00000000-0000-0000-0000-000000000002',
+      isAdmin: false,
+      roleIds: [],
+    };
+
+    const adminDoc = await generateScopedOpenApiDocument(
+      registry,
+      accessGate,
+      adminActor,
+    );
+    const adminPaths = adminDoc.paths as Record<string, Record<string, unknown>>;
+    expect(adminPaths['/system/schema']?.get).toBeDefined();
+    expect(adminPaths['/system/schema/tables']?.post).toBeDefined();
+    expect(adminPaths['/system/schema/tables/{table}']?.patch).toBeDefined();
+    expect(adminPaths['/system/schema/tables/{table}']?.delete).toBeDefined();
+    expect(adminPaths['/system/schema/tables/{table}/fields']?.post).toBeDefined();
+    expect(
+      adminPaths['/system/schema/tables/{table}/fields/{field}']?.patch,
+    ).toBeDefined();
+    expect(
+      adminPaths['/system/schema/tables/{table}/fields/{field}']?.delete,
+    ).toBeDefined();
+    expect(adminPaths['/system/schema/relationships']?.post).toBeDefined();
+    expect(
+      adminPaths['/system/schema/relationships/{table}/{constraintName}']?.delete,
+    ).toBeDefined();
+
+    const memberDoc = await generateScopedOpenApiDocument(
+      registry,
+      accessGate,
+      memberActor,
+    );
+    const memberPaths = memberDoc.paths as Record<string, unknown>;
+    expect(memberPaths['/system/schema']).toBeUndefined();
+    expect(memberPaths['/system/schema/tables']).toBeUndefined();
+    expect(memberPaths['/system/schema/tables/{table}']).toBeUndefined();
+    expect(memberPaths['/system/schema/tables/{table}/fields']).toBeUndefined();
+    expect(memberPaths['/system/schema/tables/{table}/fields/{field}']).toBeUndefined();
+    expect(memberPaths['/system/schema/relationships']).toBeUndefined();
+    expect(
+      memberPaths['/system/schema/relationships/{table}/{constraintName}'],
+    ).toBeUndefined();
   });
 });

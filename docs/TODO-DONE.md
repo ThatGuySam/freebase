@@ -105,3 +105,12 @@
 - [x] Configure allowed browser origins via env vars
 - [x] Build multi-stage `Dockerfile` with a built-in health check and document every setting in `.env.example`
       Definition of Done: CORS and email run purely from env vars, `.env.example` covers every V1 setting, and the Docker container builds and passes its health check.
+
+### V1 Schema Builder API (Completed 2026-11-26)
+
+> goal: Let admins create, edit, and delete tables, fields, and relationships over HTTP — with live routes and OpenAPI updating right away.
+
+- [x] Write V1 Schema Builder API spec (`docs/specs/schema-management.md`)
+- [x] Build `/system/schema/*` endpoints for inspecting schema and creating, renaming, updating, and deleting tables, fields, indexes, and relationships (many-to-one & many-to-many join tables) with row-count delete guards
+- [x] Verify table, field, and relationship mutations end-to-end against real Postgres (including automatic foreign-key indexing, `system_*` protection, and live OpenAPI sync)
+      Definition of Done: Admins can create/edit/delete tables, fields, and relationships over `/system/schema/*`, `system_*` tables stay protected, non-empty drops require confirmation, and real-Postgres tests pass.

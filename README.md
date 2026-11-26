@@ -7,6 +7,7 @@ No setup on your database. No code generation. Permissions and settings live as 
 ## What You Can Do
 
 - **Read and write any table right away:** Instant CRUD over HTTP. Views stay read-only.
+- **Build and change schema over HTTP:** Create, rename, edit, and drop tables, fields, and relationships — with automatic link indexes, safety brakes on non-empty drops, and live route reloads.
 - **Fetch related data in one trip:** Parent, child, and join-table records come back in one request and one database query.
 - **Filter, sort, and summarize:** One plain JSON filter format across columns, linked tables, and the current user or time — plus built-in counts, totals, averages, and grouped breakdowns.
 - **Page any table size:** Offset paging for small lists, or signed bookmarks for fast, tamper-proof deep pages.
@@ -114,6 +115,8 @@ curl http://localhost:3000/system/health
 | `POST /system/logout`           | End a session right away                                                |
 | `POST /system/password-reset/*` | Send a reset email (`/request`) or set a new password (`/confirm`)      |
 | `GET /system/openapi.json`      | Fetch live OpenAPI 3.1 docs scoped to what the caller is allowed to see |
+| `GET /system/schema`            | Inspect live tables, fields, indexes, and relationships (admin-only)    |
+| `/system/schema/*`              | Create, edit, and delete tables, fields, and relationships (admin-only) |
 | `POST /system/schema/refresh`   | Reload table structure and OpenAPI docs after database changes          |
 | `GET /system/health`            | Verify server and database health                                       |
 | `/system/:slug`                 | Manage users, roles, policies, and role/policy assignments              |
@@ -141,6 +144,7 @@ docker run --rm -p 3000:3000 \
 - **Check what's next to ship:** [`TODO.md`](TODO.md) — public release checklist and upcoming milestones
 - **Understand the architecture & tradeoffs:** [`docs/specs/design-decisions.md`](docs/specs/design-decisions.md)
 - **Look up API query, filter, and batch rules:** [`docs/specs/rest-api-and-foundation.md`](docs/specs/rest-api-and-foundation.md)
+- **Look up table, field, and relationship management:** [`docs/specs/schema-management.md`](docs/specs/schema-management.md)
 - **Look up auth, policies, and deploy rules:** [`docs/specs/access-and-platform.md`](docs/specs/access-and-platform.md)
 
 ## License

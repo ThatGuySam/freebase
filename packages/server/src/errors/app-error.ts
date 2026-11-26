@@ -13,6 +13,10 @@ export const ERROR_CATALOG = {
     status: 403,
     defaultMessage: 'Table name is reserved by the platform',
   },
+  INSUFFICIENT_DB_PRIVILEGES: {
+    status: 403,
+    defaultMessage: 'Database user lacks privileges for this schema operation',
+  },
   NOT_FOUND: { status: 404, defaultMessage: 'Resource not found' },
   CONFLICT: { status: 409, defaultMessage: 'Record conflicts with an existing value' },
   VALIDATION_ERROR: { status: 422, defaultMessage: 'Data failed validation constraints' },
@@ -67,6 +71,22 @@ export function mapDatabaseError(
           'Duplicate value violates unique constraint',
           baseDetails,
         );
+      case '2BP01':
+        return new AppError(
+          'CONFLICT',
+          'Cannot delete because other database objects depend on it',
+          baseDetails,
+        );
+      case '42P07':
+      case '42701':
+      case '42710':
+        return new AppError('CONFLICT', 'Schema object already exists', baseDetails);
+      case '42501':
+        return new AppError(
+          'INSUFFICIENT_DB_PRIVILEGES',
+          'Database user lacks privileges for this schema operation',
+          baseDetails,
+        );
       case '23503':
         return new AppError(
           'VALIDATION_ERROR',
@@ -94,6 +114,8 @@ export function mapDatabaseError(
       case '22007':
       case '22008':
       case '22021':
+      case '42804':
+      case '42846':
         return new AppError(
           'VALIDATION_ERROR',
           'Invalid value format or range for column type',
