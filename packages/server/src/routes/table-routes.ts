@@ -47,21 +47,23 @@ export function createDynamicTableHandlers(deps: TableRouteDependencies): TableH
       res: Response,
       table: TableSchema,
     ): Promise<void> {
-      const accessDecision = await deps.accessGate.authorizeTableAction(
-        req.actor,
-        table.name,
-        'read',
-      );
-      if (!accessDecision.allowed) {
-        throw new AppError('NOT_FOUND');
-      }
-
-      const params = resolveQueryParams(req);
       const schemaRegistry = deps.getSchemaRegistry();
 
-      if (params.aggregate !== undefined) {
-        const result = await deps.dbClient.withTimeout((trx) =>
-          executeAggregateQuery({
+      const result = await deps.dbClient.withTimeout(async (trx) => {
+        const accessDecision = await deps.accessGate.authorizeTableAction(
+          req.actor,
+          table.name,
+          'read',
+          trx,
+        );
+        if (!accessDecision.allowed) {
+          throw new AppError('NOT_FOUND');
+        }
+
+        const params = resolveQueryParams(req);
+
+        if (params.aggregate !== undefined) {
+          return executeAggregateQuery({
             db: trx,
             schemaRegistry,
             accessGate: deps.accessGate,
@@ -74,14 +76,10 @@ export function createDynamicTableHandlers(deps: TableRouteDependencies): TableH
             filter: params.filter,
             limit: params.limit,
             offset: params.offset,
-          }),
-        );
-        res.status(200).json(result);
-        return;
-      }
+          });
+        }
 
-      const result = await deps.dbClient.withTimeout((trx) =>
-        executeListQuery({
+        return executeListQuery({
           db: trx,
           schemaRegistry,
           accessGate: deps.accessGate,
@@ -97,8 +95,8 @@ export function createDynamicTableHandlers(deps: TableRouteDependencies): TableH
           after: params.after,
           deep: params.deep,
           meta: params.meta,
-        }),
-      );
+        });
+      });
 
       res.status(200).json(result);
     },
@@ -109,21 +107,23 @@ export function createDynamicTableHandlers(deps: TableRouteDependencies): TableH
       table: TableSchema,
       id: string,
     ): Promise<void> {
-      const accessDecision = await deps.accessGate.authorizeTableAction(
-        req.actor,
-        table.name,
-        'read',
-      );
-      if (!accessDecision.allowed) {
-        throw new AppError('NOT_FOUND');
-      }
-
-      const fields = readStringOrArrayQuery(req.query.fields);
-      const deep = readSingleStringQuery(req.query.deep);
       const schemaRegistry = deps.getSchemaRegistry();
 
-      const record = await deps.dbClient.withTimeout((trx) =>
-        executeGetByIdQuery({
+      const record = await deps.dbClient.withTimeout(async (trx) => {
+        const accessDecision = await deps.accessGate.authorizeTableAction(
+          req.actor,
+          table.name,
+          'read',
+          trx,
+        );
+        if (!accessDecision.allowed) {
+          throw new AppError('NOT_FOUND');
+        }
+
+        const fields = readStringOrArrayQuery(req.query.fields);
+        const deep = readSingleStringQuery(req.query.deep);
+
+        return executeGetByIdQuery({
           db: trx,
           schemaRegistry,
           accessGate: deps.accessGate,
@@ -134,20 +134,19 @@ export function createDynamicTableHandlers(deps: TableRouteDependencies): TableH
           id,
           fields,
           deep,
-        }),
-      );
+        });
+      });
 
       res.status(200).json({ data: record });
     },
 
     async create(req: Request, res: Response, table: TableSchema): Promise<void> {
-      const body = ensurePlainObjectBody(req.body);
       const record = await executeSingleWrite(
         deps.dbClient,
         {
           action: 'create',
           table: table.name,
-          data: body,
+          data: req.body as Record<string, unknown>,
         },
         {
           schemaRegistry: deps.getSchemaRegistry(),
@@ -167,14 +166,13 @@ export function createDynamicTableHandlers(deps: TableRouteDependencies): TableH
       table: TableSchema,
       id: string,
     ): Promise<void> {
-      const body = ensurePlainObjectBody(req.body);
       const record = await executeSingleWrite(
         deps.dbClient,
         {
           action: 'update',
           table: table.name,
           id,
-          data: body,
+          data: req.body as Record<string, unknown>,
         },
         {
           schemaRegistry: deps.getSchemaRegistry(),
@@ -233,7 +231,7 @@ export function createUserTableRouter(
     }
 
     const table = deps.getSchemaRegistry().userRouteMap.get(slug);
-    if (!table) {
+    if (!table || table.isInternal) {
       throw new AppError('NOT_FOUND');
     }
     return table;
@@ -265,13 +263,6 @@ export function createUserTableRouter(
   });
 
   return router;
-}
-
-function ensurePlainObjectBody(body: unknown): Record<string, unknown> {
-  if (typeof body !== 'object' || body === null || Array.isArray(body)) {
-    throw new AppError('BAD_REQUEST', 'Request body must be a JSON object');
-  }
-  return body as Record<string, unknown>;
 }
 
 function readSingleStringQuery(raw: unknown): string | undefined {

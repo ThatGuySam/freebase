@@ -39,36 +39,34 @@ export async function executeBatchWrites(
   ctx: WriteContext,
   pluginsOrOptions?: readonly ServerPlugin[] | BatchWriteOptions,
 ): Promise<Array<Record<string, unknown>>> {
-  const canBatch = await ctx.accessGate.authorizeSystemAction(ctx.actor, 'batch');
-  if (!canBatch) {
-    throw new AppError('NOT_FOUND');
-  }
-
   const { maxOperations, plugins } = normalizeBatchOptions(pluginsOrOptions);
-
-  if (
-    typeof input !== 'object' ||
-    input === null ||
-    !Array.isArray(input.operations) ||
-    input.operations.length === 0
-  ) {
-    throw new AppError('BAD_REQUEST', 'Batch operations must be a non-empty array');
-  }
-
-  if (input.operations.length > maxOperations) {
-    throw new AppError(
-      'LIMIT_EXCEEDED',
-      `Batch operations exceed maximum limit of ${maxOperations}`,
-      {
-        maxOperations,
-        received: input.operations.length,
-      },
-    );
-  }
-
   const committedEvents: WriteLifecycleEvent[] = [];
 
   const results = await dbClient.withTimeout(async (trx) => {
+    const canBatch = await ctx.accessGate.authorizeSystemAction(ctx.actor, 'batch', trx);
+    if (!canBatch) {
+      throw new AppError('NOT_FOUND');
+    }
+
+    if (!isPlainObject(input)) {
+      throw new AppError('BAD_REQUEST', 'Request body must be a JSON object');
+    }
+
+    if (!Array.isArray(input.operations) || input.operations.length === 0) {
+      throw new AppError('BAD_REQUEST', 'Batch operations must be a non-empty array');
+    }
+
+    if (input.operations.length > maxOperations) {
+      throw new AppError(
+        'LIMIT_EXCEEDED',
+        `Batch operations exceed maximum limit of ${maxOperations}`,
+        {
+          maxOperations,
+          received: input.operations.length,
+        },
+      );
+    }
+
     const stepResults: Array<Record<string, unknown>> = [];
 
     for (let i = 0; i < input.operations.length; i++) {
@@ -166,7 +164,10 @@ function resolveStepOperation(
 
   if (action === 'create') {
     const rawData = step.data === undefined ? {} : step.data;
-    if (!isPlainObject(rawData) || '$ref' in rawData) {
+    if (
+      !isPlainObject(rawData) ||
+      Object.prototype.hasOwnProperty.call(rawData, '$ref')
+    ) {
       throw new AppError(
         'BAD_REQUEST',
         `Create data at step ${stepIndex} must be a JSON object`,
@@ -185,7 +186,10 @@ function resolveStepOperation(
   const resolvedId = coerceResolvedId(resolvedIdRaw, refMeta);
 
   if (action === 'update') {
-    if (!isPlainObject(step.data) || '$ref' in step.data) {
+    if (
+      !isPlainObject(step.data) ||
+      Object.prototype.hasOwnProperty.call(step.data, '$ref')
+    ) {
       throw new AppError(
         'BAD_REQUEST',
         `Update data at step ${stepIndex} must be a JSON object`,
@@ -221,7 +225,17 @@ function resolveRefsInObject(
 ): Record<string, unknown> {
   const resolved: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(obj)) {
-    resolved[key] = resolveRefsInValue(value, priorResults, meta);
+    const resolvedValue = resolveRefsInValue(value, priorResults, meta);
+    if (key === '__proto__') {
+      Object.defineProperty(resolved, key, {
+        value: resolvedValue,
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+    } else {
+      resolved[key] = resolvedValue;
+    }
   }
   return resolved;
 }

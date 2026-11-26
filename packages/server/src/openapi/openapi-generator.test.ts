@@ -91,6 +91,39 @@ function createFixtureRegistry(): SchemaRegistry {
     ],
   );
 
+  const systemUsersTable = createTable(
+    {
+      name: 'system_users',
+      routePath: '/system/users',
+      routeSlug: 'users',
+      isSystem: true,
+      primaryKey: ['id'],
+    },
+    [
+      createColumn({
+        name: 'id',
+        dataType: 'uuid',
+        udtName: 'uuid',
+        jsonType: 'string',
+        isPrimaryKey: true,
+        hasDefault: true,
+      }),
+      createColumn({
+        name: 'email',
+        dataType: 'text',
+        udtName: 'text',
+        jsonType: 'string',
+      }),
+      createColumn({
+        name: 'password_hash',
+        dataType: 'text',
+        udtName: 'text',
+        jsonType: 'string',
+        isNullable: true,
+      }),
+    ],
+  );
+
   const systemUserRolesTable = createTable(
     {
       name: 'system_user_roles',
@@ -202,6 +235,7 @@ function createFixtureRegistry(): SchemaRegistry {
 
   const allTables = [
     postsTable,
+    systemUsersTable,
     systemUserRolesTable,
     publishedPostsView,
     systemSessionsInternal,
@@ -216,7 +250,10 @@ function createFixtureRegistry(): SchemaRegistry {
       ['published_posts_summary', publishedPostsView],
       ['post_tags', compositeJunctionTable],
     ]),
-    systemRouteMap: new Map([['user_roles', systemUserRolesTable]]),
+    systemRouteMap: new Map([
+      ['users', systemUsersTable],
+      ['user_roles', systemUserRolesTable],
+    ]),
     warnings: [],
     refreshedAt: '2026-11-25T00:00:00.000Z',
   };
@@ -366,6 +403,32 @@ describe('generateOpenApiDocument', () => {
     expect(postsProps.published_at).toEqual({
       type: ['string', 'null'],
       format: 'date-time',
+    });
+  });
+
+  it('redacts write-only password_hash from SystemUsersRow while keeping it in SystemUsersWriteInput', () => {
+    const doc = generateOpenApiDocument(createFixtureRegistry());
+    const schemas = (
+      doc.components as {
+        schemas: Record<
+          string,
+          { properties: Record<string, unknown>; required?: string[] }
+        >;
+      }
+    ).schemas;
+
+    const rowSchema = schemas.SystemUsersRow;
+    const writeSchema = schemas.SystemUsersWriteInput;
+
+    expect(rowSchema).toBeDefined();
+    expect(rowSchema?.properties.id).toBeDefined();
+    expect(rowSchema?.properties.email).toBeDefined();
+    expect(rowSchema?.properties.password_hash).toBeUndefined();
+    expect(rowSchema?.required).not.toContain('password_hash');
+
+    expect(writeSchema).toBeDefined();
+    expect(writeSchema?.properties.password_hash).toEqual({
+      type: ['string', 'null'],
     });
   });
 });

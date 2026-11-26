@@ -6,7 +6,7 @@ import type { ServerPlugin } from '../plugins/server-plugin.js';
 import { compileFilterToSql } from '../query-engine/index.js';
 import type { SchemaRegistry, TableSchema } from '../schema/schema-types.js';
 import type { AuthService } from '../system-access/index.js';
-import { executeBatchWrites, type BatchOperationInput } from '../write-engine/index.js';
+import { executeBatchWrites, type BatchWriteRequest } from '../write-engine/index.js';
 import type { TableHandlers } from './table-routes.js';
 
 export function createSystemRouter(deps: SystemRouteDependencies): Router {
@@ -57,12 +57,9 @@ export function createSystemRouter(deps: SystemRouteDependencies): Router {
   });
 
   router.post('/batch', async (req, res) => {
-    const body = ensureObjectBody(req.body);
-    const operations = body.operations as BatchOperationInput[];
-
     const results = await executeBatchWrites(
       deps.dbClient,
-      { operations },
+      req.body as BatchWriteRequest,
       {
         schemaRegistry: deps.getSchemaRegistry(),
         accessGate: deps.accessGate,
@@ -144,7 +141,7 @@ export function createSystemRouter(deps: SystemRouteDependencies): Router {
 
   const resolveSystemTable = (slug: string): TableSchema => {
     const table = deps.getSchemaRegistry().systemRouteMap.get(slug);
-    if (!table) {
+    if (!table || table.isInternal) {
       throw new AppError('NOT_FOUND');
     }
     return table;
@@ -180,6 +177,10 @@ export function createSystemRouter(deps: SystemRouteDependencies): Router {
 
 function ensureObjectBody(body: unknown): Record<string, unknown> {
   if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+    throw new AppError('BAD_REQUEST', 'Request body must be a JSON object');
+  }
+  const proto = Object.getPrototypeOf(body);
+  if (proto !== Object.prototype && proto !== null) {
     throw new AppError('BAD_REQUEST', 'Request body must be a JSON object');
   }
   return body as Record<string, unknown>;

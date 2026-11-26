@@ -1,4 +1,4 @@
-import { INTERNAL_SYSTEM_TABLES } from '../access/access-gate.js';
+import { INTERNAL_SYSTEM_TABLES, isWriteOnlyColumn } from '../access/access-gate.js';
 import type {
   ColumnSchema,
   SchemaRegistry,
@@ -91,6 +91,9 @@ function buildTableRowSchema(table: TableSchema): Record<string, unknown> {
   const required: string[] = [];
 
   for (const [colName, colSchema] of table.columns.entries()) {
+    if (isWriteOnlyColumn(table.name, colName)) {
+      continue;
+    }
     properties[colName] = buildColumnJsonSchema(colSchema);
     required.push(colName);
   }
