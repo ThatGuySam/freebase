@@ -1,19 +1,10 @@
 import { sql, type Transaction } from 'kysely';
-import {
-  INTERNAL_SYSTEM_TABLES,
-  type AccessGate,
-} from '../access/access-gate.js';
+import { INTERNAL_SYSTEM_TABLES, type AccessGate } from '../access/access-gate.js';
 import type { FilterSqlCompiler } from '../access/filter-compiler-contract.js';
 import type { RequestActor } from '../auth/request-actor.js';
-import type {
-  DatabaseClient,
-  DynamicDatabase,
-} from '../db/database-types.js';
+import type { DatabaseClient, DynamicDatabase } from '../db/database-types.js';
 import { AppError, mapDatabaseError } from '../errors/app-error.js';
-import type {
-  ServerPlugin,
-  WriteLifecycleEvent,
-} from '../plugins/server-plugin.js';
+import type { ServerPlugin, WriteLifecycleEvent } from '../plugins/server-plugin.js';
 import type {
   ColumnSchema,
   SchemaRegistry,
@@ -56,11 +47,7 @@ export async function executeWriteInTransaction(
   }
 
   const tableSchema = ctx.schemaRegistry.tables.get(op.table);
-  if (
-    !tableSchema ||
-    tableSchema.isInternal ||
-    INTERNAL_SYSTEM_TABLES.has(op.table)
-  ) {
+  if (!tableSchema || tableSchema.isInternal || INTERNAL_SYSTEM_TABLES.has(op.table)) {
     if (
       op.table.startsWith('system_') &&
       !tableSchema &&
@@ -75,10 +62,7 @@ export async function executeWriteInTransaction(
   }
 
   if (tableSchema.isView) {
-    throw new AppError(
-      'READ_ONLY_VIEW',
-      `View "${tableSchema.name}" is read-only`,
-    );
+    throw new AppError('READ_ONLY_VIEW', `View "${tableSchema.name}" is read-only`);
   }
 
   const decision = await ctx.accessGate.authorizeTableAction(
@@ -203,11 +187,7 @@ export async function executeWriteInTransaction(
   }
 
   const normalizedRow = normalizeRowValues(rawRow, tableSchema);
-  const visibleRecord = await filterReadableFields(
-    normalizedRow,
-    tableSchema,
-    ctx,
-  );
+  const visibleRecord = await filterReadableFields(normalizedRow, tableSchema, ctx);
 
   const event: WriteLifecycleEvent = {
     table: tableSchema.name,
@@ -239,9 +219,7 @@ export async function executeSingleWrite(
 ): Promise<Record<string, unknown>> {
   let result: WriteOperationResult;
   try {
-    result = await dbClient.withTimeout((trx) =>
-      executeWriteInTransaction(trx, op, ctx),
-    );
+    result = await dbClient.withTimeout((trx) => executeWriteInTransaction(trx, op, ctx));
   } catch (err) {
     throw mapDatabaseError(err);
   }
@@ -362,17 +340,13 @@ async function verifyAfterSaveCheckFilter(
     alias: 't',
   });
 
-  let checkQuery = trx
-    .selectFrom(aliasedTable)
-    .select(sql.lit(1).as('matched'));
+  let checkQuery = trx.selectFrom(aliasedTable).select(sql.lit(1).as('matched'));
 
   if (tableSchema.primaryKey.length > 0) {
     for (const pkCol of tableSchema.primaryKey) {
       const pkValue = savedRow[pkCol];
       if (pkValue === null || pkValue === undefined) {
-        checkQuery = checkQuery.where(
-          sql<boolean>`${sql.ref(`t.${pkCol}`)} is null`,
-        );
+        checkQuery = checkQuery.where(sql<boolean>`${sql.ref(`t.${pkCol}`)} is null`);
       } else {
         checkQuery = checkQuery.where(
           sql<boolean>`${sql.ref(`t.${pkCol}`)} = ${pkValue}`,
@@ -386,9 +360,7 @@ async function verifyAfterSaveCheckFilter(
       }
       const colValue = savedRow[colName];
       if (colValue === null || colValue === undefined) {
-        checkQuery = checkQuery.where(
-          sql<boolean>`${sql.ref(`t.${colName}`)} is null`,
-        );
+        checkQuery = checkQuery.where(sql<boolean>`${sql.ref(`t.${colName}`)} is null`);
       } else {
         checkQuery = checkQuery.where(
           sql<boolean>`${sql.ref(`t.${colName}`)} = ${colValue}`,
@@ -399,10 +371,7 @@ async function verifyAfterSaveCheckFilter(
 
   const verified = await checkQuery.where(checkExpr).executeTakeFirst();
   if (!verified) {
-    throw new AppError(
-      'VALIDATION_ERROR',
-      'Saved record violates policy check rules',
-    );
+    throw new AppError('VALIDATION_ERROR', 'Saved record violates policy check rules');
   }
 }
 
@@ -420,10 +389,7 @@ function normalizeRowValues(
   return normalized;
 }
 
-function normalizeSingleValue(
-  value: unknown,
-  column: ColumnSchema | undefined,
-): unknown {
+function normalizeSingleValue(value: unknown, column: ColumnSchema | undefined): unknown {
   if (value === null || value === undefined) {
     return null;
   }

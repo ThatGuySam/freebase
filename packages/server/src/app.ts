@@ -6,10 +6,7 @@ import {
   type AccessGate,
   type PolicyProvider,
 } from './access/access-gate.js';
-import {
-  createAuthMiddleware,
-  type AuthResolver,
-} from './auth/request-actor.js';
+import { createAuthMiddleware, type AuthResolver } from './auth/request-actor.js';
 import { loadServerConfig, type ServerConfig } from './config/server-config.js';
 import { createDatabaseClient, type DatabaseClient } from './db/index.js';
 import { createMailer, type Mailer } from './email/index.js';
@@ -57,12 +54,10 @@ export async function createBaasServer(
       })
     : undefined;
 
-  const authResolver: AuthResolver | undefined =
-    options.authResolver ?? dbPolicyProvider;
+  const authResolver: AuthResolver | undefined = options.authResolver ?? dbPolicyProvider;
 
   const policyProvider: PolicyProvider | undefined =
-    options.policyProvider ??
-    (config.bootstrapOpenAccess ? undefined : dbPolicyProvider);
+    options.policyProvider ?? (config.bootstrapOpenAccess ? undefined : dbPolicyProvider);
 
   const accessGate = createAccessGate({
     bootstrapOpenAccess: config.bootstrapOpenAccess,
@@ -169,8 +164,7 @@ export async function createBaasServer(
         const srv = app.listen(port, () => {
           httpServer = srv;
           const address = srv.address();
-          const boundPort =
-            address && typeof address === 'object' ? address.port : port;
+          const boundPort = address && typeof address === 'object' ? address.port : port;
           resolve(boundPort);
         });
         srv.on('error', reject);

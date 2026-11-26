@@ -1,8 +1,4 @@
-import {
-  FilterParseError,
-  parseFilterInput,
-  type FilterNode,
-} from '@baas/filters';
+import { FilterParseError, parseFilterInput, type FilterNode } from '@baas/filters';
 import {
   sql,
   type Expression,
@@ -311,16 +307,10 @@ export async function executeListQuery(
       !Number.isInteger(params.offset) ||
       params.offset < 0
     ) {
-      throw new AppError(
-        'BAD_REQUEST',
-        'Offset must be a non-negative integer',
-      );
+      throw new AppError('BAD_REQUEST', 'Offset must be a non-negative integer');
     }
     if (params.offset > 0 && params.after !== undefined && params.after !== '') {
-      throw new AppError(
-        'BAD_REQUEST',
-        'Cannot combine offset and after cursor',
-      );
+      throw new AppError('BAD_REQUEST', 'Cannot combine offset and after cursor');
     }
   }
 
@@ -338,9 +328,7 @@ export async function executeListQuery(
     actor: params.actor,
     config: params.config,
     totalLeafFields: 0,
-    readDecisionCache: new Map([
-      [params.table.name, Promise.resolve(rootDecision)],
-    ]),
+    readDecisionCache: new Map([[params.table.name, Promise.resolve(rootDecision)]]),
   };
 
   const rootSelection = await resolveSelectionNode(
@@ -354,10 +342,7 @@ export async function executeListQuery(
 
   const userSort = parseSortInput(params.sort);
   validateSortFields(userSort, params.table, rootDecision);
-  const effectiveSort = normalizeSortWithTiebreaker(
-    userSort,
-    params.table.primaryKey,
-  );
+  const effectiveSort = normalizeSortWithTiebreaker(userSort, params.table.primaryKey);
 
   if (includeCursor && effectiveSort.length === 0) {
     throw new AppError(
@@ -386,20 +371,16 @@ export async function executeListQuery(
   const baseWherePredicates: Expression<SqlBool>[] = [];
 
   if (rootDecision.rowFilter) {
-    const policySql = await compileFilterToSql(
-      rootDecision.rowFilter,
-      params.table,
-      {
-        schemaRegistry: params.schemaRegistry,
-        accessGate: params.accessGate,
-        actor: params.actor,
-        alias: rootAlias,
-        depth: 0,
-        maxDepth: params.config.maxNestingDepth,
-        enforceFieldVisibility: false,
-        now,
-      },
-    );
+    const policySql = await compileFilterToSql(rootDecision.rowFilter, params.table, {
+      schemaRegistry: params.schemaRegistry,
+      accessGate: params.accessGate,
+      actor: params.actor,
+      alias: rootAlias,
+      depth: 0,
+      maxDepth: params.config.maxNestingDepth,
+      enforceFieldVisibility: false,
+      now,
+    });
     baseWherePredicates.push(policySql);
   }
 
@@ -408,20 +389,16 @@ export async function executeListQuery(
     params.config.maxNestingDepth,
   );
   if (parsedUserFilter) {
-    const userFilterSql = await compileFilterToSql(
-      parsedUserFilter,
-      params.table,
-      {
-        schemaRegistry: params.schemaRegistry,
-        accessGate: params.accessGate,
-        actor: params.actor,
-        alias: rootAlias,
-        depth: 0,
-        maxDepth: params.config.maxNestingDepth,
-        enforceFieldVisibility: true,
-        now,
-      },
-    );
+    const userFilterSql = await compileFilterToSql(parsedUserFilter, params.table, {
+      schemaRegistry: params.schemaRegistry,
+      accessGate: params.accessGate,
+      actor: params.actor,
+      alias: rootAlias,
+      depth: 0,
+      maxDepth: params.config.maxNestingDepth,
+      enforceFieldVisibility: true,
+      now,
+    });
     baseWherePredicates.push(userFilterSql);
   }
 
@@ -496,9 +473,7 @@ export async function executeListQuery(
 
         if (hasMore && pageRows.length > 0) {
           const lastRaw = pageRows[pageRows.length - 1]!;
-          const vals = effectiveSort.map(
-            (_, idx) => lastRaw[`__ord_${idx}`] ?? null,
-          );
+          const vals = effectiveSort.map((_, idx) => lastRaw[`__ord_${idx}`] ?? null);
           nextCursor = encodeCursor(
             {
               v: 1,
@@ -522,7 +497,9 @@ export async function executeListQuery(
         baseWherePredicates.length > 0
           ? sql` WHERE ${sql.join(baseWherePredicates, sql` AND `)}`
           : sql``;
-      const countQuery = sql<{ total: string | number }>`SELECT (count(*))::bigint AS ${sql.id('total')} FROM ${rootTableIdent} AS ${sql.id(rootAlias)}${baseWhereSql}`;
+      const countQuery = sql<{
+        total: string | number;
+      }>`SELECT (count(*))::bigint AS ${sql.id('total')} FROM ${rootTableIdent} AS ${sql.id(rootAlias)}${baseWhereSql}`;
       const countRes = await countQuery.execute(params.db);
       const rawTotal = countRes.rows[0]?.total ?? 0;
       const asBigInt = BigInt(rawTotal);
@@ -595,9 +572,7 @@ export async function executeGetByIdQuery(
     actor: params.actor,
     config: params.config,
     totalLeafFields: 0,
-    readDecisionCache: new Map([
-      [params.table.name, Promise.resolve(rootDecision)],
-    ]),
+    readDecisionCache: new Map([[params.table.name, Promise.resolve(rootDecision)]]),
   };
 
   const rootSelection = await resolveSelectionNode(
@@ -615,20 +590,16 @@ export async function executeGetByIdQuery(
   ];
 
   if (rootDecision.rowFilter) {
-    const policySql = await compileFilterToSql(
-      rootDecision.rowFilter,
-      params.table,
-      {
-        schemaRegistry: params.schemaRegistry,
-        accessGate: params.accessGate,
-        actor: params.actor,
-        alias: rootAlias,
-        depth: 0,
-        maxDepth: params.config.maxNestingDepth,
-        enforceFieldVisibility: false,
-        now,
-      },
-    );
+    const policySql = await compileFilterToSql(rootDecision.rowFilter, params.table, {
+      schemaRegistry: params.schemaRegistry,
+      accessGate: params.accessGate,
+      actor: params.actor,
+      alias: rootAlias,
+      depth: 0,
+      maxDepth: params.config.maxNestingDepth,
+      enforceFieldVisibility: false,
+      now,
+    });
     wherePredicates.push(policySql);
   }
 
@@ -649,7 +620,9 @@ export async function executeGetByIdQuery(
   );
 
   const rootTableIdent = sql.id(params.table.schemaName, params.table.name);
-  const query = sql<{ __row: Record<string, unknown> }>`SELECT ${rootRowJsonSql} AS ${sql.id('__row')} FROM ${rootTableIdent} AS ${sql.id(rootAlias)} WHERE ${sql.join(
+  const query = sql<{
+    __row: Record<string, unknown>;
+  }>`SELECT ${rootRowJsonSql} AS ${sql.id('__row')} FROM ${rootTableIdent} AS ${sql.id(rootAlias)} WHERE ${sql.join(
     wherePredicates,
     sql` AND `,
   )} LIMIT 1`;
@@ -691,10 +664,7 @@ export async function executeAggregateQuery(
     throw new AppError('NOT_FOUND');
   }
 
-  if (
-    rootDecision.allowedFields !== '*' &&
-    rootDecision.allowedFields.size === 0
-  ) {
+  if (rootDecision.allowedFields !== '*' && rootDecision.allowedFields.size === 0) {
     throw new AppError('NOT_FOUND');
   }
 
@@ -719,10 +689,7 @@ export async function executeAggregateQuery(
       !Number.isInteger(params.offset) ||
       params.offset < 0
     ) {
-      throw new AppError(
-        'BAD_REQUEST',
-        'Offset must be a non-negative integer',
-      );
+      throw new AppError('BAD_REQUEST', 'Offset must be a non-negative integer');
     }
   }
 
@@ -768,8 +735,7 @@ export async function executeAggregateQuery(
       const col = params.table.columns.get(fieldName);
       if (
         !col ||
-        (rootDecision.allowedFields !== '*' &&
-          !rootDecision.allowedFields.has(col.name))
+        (rootDecision.allowedFields !== '*' && !rootDecision.allowedFields.has(col.name))
       ) {
         throw new AppError(
           'UNKNOWN_FIELD',
@@ -809,8 +775,7 @@ export async function executeAggregateQuery(
       const col = params.table.columns.get(groupItem);
       if (
         !col ||
-        (rootDecision.allowedFields !== '*' &&
-          !rootDecision.allowedFields.has(col.name))
+        (rootDecision.allowedFields !== '*' && !rootDecision.allowedFields.has(col.name))
       ) {
         throw new AppError(
           'UNKNOWN_FIELD',
@@ -825,10 +790,7 @@ export async function executeAggregateQuery(
 
     const segments = groupItem.split('.').map((s) => s.trim());
     if (segments.some((s) => s === '')) {
-      throw new AppError(
-        'BAD_REQUEST',
-        `Invalid groupBy field path "${groupItem}"`,
-      );
+      throw new AppError('BAD_REQUEST', `Invalid groupBy field path "${groupItem}"`);
     }
 
     const relationDepth = segments.length - 1;
@@ -948,29 +910,22 @@ export async function executeAggregateQuery(
     }
 
     groupBySqlRefs.push(sql`${sql.id(currentAlias, leafCol.name)}`);
-    groupByJsonEntries.push([
-      groupItem,
-      formatColumnForJsonb(currentAlias, leafCol),
-    ]);
+    groupByJsonEntries.push([groupItem, formatColumnForJsonb(currentAlias, leafCol)]);
   }
 
   // Root WHERE filters
   const wherePredicates: Expression<SqlBool>[] = [];
   if (rootDecision.rowFilter) {
-    const policySql = await compileFilterToSql(
-      rootDecision.rowFilter,
-      params.table,
-      {
-        schemaRegistry: params.schemaRegistry,
-        accessGate: params.accessGate,
-        actor: params.actor,
-        alias: rootAlias,
-        depth: 0,
-        maxDepth: params.config.maxNestingDepth,
-        enforceFieldVisibility: false,
-        now,
-      },
-    );
+    const policySql = await compileFilterToSql(rootDecision.rowFilter, params.table, {
+      schemaRegistry: params.schemaRegistry,
+      accessGate: params.accessGate,
+      actor: params.actor,
+      alias: rootAlias,
+      depth: 0,
+      maxDepth: params.config.maxNestingDepth,
+      enforceFieldVisibility: false,
+      now,
+    });
     wherePredicates.push(policySql);
   }
 
@@ -979,20 +934,16 @@ export async function executeAggregateQuery(
     params.config.maxNestingDepth,
   );
   if (parsedUserFilter) {
-    const userFilterSql = await compileFilterToSql(
-      parsedUserFilter,
-      params.table,
-      {
-        schemaRegistry: params.schemaRegistry,
-        accessGate: params.accessGate,
-        actor: params.actor,
-        alias: rootAlias,
-        depth: 0,
-        maxDepth: params.config.maxNestingDepth,
-        enforceFieldVisibility: true,
-        now,
-      },
-    );
+    const userFilterSql = await compileFilterToSql(parsedUserFilter, params.table, {
+      schemaRegistry: params.schemaRegistry,
+      accessGate: params.accessGate,
+      actor: params.actor,
+      alias: rootAlias,
+      depth: 0,
+      maxDepth: params.config.maxNestingDepth,
+      enforceFieldVisibility: true,
+      now,
+    });
     wherePredicates.push(userFilterSql);
   }
 
@@ -1017,8 +968,7 @@ export async function executeAggregateQuery(
     );
   }
 
-  const joinsSql =
-    joinClauses.length > 0 ? sql.join(joinClauses, sql``) : sql``;
+  const joinsSql = joinClauses.length > 0 ? sql.join(joinClauses, sql``) : sql``;
   const whereSql =
     wherePredicates.length > 0
       ? sql` WHERE ${sql.join(wherePredicates, sql` AND `)}`
@@ -1034,14 +984,15 @@ export async function executeAggregateQuery(
           sql`, `,
         )}`
       : sql``;
-  const limitSql =
-    params.limit !== undefined ? sql` LIMIT ${params.limit}` : sql``;
+  const limitSql = params.limit !== undefined ? sql` LIMIT ${params.limit}` : sql``;
   const offsetSql =
     params.offset !== undefined && params.offset > 0
       ? sql` OFFSET ${params.offset}`
       : sql``;
 
-  const query = sql<{ __row: Record<string, unknown> }>`SELECT ${rowJsonSql} AS ${sql.id('__row')} FROM ${rootTableIdent} AS ${sql.id(rootAlias)}${joinsSql}${whereSql}${groupBySql}${orderBySql}${limitSql}${offsetSql}`;
+  const query = sql<{
+    __row: Record<string, unknown>;
+  }>`SELECT ${rowJsonSql} AS ${sql.id('__row')} FROM ${rootTableIdent} AS ${sql.id(rootAlias)}${joinsSql}${whereSql}${groupBySql}${orderBySql}${limitSql}${offsetSql}`;
 
   try {
     const res = await query.execute(params.db);
@@ -1103,10 +1054,7 @@ async function resolveSelectionNode(
     // Leaf name e.g. `title` or shorthand relation `author`
     const col = table.columns.get(entryName);
     if (col) {
-      if (
-        decision.allowedFields !== '*' &&
-        !decision.allowedFields.has(col.name)
-      ) {
+      if (decision.allowedFields !== '*' && !decision.allowedFields.has(col.name)) {
         throw new AppError(
           'UNKNOWN_FIELD',
           `Unknown field "${entryName}" on table "${table.name}"`,
@@ -1287,38 +1235,30 @@ async function buildRelationSubquerySql(
   const filterPredicates: Expression<SqlBool>[] = [];
 
   if (targetDecision.rowFilter) {
-    const policySql = await compileFilterToSql(
-      targetDecision.rowFilter,
-      targetTable,
-      {
-        schemaRegistry: state.schemaRegistry,
-        accessGate: state.accessGate,
-        actor: state.actor,
-        alias: relAlias,
-        depth,
-        maxDepth: state.config.maxNestingDepth,
-        enforceFieldVisibility: false,
-        now: state.now,
-      },
-    );
+    const policySql = await compileFilterToSql(targetDecision.rowFilter, targetTable, {
+      schemaRegistry: state.schemaRegistry,
+      accessGate: state.accessGate,
+      actor: state.actor,
+      alias: relAlias,
+      depth,
+      maxDepth: state.config.maxNestingDepth,
+      enforceFieldVisibility: false,
+      now: state.now,
+    });
     filterPredicates.push(policySql);
   }
 
   if (relSel.deepNode?.filter) {
-    const deepFilterSql = await compileFilterToSql(
-      relSel.deepNode.filter,
-      targetTable,
-      {
-        schemaRegistry: state.schemaRegistry,
-        accessGate: state.accessGate,
-        actor: state.actor,
-        alias: relAlias,
-        depth,
-        maxDepth: state.config.maxNestingDepth,
-        enforceFieldVisibility: true,
-        now: state.now,
-      },
-    );
+    const deepFilterSql = await compileFilterToSql(relSel.deepNode.filter, targetTable, {
+      schemaRegistry: state.schemaRegistry,
+      accessGate: state.accessGate,
+      actor: state.actor,
+      alias: relAlias,
+      depth,
+      maxDepth: state.config.maxNestingDepth,
+      enforceFieldVisibility: true,
+      now: state.now,
+    });
     filterPredicates.push(deepFilterSql);
   }
 
@@ -1355,9 +1295,7 @@ async function buildRelationSubquerySql(
   for (let i = 0; i < effectiveSort.length; i += 1) {
     const spec = effectiveSort[i]!;
     const ordColName = `__ord_${i}`;
-    innerSelectCols.push(
-      sql`${sql.id(relAlias, spec.field)} AS ${sql.id(ordColName)}`,
-    );
+    innerSelectCols.push(sql`${sql.id(relAlias, spec.field)} AS ${sql.id(ordColName)}`);
     outerOrderItems.push(
       spec.direction === 'asc'
         ? sql`${sql.id(subWrapperAlias, ordColName)} ASC NULLS LAST`
@@ -1369,8 +1307,7 @@ async function buildRelationSubquerySql(
     effectiveSort.length > 0
       ? sql` ORDER BY ${buildOrderByClause(relAlias, effectiveSort)}`
       : sql``;
-  const innerLimitSql =
-    nestedLimit !== undefined ? sql` LIMIT ${nestedLimit}` : sql``;
+  const innerLimitSql = nestedLimit !== undefined ? sql` LIMIT ${nestedLimit}` : sql``;
 
   let innerSubquerySql: RawBuilder<unknown>;
 
@@ -1387,12 +1324,9 @@ async function buildRelationSubquerySql(
   } else {
     const juncAlias = `__junc_${relId}`;
     const junctionSchema =
-      state.schemaRegistry.tables.get(relSel.relation.junctionTable)
-        ?.schemaName ?? parentTable.schemaName;
-    const junctionTableIdent = sql.id(
-      junctionSchema,
-      relSel.relation.junctionTable,
-    );
+      state.schemaRegistry.tables.get(relSel.relation.junctionTable)?.schemaName ??
+      parentTable.schemaName;
+    const junctionTableIdent = sql.id(junctionSchema, relSel.relation.junctionTable);
     const outerJoinPred = sql<SqlBool>`${sql.id(juncAlias, relSel.relation.junctionSourceColumn)} = ${sql.id(parentAlias, relSel.relation.sourceColumn)}`;
     const allPreds = [outerJoinPred, ...filterPredicates];
 
@@ -1469,10 +1403,7 @@ function parseFieldsTree(
   for (const pathToken of tokens) {
     const segments = pathToken.split('.').map((s) => s.trim());
     if (segments.some((s) => s === '')) {
-      throw new AppError(
-        'BAD_REQUEST',
-        `Malformed field path "${pathToken}"`,
-      );
+      throw new AppError('BAD_REQUEST', `Malformed field path "${pathToken}"`);
     }
 
     const depth = segments.length - 1;
@@ -1593,10 +1524,7 @@ function parseDeepNodeObject(
               ? Number.parseInt(val.trim(), 10)
               : NaN;
         if (!Number.isInteger(parsedLimit) || parsedLimit < 0) {
-          throw new AppError(
-            'BAD_REQUEST',
-            'deep._limit must be a non-negative integer',
-          );
+          throw new AppError('BAD_REQUEST', 'deep._limit must be a non-negative integer');
         }
         if (parsedLimit > config.maxPageLimit) {
           throw new AppError(
@@ -1630,10 +1558,7 @@ function parseDeepNodeObject(
     }
 
     if (!isPlainObject(val)) {
-      throw new AppError(
-        'BAD_REQUEST',
-        `deep["${key}"] must be a JSON object`,
-      );
+      throw new AppError('BAD_REQUEST', `deep["${key}"] must be a JSON object`);
     }
 
     node.children.set(key, parseDeepNodeObject(val, config, nextDepth));
@@ -1642,10 +1567,7 @@ function parseDeepNodeObject(
   return node;
 }
 
-function normalizeFilterInput(
-  rawFilter: unknown,
-  maxDepth: number,
-): FilterNode | null {
+function normalizeFilterInput(rawFilter: unknown, maxDepth: number): FilterNode | null {
   if (rawFilter === undefined || rawFilter === null || rawFilter === '') {
     return null;
   }
@@ -1668,11 +1590,7 @@ function normalizeFilterInput(
   }
 }
 
-function assertFilterAstDepth(
-  node: FilterNode,
-  depth: number,
-  maxDepth: number,
-): void {
+function assertFilterAstDepth(node: FilterNode, depth: number, maxDepth: number): void {
   if (depth > maxDepth) {
     throw new AppError(
       'LIMIT_EXCEEDED',
@@ -1806,18 +1724,12 @@ function parseAggregateSpec(
     try {
       obj = JSON.parse(raw);
     } catch {
-      throw new AppError(
-        'BAD_REQUEST',
-        'aggregate parameter must be valid JSON',
-      );
+      throw new AppError('BAD_REQUEST', 'aggregate parameter must be valid JSON');
     }
   }
 
   if (!isPlainObject(obj)) {
-    throw new AppError(
-      'BAD_REQUEST',
-      'aggregate parameter must be a JSON object',
-    );
+    throw new AppError('BAD_REQUEST', 'aggregate parameter must be a JSON object');
   }
 
   const normalized: Record<AggregateFunctionName, string[]> = {
@@ -1832,10 +1744,7 @@ function parseAggregateSpec(
 
   for (const [key, val] of Object.entries(obj)) {
     if (!isAggregateFunctionName(key)) {
-      throw new AppError(
-        'BAD_REQUEST',
-        `Unsupported aggregate function "${key}"`,
-      );
+      throw new AppError('BAD_REQUEST', `Unsupported aggregate function "${key}"`);
     }
 
     if (val === undefined || val === null) {
@@ -1874,18 +1783,13 @@ function parseAggregateSpec(
   }
 
   if (totalCount === 0) {
-    throw new AppError(
-      'BAD_REQUEST',
-      'At least one aggregate metric must be specified',
-    );
+    throw new AppError('BAD_REQUEST', 'At least one aggregate metric must be specified');
   }
 
   return normalized;
 }
 
-function parseGroupByInput(
-  raw: readonly string[] | string | undefined,
-): string[] {
+function parseGroupByInput(raw: readonly string[] | string | undefined): string[] {
   if (!raw) {
     return [];
   }
@@ -1984,14 +1888,7 @@ function assertNumericColumn(
   fnName: 'sum' | 'avg',
   tableName: string,
 ): void {
-  const numericUdts = new Set([
-    'int2',
-    'int4',
-    'int8',
-    'float4',
-    'float8',
-    'numeric',
-  ]);
+  const numericUdts = new Set(['int2', 'int4', 'int8', 'float4', 'float8', 'numeric']);
   if (
     column.jsonType !== 'number' &&
     column.jsonType !== 'integer' &&

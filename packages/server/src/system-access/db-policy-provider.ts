@@ -17,8 +17,7 @@ import type { DatabaseClient } from '../db/database-types.js';
 import { AppError } from '../errors/app-error.js';
 import { verifyAccessToken } from './jwt.js';
 
-const UUID_PATTERN =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const BEARER_HEADER_PATTERN = /^Bearer\s+(\S+)$/i;
 const DEFAULT_JWT_SECRET = 'dev-jwt-secret-change-in-production';
 
@@ -85,10 +84,7 @@ function toMatchingPolicyRule(
   const ruleTable = candidate.table;
   const ruleAction = candidate.action;
 
-  if (
-    typeof ruleTable !== 'string' ||
-    (ruleTable !== targetTable && ruleTable !== '*')
-  ) {
+  if (typeof ruleTable !== 'string' || (ruleTable !== targetTable && ruleTable !== '*')) {
     return null;
   }
 
@@ -126,9 +122,7 @@ function toMatchingPolicyRule(
   };
 }
 
-function isRuleFilterValue(
-  value: unknown,
-): value is Record<string, unknown> | null {
+function isRuleFilterValue(value: unknown): value is Record<string, unknown> | null {
   if (value === null) {
     return true;
   }

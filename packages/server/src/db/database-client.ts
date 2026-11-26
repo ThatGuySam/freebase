@@ -111,10 +111,7 @@ export async function createDatabaseClient(
           throw err;
         }
         if (isNodeConnectionError(err)) {
-          throw new AppError(
-            'DATABASE_UNAVAILABLE',
-            'Database connection failed',
-          );
+          throw new AppError('DATABASE_UNAVAILABLE', 'Database connection failed');
         }
         if (isPostgresSqlStateError(err)) {
           throw mapDatabaseError(err);

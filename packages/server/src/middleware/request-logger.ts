@@ -13,8 +13,7 @@ export function createRequestLogger(options: RequestLoggerOptions): RequestHandl
     const startedAt = process.hrtime.bigint();
 
     res.on('finish', () => {
-      const durationMs =
-        Number(process.hrtime.bigint() - startedAt) / 1_000_000;
+      const durationMs = Number(process.hrtime.bigint() - startedAt) / 1_000_000;
       const entry: RequestLogEntry = {
         requestId,
         method: req.method,

@@ -4,10 +4,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { loadServerConfig } from '../config/server-config.js';
 import { createDatabaseClient, type DatabaseClient } from '../db/index.js';
 import { AppError } from '../errors/app-error.js';
-import {
-  assertUserCreatableTableName,
-  introspectSchema,
-} from './index.js';
+import { assertUserCreatableTableName, introspectSchema } from './index.js';
 
 describe('DatabaseClient & Live Postgres Schema Introspection', () => {
   let pgInstance: TestPostgresInstance;
@@ -341,9 +338,7 @@ describe('DatabaseClient & Live Postgres Schema Introspection', () => {
       columns: ['author_id'],
       referencedTable: 'users',
     });
-    expect(beforeIndex.tables.get('posts')?.foreignKeys[0]?.hasCoveringIndex).toBe(
-      false,
-    );
+    expect(beforeIndex.tables.get('posts')?.foreignKeys[0]?.hasCoveringIndex).toBe(false);
 
     // Add composite index with author_id as the leading column
     await pgInstance.pool.query(`
@@ -352,9 +347,7 @@ describe('DatabaseClient & Live Postgres Schema Introspection', () => {
 
     const afterIndex = await introspectSchema(dbClient, 'public');
     expect(afterIndex.warnings).toEqual([]);
-    expect(afterIndex.tables.get('posts')?.foreignKeys[0]?.hasCoveringIndex).toBe(
-      true,
-    );
+    expect(afterIndex.tables.get('posts')?.foreignKeys[0]?.hasCoveringIndex).toBe(true);
   });
 
   it('enforces transaction-local query timeout (QUERY_TIMEOUT) without poisoning pooled connections', async () => {
@@ -423,9 +416,7 @@ describe('DatabaseClient & Live Postgres Schema Introspection', () => {
     });
 
     expect(() => assertUserCreatableTableName('posts')).not.toThrow();
-    expect(() => assertUserCreatableTableName('system_custom')).toThrowError(
-      AppError,
-    );
+    expect(() => assertUserCreatableTableName('system_custom')).toThrowError(AppError);
 
     try {
       assertUserCreatableTableName('system_users');

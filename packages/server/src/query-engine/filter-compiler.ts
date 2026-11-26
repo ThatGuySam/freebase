@@ -121,9 +121,7 @@ async function compileFilterNode(
 
       const compiledChildren: Expression<SqlBool>[] = [];
       for (const child of node.children) {
-        compiledChildren.push(
-          await compileFilterNode(child, table, context, state),
-        );
+        compiledChildren.push(await compileFilterNode(child, table, context, state));
       }
 
       if (compiledChildren.length === 1 && compiledChildren[0]) {
@@ -131,18 +129,11 @@ async function compileFilterNode(
       }
 
       const separator = node.operator === '_and' ? sql` AND ` : sql` OR `;
-      return toSafeExpression(
-        sql<SqlBool>`(${sql.join(compiledChildren, separator)})`,
-      );
+      return toSafeExpression(sql<SqlBool>`(${sql.join(compiledChildren, separator)})`);
     }
 
     case 'not': {
-      const compiledChild = await compileFilterNode(
-        node.child,
-        table,
-        context,
-        state,
-      );
+      const compiledChild = await compileFilterNode(node.child, table, context, state);
       return toSafeExpression(sql<SqlBool>`NOT (${compiledChild})`);
     }
 
@@ -285,9 +276,7 @@ function buildComparisonSql(
         nonNullItems.map((item) => sql`${item}`),
         sql`, `,
       )})`;
-      return hasNull
-        ? sql<SqlBool>`(${inClause} OR ${colRef} IS NULL)`
-        : inClause;
+      return hasNull ? sql<SqlBool>`(${inClause} OR ${colRef} IS NULL)` : inClause;
     }
 
     case '_nin': {
@@ -420,11 +409,7 @@ async function compileRelationNode(
     );
   }
 
-  const targetDecision = await getCachedReadDecision(
-    context,
-    targetTable.name,
-    state,
-  );
+  const targetDecision = await getCachedReadDecision(context, targetTable.name, state);
   if (!targetDecision.allowed) {
     if (context.enforceFieldVisibility) {
       throw new AppError(

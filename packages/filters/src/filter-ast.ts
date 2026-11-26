@@ -44,10 +44,7 @@ export interface FilterVariableContext {
 }
 
 export type FilterNode =
-  | LogicalFilterNode
-  | NotFilterNode
-  | FieldComparisonNode
-  | RelationFilterNode;
+  LogicalFilterNode | NotFilterNode | FieldComparisonNode | RelationFilterNode;
 
 export interface LogicalFilterNode {
   kind: 'logical';
@@ -237,10 +234,7 @@ function parseFilterObject(
 
     const subEntries = Object.entries(value);
     if (subEntries.length === 0) {
-      throw new FilterParseError(
-        `Filter on "${key}" cannot be empty`,
-        `${path}.${key}`,
-      );
+      throw new FilterParseError(`Filter on "${key}" cannot be empty`, `${path}.${key}`);
     }
 
     const allOperators = subEntries.every(([subKey]) => subKey.startsWith('_'));

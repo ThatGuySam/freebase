@@ -32,8 +32,7 @@ export async function startTestPostgres(
     };
   }
 
-  const image =
-    options.image ?? process.env.TEST_POSTGRES_IMAGE ?? 'postgres:16-alpine';
+  const image = options.image ?? process.env.TEST_POSTGRES_IMAGE ?? 'postgres:16-alpine';
   const hostPort = await findAvailablePort();
   const containerName = `baas-test-pg-${process.pid}-${hostPort}`;
   const user = 'baas_test';

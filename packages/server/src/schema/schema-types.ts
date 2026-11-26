@@ -59,10 +59,7 @@ export interface ManyToManyRelation {
   targetColumn: string;
 }
 
-export type RelationSchema =
-  | ManyToOneRelation
-  | OneToManyRelation
-  | ManyToManyRelation;
+export type RelationSchema = ManyToOneRelation | OneToManyRelation | ManyToManyRelation;
 
 export interface TableSchema {
   name: string;

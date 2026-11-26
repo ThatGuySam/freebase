@@ -19,7 +19,9 @@ describe('startTestPostgres', () => {
     const versionNum = Number(versionRes.rows[0]?.version_num ?? '0');
     expect(versionNum).toBeGreaterThanOrEqual(140000);
 
-    await pgInstance.pool.query('CREATE TABLE smoke_items (id bigserial PRIMARY KEY, name text)');
+    await pgInstance.pool.query(
+      'CREATE TABLE smoke_items (id bigserial PRIMARY KEY, name text)',
+    );
     await pgInstance.pool.query("INSERT INTO smoke_items (name) VALUES ('hello')");
     const rows = await pgInstance.pool.query('SELECT name FROM smoke_items');
     expect(rows.rows).toEqual([{ name: 'hello' }]);

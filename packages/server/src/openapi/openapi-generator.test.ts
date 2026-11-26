@@ -24,8 +24,7 @@ function createColumn(
 }
 
 function createTable(
-  overrides: Partial<TableSchema> &
-    Pick<TableSchema, 'name' | 'routePath' | 'routeSlug'>,
+  overrides: Partial<TableSchema> & Pick<TableSchema, 'name' | 'routePath' | 'routeSlug'>,
   columns: ColumnSchema[],
 ): TableSchema {
   return {
@@ -326,8 +325,7 @@ describe('generateOpenApiDocument', () => {
   it('excludes internal system tables (system_sessions) from paths and schemas', () => {
     const doc = generateOpenApiDocument(createFixtureRegistry());
     const paths = doc.paths as Record<string, unknown>;
-    const schemas = (doc.components as { schemas: Record<string, unknown> })
-      .schemas;
+    const schemas = (doc.components as { schemas: Record<string, unknown> }).schemas;
 
     expect(paths['/system/sessions']).toBeUndefined();
     expect(paths['/system/sessions/{id}']).toBeUndefined();
@@ -340,10 +338,7 @@ describe('generateOpenApiDocument', () => {
     const doc = generateOpenApiDocument(createFixtureRegistry());
     const schemas = (
       doc.components as {
-        schemas: Record<
-          string,
-          { properties: Record<string, Record<string, unknown>> }
-        >;
+        schemas: Record<string, { properties: Record<string, Record<string, unknown>> }>;
       }
     ).schemas;
 

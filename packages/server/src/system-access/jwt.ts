@@ -49,9 +49,7 @@ export function signAccessToken(
   });
 
   const signingInput = `${encodedHeader}.${encodedPayload}`;
-  const signature = createHmac('sha256', secret)
-    .update(signingInput)
-    .digest('base64url');
+  const signature = createHmac('sha256', secret).update(signingInput).digest('base64url');
 
   return `${signingInput}.${signature}`;
 }
@@ -104,10 +102,7 @@ export function verifyAccessToken(
     throw unauthorizedError();
   }
 
-  if (
-    header.alg !== 'HS256' ||
-    (header.typ !== undefined && header.typ !== 'JWT')
-  ) {
+  if (header.alg !== 'HS256' || (header.typ !== undefined && header.typ !== 'JWT')) {
     throw unauthorizedError();
   }
 

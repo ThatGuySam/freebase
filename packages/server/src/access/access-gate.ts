@@ -1,8 +1,4 @@
-import {
-  combineFiltersWithOr,
-  parseFilterInput,
-  type FilterNode,
-} from '@baas/filters';
+import { combineFiltersWithOr, parseFilterInput, type FilterNode } from '@baas/filters';
 import type { RequestActor } from '../auth/request-actor.js';
 
 export const INTERNAL_SYSTEM_TABLES = new Set([
@@ -120,9 +116,7 @@ export function mergePolicyRules(rules: PolicyRule[]): AccessDecision {
     allowed: true,
     allowedFields: allowAllFields ? '*' : fieldSet,
     rowFilter: hasUnrestrictedRowRule ? null : combineFiltersWithOr(rowFilters),
-    checkFilter: hasUnrestrictedCheckRule
-      ? null
-      : combineFiltersWithOr(checkFilters),
+    checkFilter: hasUnrestrictedCheckRule ? null : combineFiltersWithOr(checkFilters),
   };
 }
 
@@ -190,8 +184,5 @@ export interface AccessGate {
     tableName: string,
     action: TableAction,
   ): Promise<AccessDecision>;
-  authorizeSystemAction(
-    actor: RequestActor,
-    action: SystemAction,
-  ): Promise<boolean>;
+  authorizeSystemAction(actor: RequestActor, action: SystemAction): Promise<boolean>;
 }

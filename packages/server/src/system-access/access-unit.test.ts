@@ -22,12 +22,8 @@ describe('password-hash (scrypt)', () => {
   it('verifies matching passwords and rejects non-matching passwords', async () => {
     const stored = await hashPassword('s3cr3t-p@ssw0rd-🚀');
 
-    await expect(verifyPassword('s3cr3t-p@ssw0rd-🚀', stored)).resolves.toBe(
-      true,
-    );
-    await expect(verifyPassword('s3cr3t-p@ssw0rd-wrong', stored)).resolves.toBe(
-      false,
-    );
+    await expect(verifyPassword('s3cr3t-p@ssw0rd-🚀', stored)).resolves.toBe(true);
+    await expect(verifyPassword('s3cr3t-p@ssw0rd-wrong', stored)).resolves.toBe(false);
     await expect(verifyPassword('', stored)).resolves.toBe(false);
   });
 
@@ -40,15 +36,11 @@ describe('password-hash (scrypt)', () => {
 
     await expect(verifyPassword('hunter22', tampered)).resolves.toBe(false);
     await expect(verifyPassword('hunter22', '')).resolves.toBe(false);
-    await expect(
-      verifyPassword('hunter22', 'bcrypt$deadbeef$cafebabe'),
-    ).resolves.toBe(false);
-    await expect(verifyPassword('hunter22', 'scrypt$xyz$1234')).resolves.toBe(
+    await expect(verifyPassword('hunter22', 'bcrypt$deadbeef$cafebabe')).resolves.toBe(
       false,
     );
-    await expect(verifyPassword('hunter22', 'scrypt$abc$1234')).resolves.toBe(
-      false,
-    );
+    await expect(verifyPassword('hunter22', 'scrypt$xyz$1234')).resolves.toBe(false);
+    await expect(verifyPassword('hunter22', 'scrypt$abc$1234')).resolves.toBe(false);
   });
 });
 
@@ -90,9 +82,7 @@ describe('jwt (RFC 7519 HS256)', () => {
     const now = 1_750_000_000;
     const token = signAccessToken(userId, secret, 900, now);
 
-    expect(() => verifyAccessToken(token, secret, now + 900)).toThrowError(
-      AppError,
-    );
+    expect(() => verifyAccessToken(token, secret, now + 900)).toThrowError(AppError);
     expect(() => verifyAccessToken(token, secret, now + 901)).toThrow(
       expect.objectContaining({
         code: 'UNAUTHORIZED',
@@ -107,9 +97,9 @@ describe('jwt (RFC 7519 HS256)', () => {
     const [headerSeg, _payloadSeg, sigSeg] = token.split('.');
 
     // Wrong secret
-    expect(() =>
-      verifyAccessToken(token, 'different-secret', now),
-    ).toThrowError(AppError);
+    expect(() => verifyAccessToken(token, 'different-secret', now)).toThrowError(
+      AppError,
+    );
 
     // Tampered payload with original signature
     const escalatedPayload = Buffer.from(
@@ -151,18 +141,12 @@ describe('jwt (RFC 7519 HS256)', () => {
 
     // Empty sub signed with valid secret
     const emptySubToken = signAccessToken('', secret, 900, now);
-    expect(() => verifyAccessToken(emptySubToken, secret, now)).toThrowError(
-      AppError,
-    );
+    expect(() => verifyAccessToken(emptySubToken, secret, now)).toThrowError(AppError);
 
     // Structural malformations
     expect(() => verifyAccessToken('', secret, now)).toThrowError(AppError);
-    expect(() => verifyAccessToken('only.two', secret, now)).toThrowError(
-      AppError,
-    );
-    expect(() => verifyAccessToken('a.b.c.d', secret, now)).toThrowError(
-      AppError,
-    );
+    expect(() => verifyAccessToken('only.two', secret, now)).toThrowError(AppError);
+    expect(() => verifyAccessToken('a.b.c.d', secret, now)).toThrowError(AppError);
   });
 });
 
@@ -189,9 +173,7 @@ describe('mailer', () => {
       expect(mailer.sentMessages[0]?.to).toBe('user5@example.com');
       expect(mailer.sentMessages[99]?.to).toBe('user104@example.com');
 
-      const loggedOutput = infoSpy.mock.calls
-        .map((args) => args.join(' '))
-        .join('\n');
+      const loggedOutput = infoSpy.mock.calls.map((args) => args.join(' ')).join('\n');
       expect(loggedOutput).not.toContain('super-secret-reset-token');
     } finally {
       infoSpy.mockRestore();

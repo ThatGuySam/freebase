@@ -23,16 +23,13 @@ export function loadServerConfig(
     startupMaxRetries:
       overrides.startupMaxRetries ?? parseNonNegativeInt(env.STARTUP_MAX_RETRIES, 5),
     startupRetryDelayMs:
-      overrides.startupRetryDelayMs ??
-      parsePositiveInt(env.STARTUP_RETRY_DELAY_MS, 500),
+      overrides.startupRetryDelayMs ?? parsePositiveInt(env.STARTUP_RETRY_DELAY_MS, 500),
     cursorSecret:
       overrides.cursorSecret ??
       env.CURSOR_SECRET ??
       'dev-cursor-secret-change-in-production',
     jwtSecret:
-      overrides.jwtSecret ??
-      env.JWT_SECRET ??
-      'dev-jwt-secret-change-in-production',
+      overrides.jwtSecret ?? env.JWT_SECRET ?? 'dev-jwt-secret-change-in-production',
     accessTokenTtlSeconds:
       overrides.accessTokenTtlSeconds ??
       parsePositiveInt(env.ACCESS_TOKEN_TTL_SECONDS, 900),
@@ -45,43 +42,34 @@ export function loadServerConfig(
     adminEmail: overrides.adminEmail ?? env.ADMIN_EMAIL ?? undefined,
     adminPassword: overrides.adminPassword ?? env.ADMIN_PASSWORD ?? undefined,
     enableSystemTables:
-      overrides.enableSystemTables ??
-      parseBoolean(env.ENABLE_SYSTEM_TABLES, true),
-    emailTransport:
-      overrides.emailTransport ??
-      parseEmailTransport(env.EMAIL_TRANSPORT),
+      overrides.enableSystemTables ?? parseBoolean(env.ENABLE_SYSTEM_TABLES, true),
+    emailTransport: overrides.emailTransport ?? parseEmailTransport(env.EMAIL_TRANSPORT),
     emailFrom: overrides.emailFrom ?? env.EMAIL_FROM ?? 'noreply@localhost',
     smtpHost: overrides.smtpHost ?? env.SMTP_HOST ?? undefined,
     smtpPort: overrides.smtpPort ?? parsePositiveInt(env.SMTP_PORT, 587),
     smtpSecure: overrides.smtpSecure ?? parseBoolean(env.SMTP_SECURE, false),
     smtpUser: overrides.smtpUser ?? env.SMTP_USER ?? undefined,
     smtpPass: overrides.smtpPass ?? env.SMTP_PASS ?? undefined,
-    emailWebhookUrl:
-      overrides.emailWebhookUrl ?? env.EMAIL_WEBHOOK_URL ?? undefined,
+    emailWebhookUrl: overrides.emailWebhookUrl ?? env.EMAIL_WEBHOOK_URL ?? undefined,
     passwordResetUrlBase:
       overrides.passwordResetUrlBase ??
       env.PASSWORD_RESET_URL_BASE ??
       'http://localhost:3000/reset-password',
     defaultPageLimit:
       overrides.defaultPageLimit ?? parsePositiveInt(env.DEFAULT_PAGE_LIMIT, 100),
-    maxPageLimit:
-      overrides.maxPageLimit ?? parsePositiveInt(env.MAX_PAGE_LIMIT, 1000),
+    maxPageLimit: overrides.maxPageLimit ?? parsePositiveInt(env.MAX_PAGE_LIMIT, 1000),
     maxNestingDepth:
       overrides.maxNestingDepth ?? parsePositiveInt(env.MAX_NESTING_DEPTH, 5),
     maxFieldsPerRequest:
-      overrides.maxFieldsPerRequest ??
-      parsePositiveInt(env.MAX_FIELDS_PER_REQUEST, 100),
+      overrides.maxFieldsPerRequest ?? parsePositiveInt(env.MAX_FIELDS_PER_REQUEST, 100),
     corsOrigins: overrides.corsOrigins ?? parseCorsOrigins(env.CORS_ORIGINS),
     bootstrapOpenAccess:
-      overrides.bootstrapOpenAccess ??
-      parseBoolean(env.BOOTSTRAP_OPEN_ACCESS, false),
+      overrides.bootstrapOpenAccess ?? parseBoolean(env.BOOTSTRAP_OPEN_ACCESS, false),
     logRequests: overrides.logRequests ?? parseBoolean(env.LOG_REQUESTS, true),
   };
 }
 
-function parseEmailTransport(
-  raw: string | undefined,
-): 'smtp' | 'webhook' | 'log' {
+function parseEmailTransport(raw: string | undefined): 'smtp' | 'webhook' | 'log' {
   if (raw === 'smtp' || raw === 'webhook' || raw === 'log') {
     return raw;
   }

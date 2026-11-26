@@ -1,9 +1,6 @@
 import type { DatabaseClient } from '../db/database-types.js';
 import { AppError, mapDatabaseError } from '../errors/app-error.js';
-import type {
-  ServerPlugin,
-  WriteLifecycleEvent,
-} from '../plugins/server-plugin.js';
+import type { ServerPlugin, WriteLifecycleEvent } from '../plugins/server-plugin.js';
 import {
   executeWriteInTransaction,
   type WriteContext,
@@ -13,11 +10,7 @@ import {
 export const DEFAULT_MAX_BATCH_OPERATIONS = 100;
 
 const STEP_REF_PATTERN = /^steps\[(-?\d+)\]\.(.+)$/;
-const FORBIDDEN_PATH_SEGMENTS = new Set([
-  '__proto__',
-  'constructor',
-  'prototype',
-]);
+const FORBIDDEN_PATH_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
 
 export interface BatchOperationInput {
   action: 'create' | 'update' | 'delete';
@@ -46,10 +39,7 @@ export async function executeBatchWrites(
   ctx: WriteContext,
   pluginsOrOptions?: readonly ServerPlugin[] | BatchWriteOptions,
 ): Promise<Array<Record<string, unknown>>> {
-  const canBatch = await ctx.accessGate.authorizeSystemAction(
-    ctx.actor,
-    'batch',
-  );
+  const canBatch = await ctx.accessGate.authorizeSystemAction(ctx.actor, 'batch');
   if (!canBatch) {
     throw new AppError('NOT_FOUND');
   }
@@ -62,10 +52,7 @@ export async function executeBatchWrites(
     !Array.isArray(input.operations) ||
     input.operations.length === 0
   ) {
-    throw new AppError(
-      'BAD_REQUEST',
-      'Batch operations must be a non-empty array',
-    );
+    throw new AppError('BAD_REQUEST', 'Batch operations must be a non-empty array');
   }
 
   if (input.operations.length > maxOperations) {
@@ -88,11 +75,7 @@ export async function executeBatchWrites(
       const rawStep = input.operations[i];
       try {
         const resolvedOp = resolveStepOperation(rawStep, i, stepResults);
-        const stepOutcome = await executeWriteInTransaction(
-          trx,
-          resolvedOp,
-          ctx,
-        );
+        const stepOutcome = await executeWriteInTransaction(trx, resolvedOp, ctx);
         stepResults.push(stepOutcome.record);
         committedEvents.push(stepOutcome.event);
       } catch (err) {
@@ -157,11 +140,9 @@ function resolveStepOperation(
   priorResults: ReadonlyArray<Record<string, unknown>>,
 ): WriteOperationInput {
   if (!isPlainObject(step)) {
-    throw new AppError(
-      'BAD_REQUEST',
-      `Batch step ${stepIndex} must be an object`,
-      { stepIndex },
-    );
+    throw new AppError('BAD_REQUEST', `Batch step ${stepIndex} must be an object`, {
+      stepIndex,
+    });
   }
 
   const { action, table } = step;
@@ -303,11 +284,7 @@ function evaluateStepReference(
   }
 
   const segments = fieldPath.split('.');
-  if (
-    segments.some(
-      (seg) => seg.length === 0 || FORBIDDEN_PATH_SEGMENTS.has(seg),
-    )
-  ) {
+  if (segments.some((seg) => seg.length === 0 || FORBIDDEN_PATH_SEGMENTS.has(seg))) {
     throw new AppError(
       'BAD_REQUEST',
       `Invalid batch reference "${rawRef}" at step ${meta.stepIndex}`,

@@ -40,8 +40,7 @@ export interface CursorPayload {
 }
 
 const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
-const INVALID_CURSOR_MESSAGE =
-  'Invalid, tampered, or mismatched pagination cursor';
+const INVALID_CURSOR_MESSAGE = 'Invalid, tampered, or mismatched pagination cursor';
 
 /**
  * Parses a comma-separated sort string (e.g. `"-created_at,id"`) or `SortSpec[]`
@@ -178,9 +177,7 @@ export function encodeCursor(payload: CursorPayload, secret: string): string {
 
   const json = JSON.stringify(payload);
   const payloadB64 = Buffer.from(json, 'utf8').toString('base64url');
-  const sigB64 = createHmac('sha256', secret)
-    .update(payloadB64)
-    .digest('base64url');
+  const sigB64 = createHmac('sha256', secret).update(payloadB64).digest('base64url');
 
   return `${payloadB64}.${sigB64}`;
 }
@@ -306,9 +303,7 @@ export function buildCursorWhereExpression(
     return col;
   });
 
-  const normalizedValues = cursorValues.map((val) =>
-    val === undefined ? null : val,
-  );
+  const normalizedValues = cursorValues.map((val) => (val === undefined ? null : val));
 
   const disjuncts: RawBuilder<SqlBool>[] = [];
 

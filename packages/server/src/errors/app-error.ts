@@ -2,7 +2,10 @@ export const ERROR_CATALOG = {
   BAD_REQUEST: { status: 400, defaultMessage: 'Invalid request' },
   UNKNOWN_FIELD: { status: 400, defaultMessage: 'Unknown field or relation' },
   INVALID_FILTER: { status: 400, defaultMessage: 'Invalid filter expression' },
-  INVALID_CURSOR: { status: 400, defaultMessage: 'Invalid or tampered pagination cursor' },
+  INVALID_CURSOR: {
+    status: 400,
+    defaultMessage: 'Invalid or tampered pagination cursor',
+  },
   LIMIT_EXCEEDED: { status: 400, defaultMessage: 'Request exceeds server limits' },
   UNAUTHORIZED: { status: 401, defaultMessage: 'Authentication required' },
   READ_ONLY_VIEW: { status: 403, defaultMessage: 'Views are read-only' },
@@ -25,11 +28,7 @@ export class AppError extends Error {
   public readonly status: number;
   public readonly details?: Record<string, unknown>;
 
-  constructor(
-    code: ErrorCode,
-    message?: string,
-    details?: Record<string, unknown>,
-  ) {
+  constructor(code: ErrorCode, message?: string, details?: Record<string, unknown>) {
     const entry = ERROR_CATALOG[code];
     super(message ?? entry.defaultMessage);
     this.name = 'AppError';
@@ -119,11 +118,7 @@ export function mapDatabaseError(
     }
   }
 
-  return new AppError(
-    'INTERNAL_ERROR',
-    'Unexpected database error',
-    contextDetails,
-  );
+  return new AppError('INTERNAL_ERROR', 'Unexpected database error', contextDetails);
 }
 
 function isPostgresDatabaseError(err: unknown): err is PostgresErrorLike {

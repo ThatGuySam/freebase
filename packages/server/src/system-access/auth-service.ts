@@ -50,10 +50,7 @@ export interface AuthService {
   refresh(refreshToken: string): Promise<RefreshResult>;
   logout(refreshToken: string): Promise<{ success: true }>;
   requestPasswordReset(email: string): Promise<{ success: true }>;
-  confirmPasswordReset(
-    token: string,
-    newPassword: string,
-  ): Promise<{ success: true }>;
+  confirmPasswordReset(token: string, newPassword: string): Promise<{ success: true }>;
 }
 
 interface PasswordLookupRow {
@@ -93,9 +90,7 @@ export class PasswordSignInProvider implements SignInProvider {
     this.schemaName = schemaName;
   }
 
-  public async authenticate(
-    credentials: Record<string, unknown>,
-  ): Promise<VerifiedUser> {
+  public async authenticate(credentials: Record<string, unknown>): Promise<VerifiedUser> {
     const rawEmail = credentials.email;
     const rawPassword = credentials.password;
 
@@ -361,10 +356,7 @@ export function createAuthService(
 
       const separator = config.passwordResetUrlBase.includes('?') ? '&' : '?';
       const resetLink = `${config.passwordResetUrlBase}${separator}token=${encodeURIComponent(rawToken)}`;
-      const ttlMinutes = Math.max(
-        1,
-        Math.round(config.passwordResetTtlSeconds / 60),
-      );
+      const ttlMinutes = Math.max(1, Math.round(config.passwordResetTtlSeconds / 60));
 
       await mailer.send({
         to: user.email,
@@ -380,16 +372,10 @@ export function createAuthService(
       newPassword: string,
     ): Promise<{ success: true }> {
       if (typeof token !== 'string' || token.trim().length === 0) {
-        throw new AppError(
-          'BAD_REQUEST',
-          'Invalid or expired password reset token',
-        );
+        throw new AppError('BAD_REQUEST', 'Invalid or expired password reset token');
       }
 
-      if (
-        typeof newPassword !== 'string' ||
-        newPassword.length < MIN_PASSWORD_LENGTH
-      ) {
+      if (typeof newPassword !== 'string' || newPassword.length < MIN_PASSWORD_LENGTH) {
         throw new AppError(
           'VALIDATION_ERROR',
           `Password must be at least ${MIN_PASSWORD_LENGTH} characters long`,
@@ -414,10 +400,7 @@ export function createAuthService(
 
         const resetRow = claimed.rows[0];
         if (!resetRow) {
-          throw new AppError(
-            'BAD_REQUEST',
-            'Invalid or expired password reset token',
-          );
+          throw new AppError('BAD_REQUEST', 'Invalid or expired password reset token');
         }
 
         await sql`

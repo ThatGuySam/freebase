@@ -10,11 +10,7 @@ export {
 
 export { hashPassword, verifyPassword } from './password-hash.js';
 
-export {
-  signAccessToken,
-  verifyAccessToken,
-  type VerifiedAccessToken,
-} from './jwt.js';
+export { signAccessToken, verifyAccessToken, type VerifiedAccessToken } from './jwt.js';
 
 export {
   createDatabasePolicyProvider,

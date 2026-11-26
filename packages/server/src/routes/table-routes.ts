@@ -42,7 +42,11 @@ export function createDynamicTableHandlers(deps: TableRouteDependencies): TableH
   };
 
   return {
-    async listOrAggregate(req: Request, res: Response, table: TableSchema): Promise<void> {
+    async listOrAggregate(
+      req: Request,
+      res: Response,
+      table: TableSchema,
+    ): Promise<void> {
       const accessDecision = await deps.accessGate.authorizeTableAction(
         req.actor,
         table.name,
@@ -308,7 +312,10 @@ function readOptionalIntQuery(raw: unknown, paramName: string): number | undefin
     return undefined;
   }
   if (!/^-?\d+$/.test(str.trim())) {
-    throw new AppError('BAD_REQUEST', `Query parameter "${paramName}" must be an integer`);
+    throw new AppError(
+      'BAD_REQUEST',
+      `Query parameter "${paramName}" must be an integer`,
+    );
   }
   return Number.parseInt(str, 10);
 }

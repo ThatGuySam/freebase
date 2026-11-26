@@ -57,11 +57,7 @@ export async function verifyPassword(
     return false;
   }
 
-  const actualKey = await deriveScryptKey(
-    plainText,
-    salt,
-    expectedKey.length,
-  );
+  const actualKey = await deriveScryptKey(plainText, salt, expectedKey.length);
 
   if (actualKey.length !== expectedKey.length) {
     return false;

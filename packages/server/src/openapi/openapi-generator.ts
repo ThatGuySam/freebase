@@ -22,18 +22,13 @@ export function generateOpenApiDocument(
   const paths: Record<string, unknown> = buildPlatformPaths();
 
   const exposedTables = Array.from(schemaRegistry.tables.values())
-    .filter(
-      (table) => !table.isInternal && !INTERNAL_SYSTEM_TABLES.has(table.name),
-    )
+    .filter((table) => !table.isInternal && !INTERNAL_SYSTEM_TABLES.has(table.name))
     .sort((a, b) => a.routePath.localeCompare(b.routePath));
 
   const usedNames = new Set<string>(Object.keys(schemas));
 
   for (const table of exposedTables) {
-    const baseName = allocateUniqueBaseName(
-      toPascalCase(table.name),
-      usedNames,
-    );
+    const baseName = allocateUniqueBaseName(toPascalCase(table.name), usedNames);
     const rowSchemaName = `${baseName}Row`;
     const writeSchemaName = `${baseName}WriteInput`;
 
@@ -111,9 +106,7 @@ function buildTableRowSchema(table: TableSchema): Record<string, unknown> {
   };
 }
 
-function buildTableWriteInputSchema(
-  table: TableSchema,
-): Record<string, unknown> {
+function buildTableWriteInputSchema(table: TableSchema): Record<string, unknown> {
   const properties: Record<string, unknown> = {};
 
   for (const [colName, colSchema] of table.columns.entries()) {
@@ -161,11 +154,7 @@ function inferColumnFormat(column: ColumnSchema): string | undefined {
   const udt = column.udtName.toLowerCase();
   const dt = column.dataType.toLowerCase();
 
-  if (
-    udt === 'timestamptz' ||
-    udt === 'timestamp' ||
-    dt.startsWith('timestamp')
-  ) {
+  if (udt === 'timestamptz' || udt === 'timestamp' || dt.startsWith('timestamp')) {
     return 'date-time';
   }
 
@@ -335,8 +324,7 @@ function buildSingleRecordPathItem(
           name: 'fields',
           in: 'query',
           required: false,
-          description:
-            'Comma-separated list of fields and nested relation paths',
+          description: 'Comma-separated list of fields and nested relation paths',
           schema: { type: 'string' },
         },
         {
@@ -443,8 +431,7 @@ function buildCollectionQueryParameters(): Array<Record<string, unknown>> {
       name: 'deep',
       in: 'query',
       required: false,
-      description:
-        'JSON-encoded per-relation query options (_filter, _sort, _limit)',
+      description: 'JSON-encoded per-relation query options (_filter, _sort, _limit)',
       schema: { type: 'string' },
     },
     {
@@ -458,8 +445,7 @@ function buildCollectionQueryParameters(): Array<Record<string, unknown>> {
       name: 'aggregate',
       in: 'query',
       required: false,
-      description:
-        'JSON-encoded aggregate specification (count, sum, avg, min, max)',
+      description: 'JSON-encoded aggregate specification (count, sum, avg, min, max)',
       schema: { type: 'string' },
     },
     {
@@ -845,9 +831,7 @@ function errorResponseRef(description: string): Record<string, unknown> {
 }
 
 function toPascalCase(identifier: string): string {
-  const parts = identifier
-    .split(/[^a-zA-Z0-9]+/)
-    .filter((segment) => segment.length > 0);
+  const parts = identifier.split(/[^a-zA-Z0-9]+/).filter((segment) => segment.length > 0);
 
   if (parts.length === 0) {
     return 'Table';
@@ -864,10 +848,7 @@ function allocateUniqueBaseName(
   candidate: string,
   usedNames: ReadonlySet<string>,
 ): string {
-  if (
-    !usedNames.has(`${candidate}Row`) &&
-    !usedNames.has(`${candidate}WriteInput`)
-  ) {
+  if (!usedNames.has(`${candidate}Row`) && !usedNames.has(`${candidate}WriteInput`)) {
     return candidate;
   }
 

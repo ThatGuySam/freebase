@@ -18,11 +18,9 @@ const SYSTEM_PREFIX = 'system_';
 
 export function assertUserCreatableTableName(name: string): void {
   if (name.toLowerCase().startsWith(SYSTEM_PREFIX)) {
-    throw new AppError(
-      'RESERVED_TABLE',
-      'Cannot create or modify system_ tables',
-      { table: name },
-    );
+    throw new AppError('RESERVED_TABLE', 'Cannot create or modify system_ tables', {
+      table: name,
+    });
   }
 }
 
@@ -238,8 +236,7 @@ export async function introspectSchema(
     const isView = row.relkind === 'v';
     const routeSlug = isSystem ? name.slice(SYSTEM_PREFIX.length) : name;
     const routePath = isSystem ? `/system/${routeSlug}` : `/${routeSlug}`;
-    const columns =
-      columnsByTable.get(name) ?? new Map<string, ColumnSchema>();
+    const columns = columnsByTable.get(name) ?? new Map<string, ColumnSchema>();
     const relations = new Map<string, RelationSchema>();
 
     const tableSchema: TableSchema = {
@@ -358,8 +355,7 @@ export async function introspectSchema(
     }
 
     const preferred = getPreferredM2OName(fk.sourceColumn, fk.targetTable);
-    const preferredCount =
-      m2oPreferredCounts.get(fk.sourceTable)?.get(preferred) ?? 0;
+    const preferredCount = m2oPreferredCounts.get(fk.sourceTable)?.get(preferred) ?? 0;
 
     const relationName = allocateRelationName(sourceEntry, [
       ...(preferredCount === 1 ? [preferred] : []),
@@ -389,10 +385,7 @@ export async function introspectSchema(
   const childToParentFkCounts = new Map<string, number>();
   for (const fk of routableSingleColumnFks) {
     const pairKey = `${fk.sourceTable}->${fk.targetTable}`;
-    childToParentFkCounts.set(
-      pairKey,
-      (childToParentFkCounts.get(pairKey) ?? 0) + 1,
-    );
+    childToParentFkCounts.set(pairKey, (childToParentFkCounts.get(pairKey) ?? 0) + 1);
   }
 
   for (const fk of routableSingleColumnFks) {

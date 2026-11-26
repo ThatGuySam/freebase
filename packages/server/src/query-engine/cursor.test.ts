@@ -115,10 +115,7 @@ function createCompileOnlyDb(): Kysely<DynamicDatabase> {
   });
 }
 
-function makeCol(
-  name: string,
-  overrides: Partial<ColumnSchema> = {},
-): ColumnSchema {
+function makeCol(name: string, overrides: Partial<ColumnSchema> = {}): ColumnSchema {
   return {
     name,
     dataType: 'text',
@@ -496,17 +493,14 @@ describe('Cursor & Sort Helpers', () => {
     ]);
 
     // Preserves explicit descending PK direction when user already sorted by -id
-    const explicitDescPk = normalizeSortWithTiebreaker(
-      parseSortInput('-id'),
-      ['id'],
-    );
+    const explicitDescPk = normalizeSortWithTiebreaker(parseSortInput('-id'), ['id']);
     expect(explicitDescPk).toEqual([{ field: 'id', direction: 'desc' }]);
 
     // Appends remaining composite PK columns in order
-    const composite = normalizeSortWithTiebreaker(
-      parseSortInput('-tag_id'),
-      ['post_id', 'tag_id'],
-    );
+    const composite = normalizeSortWithTiebreaker(parseSortInput('-tag_id'), [
+      'post_id',
+      'tag_id',
+    ]);
     expect(composite).toEqual([
       { field: 'tag_id', direction: 'desc' },
       { field: 'post_id', direction: 'asc' },
@@ -537,8 +531,7 @@ describe('Cursor & Sort Helpers', () => {
 
     // Tampered signature
     const [pB64, sB64] = token.split('.');
-    const flippedSig =
-      (sB64![0] === 'A' ? 'B' : 'A') + sB64!.slice(1);
+    const flippedSig = (sB64![0] === 'A' ? 'B' : 'A') + sB64!.slice(1);
     expect(() =>
       decodeCursor(`${pB64}.${flippedSig}`, 'posts', sort, TEST_SECRET),
     ).toThrowError(AppError);
@@ -568,9 +561,9 @@ describe('Cursor & Sort Helpers', () => {
     ).toThrow(/Invalid, tampered, or mismatched pagination cursor/);
 
     // Wrong table
-    expect(() =>
-      decodeCursor(token, 'users', sort, TEST_SECRET),
-    ).toThrow(/Invalid, tampered, or mismatched pagination cursor/);
+    expect(() => decodeCursor(token, 'users', sort, TEST_SECRET)).toThrow(
+      /Invalid, tampered, or mismatched pagination cursor/,
+    );
 
     // Mismatched sort order
     expect(() =>
@@ -586,15 +579,13 @@ describe('Cursor & Sort Helpers', () => {
     ).toThrow(/Invalid, tampered, or mismatched pagination cursor/);
 
     // Wrong secret
-    expect(() =>
-      decodeCursor(token, 'posts', sort, 'wrong-secret'),
-    ).toThrow(/Invalid, tampered, or mismatched pagination cursor/);
+    expect(() => decodeCursor(token, 'posts', sort, 'wrong-secret')).toThrow(
+      /Invalid, tampered, or mismatched pagination cursor/,
+    );
 
     // Malformed strings
     for (const bad of ['', 'no-dot', 'a.b.c', '!.@']) {
-      expect(() => decodeCursor(bad, 'posts', sort, TEST_SECRET)).toThrow(
-        AppError,
-      );
+      expect(() => decodeCursor(bad, 'posts', sort, TEST_SECRET)).toThrow(AppError);
     }
   });
 
@@ -709,18 +700,8 @@ describe('Cursor & Sort Helpers', () => {
           let matchingRows = expectedSorted;
 
           if (cursorToken !== null) {
-            const decoded = decodeCursor(
-              cursorToken,
-              table.name,
-              sort,
-              TEST_SECRET,
-            );
-            const whereExpr = buildCursorWhereExpression(
-              't',
-              table,
-              sort,
-              decoded.vals,
-            );
+            const decoded = decodeCursor(cursorToken, table.name, sort, TEST_SECRET);
+            const whereExpr = buildCursorWhereExpression('t', table, sort, decoded.vals);
             const compiled = sql`${whereExpr}`.compile(db);
 
             matchingRows = expectedSorted.filter((row) =>
@@ -846,9 +827,7 @@ describe('Filter Compiler & Query Executor', () => {
     expect(compiledClient.sql).toContain(`ESCAPE '\\'`);
     expect(compiledClient.sql).toContain(`EXISTS (SELECT 1 FROM "public"."users"`);
     expect(compiledClient.sql).toContain(`"is_active" = `);
-    expect(compiledClient.sql).toContain(
-      `EXISTS (SELECT 1 FROM "public"."post_tags"`,
-    );
+    expect(compiledClient.sql).toContain(`EXISTS (SELECT 1 FROM "public"."post_tags"`);
     expect(compiledClient.parameters).toEqual([
       '%100\\%\\_real\\\\test%',
       5,
@@ -861,10 +840,10 @@ describe('Filter Compiler & Query Executor', () => {
 
   it('chunks wide tables (65 columns) across jsonb_build_object || concatenation to avoid Postgres 100-arg limit', () => {
     const db = createCompileOnlyDb();
-    const entries = Array.from({ length: 65 }, (_, idx) => [
-      `col_${idx}`,
-      sql`${sql.id('t', `col_${idx}`)}`,
-    ] as const);
+    const entries = Array.from(
+      { length: 65 },
+      (_, idx) => [`col_${idx}`, sql`${sql.id('t', `col_${idx}`)}`] as const,
+    );
 
     const wideJson = buildJsonObjectSql(entries).compile(db);
     expect(wideJson.sql).toContain(' || ');
@@ -978,9 +957,7 @@ describe('Filter Compiler & Query Executor', () => {
     });
 
     expect(aggMock.queries).toHaveLength(1);
-    expect(aggMock.queries[0]!.sql).toContain(
-      `LEFT JOIN "public"."users" AS "__grp_1"`,
-    );
+    expect(aggMock.queries[0]!.sql).toContain(`LEFT JOIN "public"."users" AS "__grp_1"`);
     expect(aggRes.data).toEqual([
       {
         'author.country': 'UK',
@@ -1008,18 +985,14 @@ describe('Filter Compiler & Query Executor', () => {
       ],
     })!;
 
-    const compiledEdge = sql`${await compileFilterToSql(
-      edgeFilterAst,
-      postsTable,
-      {
-        schemaRegistry: registry,
-        accessGate,
-        actor: ADMIN_ACTOR,
-        alias: 'p',
-        enforceFieldVisibility: true,
-        now: fixedNow,
-      },
-    )}`.compile(compileDb);
+    const compiledEdge = sql`${await compileFilterToSql(edgeFilterAst, postsTable, {
+      schemaRegistry: registry,
+      accessGate,
+      actor: ADMIN_ACTOR,
+      alias: 'p',
+      enforceFieldVisibility: true,
+      now: fixedNow,
+    })}`.compile(compileDb);
 
     expect(compiledEdge.sql).toBe(
       `(false AND true AND "p"."author_id" IS NULL AND "p"."name" IS NOT NULL AND "p"."score" IS NOT NULL AND "p"."name" IS NULL AND "p"."created_at" <= $1)`,
