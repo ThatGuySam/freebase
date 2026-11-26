@@ -104,6 +104,9 @@ Query params:
 
 - `fields` — columns and linked paths, e.g. `id,title,author.name,comments.body` or `*` (all allowed columns on the current table).
 - `filter` — JSON filter, e.g. `{"_and":[{"published":{"_equals":true}},{"author":{"name":{"_containsInsensitive":"ada"}}}]}`.
+  - Logical: `_and`, `_or`, `_not`
+  - Operators: `_equals`, `_notEquals`, `_lessThan`, `_lessThanOrEquals`, `_greaterThan`, `_greaterThanOrEquals`, `_in`, `_notIn`, `_isNull`, `_isNotNull`, `_contains`, `_notContains`, `_containsInsensitive`, `_startsWith`, `_endsWith`
+  - Server values: `$CURRENT_USER`, `$NOW`
 - `sort` — comma-separated columns, `-` for descending, e.g. `-created_at,id`.
 - `limit` — rows per page (`0..MAX_PAGE_LIMIT`, default `DEFAULT_PAGE_LIMIT`).
 - `offset` — rows to skip (can't combine with `after`).

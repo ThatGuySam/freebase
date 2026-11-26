@@ -4,13 +4,13 @@
 
 ### Final Production Cleanup
 
-- **Caller-scoped OpenAPI docs:** Filtered `GET /system/openapi.json` to each caller's permissions so callers only see tables, actions, and fields they are allowed to use.
-- **Server-hashed `password` on `/system/users`:** Added a write-only `password` field (`8–256` bytes) when creating or updating users — hashed on the server, never returned on reads, and logs out active sessions when a password changes or an account is suspended.
-- **Filter-based deletes:** Added `DELETE /:table?filter=...` and `filter` support on `POST /system/batch` delete steps (including `$ref` step values) so callers can safely remove matching rows and join-table links.
-- **Closed multi-policy permission leaks:** Enforced per-rule field masking across write responses, filters, sorts, cursor bookmarks, and summaries, and required before-save and after-save rules to match under the same policy rule on updates.
-- **Protected platform tables from wildcards:** Blocked `table: "*"` policies from granting access to `system_*` tables unless named explicitly.
-- **Hardened auth, secrets & cursors:** Capped password size before hashing to prevent CPU spikes, rejected `.env.example` placeholder secrets and short secrets in production, kept reset links out of memory outside dev log mode, and guarded cursor bookmarks on keyless views and hidden primary keys.
-- **Test & CI coverage:** Expanded real-Postgres and unit suite to **121 passing tests**, added `LICENSE` to the Docker image, and added formatting + Docker build checks to CI.
+- **Caller-scoped API docs:** Filtered live OpenAPI docs to each caller's permissions so people and tools only see tables, actions, and fields they are allowed to use.
+- **Plain passwords when managing users:** Admins and CLI tools can pass a plain password when creating or updating users — the server hashes it, strips it from every response, and logs out active sessions when a password changes or an account is suspended.
+- **Filter-based deletes:** Added filtered deletes on table routes and inside batch writes so callers can safely remove matching rows and join-table links.
+- **Closed multi-policy permission leaks:** Enforced per-rule field masking across write responses, filters, sorting, cursor bookmarks, and summaries, and required before-save and after-save rules to pass under the same policy rule on updates.
+- **Protected platform tables from wildcards:** Blocked wildcard table policies from opening platform user/role/policy tables unless an admin names them directly.
+- **Hardened login, secrets, and cursors:** Capped password size before hashing to prevent CPU spikes, blocked example placeholder secrets and short secrets in production, kept reset links out of memory outside dev log mode, and guarded cursor bookmarks on keyless views and hidden IDs.
+- **Test & CI coverage:** Expanded the automated suite to **121 passing tests**, added `LICENSE` to the Docker image, and added formatting and Docker build checks to CI.
 
 ### Plain-English Docs & Specs
 
@@ -18,30 +18,30 @@
 
 ### Filter Operator Naming
 
-- Switched all filter operators to clear, full-word camelCase names (`_equals`, `_notEquals`, `_lessThan`, `_lessThanOrEquals`, `_greaterThan`, `_greaterThanOrEquals`, `_in`, `_notIn`, `_isNull`, `_isNotNull`, `_contains`, `_notContains`, `_containsInsensitive`, `_startsWith`, `_endsWith`) across the filter parser, server, live OpenAPI docs, policies, and specs.
+- Switched all filter operators to full-word camelCase names (like `_equals`, `_notEquals`, and `_lessThanOrEquals`) instead of cryptic abbreviations across the parser, server, policies, tests, and specs.
 
 ### Security & Production Hardening
 
-- **No pool deadlocks under load:** Shared the active database transaction across access checks and nested queries so heavy traffic never starves the connection pool.
-- **Strict secret stripping:** Blocked `password_hash` and write-only secrets from ever appearing in reads, linked records, filters, sorts, summaries, write responses, post-write hooks, or OpenAPI schemas.
+- **No pool deadlocks under load:** Shared one database transaction across access checks and nested queries per request so heavy traffic never starves the connection pool.
+- **Strict secret stripping:** Blocked password hashes and write-only secrets from ever appearing in reads, linked records, filters, sorts, summaries, write responses, post-write hooks, or API docs.
 - **Tighter field and join-table permissions:** Scoped field access strictly to the rows each policy rule matches — on both reads and writes — and enforced read rules on join tables in many-to-many queries.
-- **Safer edge cases:** Anonymous requests fail closed on `$CURRENT_USER` filters; malformed IDs return `404` instead of leaking column types; production startup rejects weak default secrets (`JWT_SECRET`, `CURSOR_SECRET`); added safety caps on filter depth and `_in` list size; enforced case-insensitive unique user emails; auto-loaded `.env` on CLI startup.
+- **Safer edge cases:** Anonymous calls fail closed on current-user filters; malformed IDs return `404` instead of leaking column types; production startup rejects default signing secrets; added safety caps on filter depth and list size; enforced case-insensitive unique user emails; auto-loaded `.env` on startup.
 - **Test coverage:** Expanded real-Postgres test suite to **100 passing tests** across 9 test suites.
 
 ### V1 Core Backend Complete
 
-- **Server foundation:** Built request pipeline (CORS → sign-in → request log → access check → query/write → clean error JSON), `/system/health`, friendly database constraint errors (`409` duplicate, `422` invalid data, `504` timeout), and post-write hooks for future features.
-- **Database & live schema discovery:** Connected to Postgres 14+ with SSL, startup retries, pooler-safe request timeouts, string-formatted 64-bit IDs, automatic table/view/key/relation discovery, missing foreign-key index warnings, and live reload via `POST /system/schema/refresh`.
+- **Server foundation:** Built the request pipeline (CORS → sign-in → request log → access check → query or write → clean error JSON), database health check, clear constraint errors (`409` duplicate, `422` invalid data, `504` timeout), and post-write hooks for future features.
+- **Database & live schema discovery:** Connected to Postgres 14+ with SSL, startup retries, pooler-safe request timeouts, string-formatted 64-bit IDs, automatic table/view/key/relation discovery, missing foreign-key index warnings, and zero-restart schema reload.
 - **Instant REST API:**
-  - Dynamic CRUD routes at `/:table` and `/system/:table` (views read-only; internal tables hidden).
-  - Parameterized JSON filtering across columns, linked tables, and server values (`$CURRENT_USER`, `$NOW`).
+  - Dynamic CRUD routes for user tables and exposed platform tables (views read-only; internal tables hidden).
+  - Parameterized JSON filtering across columns, linked tables, and current user or time values.
   - Single-query related reads (parent, child, and join tables) with per-link sort, filter, and limit — tested on wide 60+ column tables.
-  - `offset`/`limit` paging, optional `meta=total_count`, and tamper-proof `after=` bookmarks for fast deep paging.
-  - Math summaries (`count`, `sum`, `avg`, `min`, `max` + `groupBy`), all-or-nothing `POST /system/batch` writes with `$ref` step references, and live OpenAPI 3.1 docs at `GET /system/openapi.json`.
+  - Offset paging, optional total counts, and tamper-proof signed bookmarks for fast deep paging.
+  - Grouped math summaries, all-or-nothing batch writes with step-to-step ID references, and live OpenAPI 3.1 docs.
 - **Access control, sign-in & Docker:**
-  - `system_*` tables for users, roles, and policies, plus automatic first-admin creation from `ADMIN_EMAIL` / `ADMIN_PASSWORD`.
+  - Platform tables for users, roles, and policies, plus automatic first-admin setup on initial boot.
   - Live per-request allow-only permissions (field allowlists, row filters, after-save checks with rollback, and `404` privacy on unauthorized rows).
-  - Email + password login, 15-minute access tokens, revocable DB refresh sessions, password reset emails (`smtp`, `webhook`, `log`), and multi-stage Alpine `Dockerfile`.
+  - Email and password login, 15-minute access tokens, revocable refresh sessions, password reset emails, and multi-stage Alpine `Dockerfile`.
 
 ## 2026-11-25
 

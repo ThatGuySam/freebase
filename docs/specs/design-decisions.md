@@ -6,8 +6,8 @@
 
 Open-source backend in a box: point it at an existing Postgres 14+ database, get a working backend right away.
 
-- **Apache-2.0 (`LICENSE`).** Working name `Backend-in-a-Box` (`@baas/*` until public rename).
-- **Nothing to set up on your database.** One `DATABASE_URL`. Reads live tables, views, keys, and links on boot.
+- **Apache-2.0 (`LICENSE`).** Working name `Backend-in-a-Box` until public rename.
+- **Nothing to set up on your database.** One connection URL. Reads live tables, views, keys, and links on boot.
 - **Config is data, not code.** Permissions, roles, and settings live in `system_` tables — edit them live over HTTP or UI.
 - **AI-first.** People, scripts, and AI agents share the same routes and permission rules.
 - **Spreadsheet-style admin UI** (planned).
@@ -17,7 +17,7 @@ Open-source backend in a box: point it at an existing Postgres 14+ database, get
 One Node + TypeScript server in front of one Postgres 14+ database. No Redis or sidecar services.
 
 ```text
-Caller → HTTP (Express) → Sign-In → Access Check → Query / Write (Kysely) → Postgres (`pg`)
+Caller → HTTP → Sign-In → Access Check → Query or Write → Postgres
 ```
 
 Realtime, workflows, and file storage plug into the same server later via post-write hooks.
@@ -30,11 +30,11 @@ Realtime, workflows, and file storage plug into the same server later via post-w
 2. **Allow-only permissions.** Denied unless granted. Adding a role or direct policy only opens access — no competing "deny" rules.
 3. **"Not allowed" looks just like "not found" (`404`).** Callers can't probe IDs to check if private rows exist.
 4. **Live policy lookup per request.** Revoking a role, policy, or session takes effect on the very next call.
-5. **One JSON filter format everywhere.** API queries, permission rules, the admin grid, and AI tools all use the same operators (`_and`, `_or`, `_equals`, …). Server variables (`$CURRENT_USER`, `$NOW`) are bound as SQL parameters — never pasted into SQL strings.
+5. **One JSON filter format everywhere.** API queries, permission rules, the admin grid, and AI tools all speak the same full-word filter language. Current-user and current-time placeholders are bound as SQL parameters — never pasted into SQL strings.
 6. **Related reads in one SQL query.** Avoids N+1 query storms and keeps exact sort and row limits at every nesting level.
 7. **Signed bookmarks with a leading-column hint.** Keeps deep pages fast (~2.5 ms vs ~149 ms on 200k rows) and rejects tampered cursors.
 8. **One write path for single and batch writes.** Same column and policy checks everywhere; batches commit all-or-nothing.
-9. **Short access tokens + DB refresh sessions.** 15-minute signed tokens avoid session lookups on every call, while deleting the `system_sessions` row logs a user out immediately.
+9. **Short access tokens + DB refresh sessions.** 15-minute signed tokens avoid session lookups on every call, while deleting the session row logs a user out immediately.
 10. **Pooler-safe timeouts and string IDs.** Timeouts stay scoped to the current request, and 64-bit IDs come back as strings so JS clients don't round them.
 
 ---
@@ -43,7 +43,7 @@ Realtime, workflows, and file storage plug into the same server later via post-w
 
 - **User tables at root:** `posts` → `/posts`, `/posts/:id`
 - **Exposed `system_` tables under `/system` (prefix stripped, underscores kept):** `system_user_roles` → `/system/user_roles`
-- **Internal `system_` tables never routed:** `system_sessions`, `system_password_resets`, `system_jobs`
+- **Internal `system_` tables never routed:** sessions, password resets, and background jobs stay hidden
 - **User routes can't create or alter `system_` tables.**
 
 | Table or Action     | HTTP Route                                                          |
@@ -65,7 +65,7 @@ Realtime, workflows, and file storage plug into the same server later via post-w
 
 ## Current Implementation (✅ Built — V1)
 
-Full wire details in [`rest-api-and-foundation.md`](rest-api-and-foundation.md) and [`access-and-platform.md`](access-and-platform.md).
+Full wire details live in [`rest-api-and-foundation.md`](rest-api-and-foundation.md) and [`access-and-platform.md`](access-and-platform.md).
 
 ### Foundation & Database
 
@@ -76,19 +76,19 @@ Full wire details in [`rest-api-and-foundation.md`](rest-api-and-foundation.md) 
 
 ### Instant REST API
 
-- **CRUD:** Every table gets list, read, create, update, and delete by ID or `filter` (including two-key join tables); views stay read-only; unknown fields rejected (`400`); writes return the saved row.
+- **CRUD:** Every table gets list, read, create, update, and delete by ID or filter (including two-key join tables); views stay read-only; unknown fields rejected (`400`); writes return the saved row.
 - **Relations:** Parent, child, and join-table links fetched in one SQL query with per-link sort, filter, and limit.
-- **Filtering & sorting:** Full-word camelCase operators (`_equals`, `_notEquals`, `_greaterThan`, `_containsInsensitive`, `_in`, …), nested filters across links, field selection, multi-column sort.
-- **Paging & summaries:** `offset` + `limit`, signed `after=` bookmarks, optional `meta=total_count`, and `count` / `sum` / `avg` / `min` / `max` with `groupBy`.
-- **Limits:** Caps on page size (`100` default, `1000` max), nesting depth (`5`), fields per call (`100`), filter depth, and `_in` list size.
-- **Batching, docs & reload:** `POST /system/batch` (`$ref` step outputs and filter deletes), caller-scoped `GET /system/openapi.json` (filtered to the caller's permissions), and `POST /system/schema/refresh`.
+- **Filtering & sorting:** Full-word camelCase operators, nested filters across links, field picking, and multi-column sorting.
+- **Paging & summaries:** Offset paging, signed bookmarks for deep pages, optional total counts, and grouped math summaries.
+- **Limits:** Configurable caps on page size, nesting depth, fields per call, filter depth, and list size.
+- **Batching, docs & reload:** All-or-nothing batch writes (with step-to-step ID references and filtered deletes), caller-scoped OpenAPI docs, and zero-restart schema reload.
 
 ### Access & Platform
 
-- **Policies in `system_*` tables:** Field allowlists, row filters, after-save checks with rollback, and write-only secret stripping.
-- **First admin:** Bootstrapped from `ADMIN_EMAIL` and `ADMIN_PASSWORD`.
-- **Sign-in & reset:** Server-hashed write-only `password` field on `/system/users`, email + password login, 15-minute access tokens, rotating DB refresh sessions, instant logout, emailed reset links (magic links deferred to later).
-- **Deploy:** Env-var CORS and email (`smtp`, `webhook`, `log`), non-root Alpine `Dockerfile` with `/system/health` check.
+- **Policies in Postgres:** Field allowlists, row filters, after-save checks with rollback, and write-only secret stripping.
+- **First admin:** Created automatically on first boot when configured.
+- **Sign-in & reset:** Server-hashed passwords when creating or updating users, email + password login, 15-minute access tokens, rotating refresh sessions, instant logout, and emailed reset links (magic links deferred to later).
+- **Deploy:** Env-var CORS and email delivery (SMTP, webhook, or console log), plus a non-root Alpine `Dockerfile` with a built-in health check.
 
 ---
 
@@ -97,5 +97,5 @@ Full wire details in [`rest-api-and-foundation.md`](rest-api-and-foundation.md) 
 Public V1 launch checklist lives in [`TODO.md`](../../TODO.md). After that:
 
 - **API & data:** Many-to-any links; nested writes compiled to batches; materialized views, partitions, scheduled refresh, read replicas, extra schemas.
-- **Access & ops:** Long-lived API tokens; magic links, Google, GitHub, Clerk, SSO; expiring grants & approvals; `system_fields` UI metadata; git config export; `system_` upgrade migrations; rate limiting; optional Valkey cache.
-- **Built on top:** AI / MCP server (`/system/mcp`) running as an `"ai"` user; spreadsheet Admin UI + schema map; policy-filtered Realtime (WebSockets/SSE); Postgres-backed Workflows (`system_jobs`, no Redis); S3 / local File Storage (`system_files`).
+- **Access & ops:** Long-lived API tokens; magic links, Google, GitHub, Clerk, SSO; expiring grants & approvals; column display/validation settings; git config export; platform table upgrade migrations; rate limiting; optional Valkey cache.
+- **Built on top:** AI / MCP server running under normal user policies; spreadsheet Admin UI + schema map; policy-filtered Realtime (WebSockets/SSE); Postgres-backed Workflows (no Redis); S3 / local File Storage.

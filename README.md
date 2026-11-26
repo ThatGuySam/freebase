@@ -7,13 +7,13 @@ No setup on your database. No code generation. Permissions and settings live as 
 ## What You Can Do
 
 - **Read and write any table right away:** Instant CRUD over HTTP. Views stay read-only.
-- **Fetch related data in one trip:** Parent, child, and join-table records in one request and one SQL query.
-- **Filter, sort, and summarize:** One plain JSON filter format (`_and`, `_or`, `_equals`, `_containsInsensitive`, …) across columns, linked tables, and server values (`$CURRENT_USER`, `$NOW`). Built-in `count`, `sum`, `avg`, `min`, `max`, and `groupBy`.
-- **Page any table size:** `limit`/`offset` for small lists; signed `after` bookmarks for fast, tamper-proof deep pages.
-- **Save multi-step work safely:** `POST /system/batch` runs creates, updates, and deletes all-or-nothing, passing IDs forward between steps.
-- **Lock down rows and fields:** Allow-only rules per table, action, row, and field. Stored in `system_` tables, checked live on every request.
-- **Sign users in:** Email + password login, short access tokens, revocable refresh sessions, and password reset emails.
-- **Stay synced with schema changes:** Live OpenAPI 3.1 docs at `GET /system/openapi.json` and zero-restart reloads at `POST /system/schema/refresh`.
+- **Fetch related data in one trip:** Parent, child, and join-table records come back in one request and one database query.
+- **Filter, sort, and summarize:** One plain JSON filter format across columns, linked tables, and the current user or time — plus built-in counts, totals, averages, and grouped breakdowns.
+- **Page any table size:** Offset paging for small lists, or signed bookmarks for fast, tamper-proof deep pages.
+- **Save multi-step work safely:** Batch creates, updates, and deletes run all-or-nothing, passing new IDs forward between steps.
+- **Lock down rows and fields:** Allow-only rules per table, action, row, and field — stored in Postgres and checked live on every request.
+- **Sign users in:** Email and password login, short access tokens, revocable refresh sessions, and password reset emails.
+- **Stay synced with schema changes:** Live, permission-filtered OpenAPI docs and zero-restart schema reloads when your tables change.
 
 ## How It Works
 
@@ -24,7 +24,7 @@ Client / Admin / AI → HTTP → Sign-in Check → Access Check → Query or Wri
 ```
 
 - **One front door:** Same access check before any query or write.
-- **No existence leaks:** Identical `404` for "not allowed" and "not found".
+- **No existence leaks:** "Not allowed" and "not found" return the same `404`.
 - **Pooler-safe:** No session state — works with PgBouncer and managed poolers out of the box.
 - **One moving part:** Postgres only. No Redis.
 
@@ -101,44 +101,39 @@ curl http://localhost:3000/system/health
 
 ## HTTP Routes
 
-| Route                           | What It Does                                                                        |
-| ------------------------------- | ----------------------------------------------------------------------------------- |
-| `GET /:table`                   | List rows or run aggregates (`fields`, `filter`, `sort`, `limit`, `after`, …)       |
-| `GET /:table/:id`               | Fetch one row by ID                                                                 |
-| `POST /:table`                  | Create a row and return the saved record                                            |
-| `PATCH /:table/:id`             | Update a row by ID and return the saved record                                      |
-| `DELETE /:table/:id`            | Delete a row by ID                                                                  |
-| `POST /system/batch`            | Run multiple creates, updates, and deletes all-or-nothing                           |
-| `POST /system/login`            | Sign in with email + password; returns access and refresh tokens                    |
-| `POST /system/refresh`          | Swap a refresh token for a fresh token pair                                         |
-| `POST /system/logout`           | End a session immediately                                                           |
-| `POST /system/password-reset/*` | Send a reset email (`/request`) or set a new password (`/confirm`)                  |
-| `GET /system/openapi.json`      | Fetch live OpenAPI 3.1 docs for your current tables                                 |
-| `POST /system/schema/refresh`   | Reload table structure and OpenAPI docs after database changes                      |
-| `GET /system/health`            | Verify server and database health                                                   |
-| `/system/:slug`                 | Manage `users`, `roles`, `policies`, `role_policies`, `user_roles`, `user_policies` |
+| Route                           | What It Does                                                            |
+| ------------------------------- | ----------------------------------------------------------------------- |
+| `GET /:table`                   | List, filter, sort, page, or summarize rows                             |
+| `GET /:table/:id`               | Fetch one row by ID                                                     |
+| `POST /:table`                  | Create a row and return the saved record                                |
+| `PATCH /:table/:id`             | Update a row by ID and return the saved record                          |
+| `DELETE /:table/:id`            | Delete a row by ID                                                      |
+| `DELETE /:table?filter=...`     | Delete matching rows (including links in join tables)                   |
+| `POST /system/batch`            | Run multiple creates, updates, and deletes all-or-nothing               |
+| `POST /system/login`            | Sign in with email and password; returns access and refresh tokens      |
+| `POST /system/refresh`          | Swap a refresh token for a fresh token pair                             |
+| `POST /system/logout`           | End a session right away                                                |
+| `POST /system/password-reset/*` | Send a reset email (`/request`) or set a new password (`/confirm`)      |
+| `GET /system/openapi.json`      | Fetch live OpenAPI 3.1 docs scoped to what the caller is allowed to see |
+| `POST /system/schema/refresh`   | Reload table structure and OpenAPI docs after database changes          |
+| `GET /system/health`            | Verify server and database health                                       |
+| `/system/:slug`                 | Manage users, roles, policies, and role/policy assignments              |
 
 ## Settings
 
-Configured via environment variables. Full defaults live in [`.env.example`](.env.example).
-
-- **Database:** `DATABASE_URL` (required), `DATABASE_SCHEMA` (`public`), `DATABASE_SSL`, `DATABASE_POOL_MAX`, `QUERY_TIMEOUT_MS`
-- **Server & Browser Access:** `PORT` (`3000`), `CORS_ORIGINS`, `LOG_REQUESTS`
-- **Auth & Access:** `JWT_SECRET` (required in prod), `CURSOR_SECRET` (required in prod), `ENABLE_SYSTEM_TABLES`, `BOOTSTRAP_OPEN_ACCESS`, `ADMIN_EMAIL`, `ADMIN_PASSWORD`
-- **Safety Limits:** `DEFAULT_PAGE_LIMIT` (`100`), `MAX_PAGE_LIMIT` (`1000`), `MAX_NESTING_DEPTH` (`5`), `MAX_FIELDS_PER_REQUEST` (`100`)
-- **Email:** `EMAIL_TRANSPORT` (`log` | `smtp` | `webhook`), `EMAIL_FROM`, `PASSWORD_RESET_URL_BASE`, `SMTP_*`, `EMAIL_WEBHOOK_URL`
+Everything is configured through environment variables — database URL and pool sizing, port and allowed browser origins, signing secrets, first-boot admin credentials, safety limits, and email delivery. Copy and edit [`.env.example`](.env.example) for the full list and defaults.
 
 ## Deploy with Docker
 
-Build and run the production image (ships with a `/system/health` container check):
+Build and run the production image (includes a built-in `/system/health` container check):
 
 ```bash
 docker build -t backend-in-a-box .
 
 docker run --rm -p 3000:3000 \
   -e DATABASE_URL="postgres://user:pass@host:5432/dbname" \
-  -e JWT_SECRET="replace-with-strong-secret" \
-  -e CURSOR_SECRET="replace-with-strong-secret" \
+  -e JWT_SECRET="replace-with-32-plus-char-secret" \
+  -e CURSOR_SECRET="replace-with-32-plus-char-secret" \
   backend-in-a-box
 ```
 
