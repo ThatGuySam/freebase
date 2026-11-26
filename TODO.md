@@ -9,7 +9,7 @@
 > goal: Name the project publicly, connect the GitHub remote so CI runs on every push, and publish the V1 Docker image.
 
 - [ ] Pick final public project name (currently `Backend-in-a-Box` / `@baas/*`)
-- [ ] Connect GitHub repository remote and verify GitHub Actions CI matrix (Postgres 14 + 17)
+- [x] Connect GitHub repository remote and verify GitHub Actions CI matrix (Postgres 14 + 17)
 - [ ] Publish tagged V1 Docker image to container registry (GHCR / Docker Hub)
       Definition of Done: Public repo is live with green CI on Postgres 14 and 17, and `docker pull` runs the published V1 image cleanly.
 

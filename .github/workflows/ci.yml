@@ -37,9 +37,9 @@ jobs:
           node-version: 20
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: pnpm lint
       - run: pnpm format:check
       - run: pnpm build
+      - run: pnpm lint
       - run: pnpm test
         env:
           TEST_DATABASE_URL: postgres://baas_test:baas_test_password@localhost:5432/baas_test
