@@ -698,9 +698,9 @@ function buildPlatformPaths(): Record<string, unknown> {
             'application/json': {
               schema: {
                 type: 'object',
-                required: ['refreshToken'],
+                required: ['refresh_token'],
                 properties: {
-                  refreshToken: { type: 'string' },
+                  refresh_token: { type: 'string' },
                 },
                 additionalProperties: false,
               },
@@ -733,8 +733,9 @@ function buildPlatformPaths(): Record<string, unknown> {
             'application/json': {
               schema: {
                 type: 'object',
+                required: ['refresh_token'],
                 properties: {
-                  refreshToken: { type: 'string' },
+                  refresh_token: { type: 'string' },
                 },
                 additionalProperties: false,
               },
@@ -800,12 +801,12 @@ function buildPlatformPaths(): Record<string, unknown> {
             'application/json': {
               schema: {
                 type: 'object',
-                required: ['token', 'password'],
+                required: ['token', 'new_password'],
                 properties: {
                   token: { type: 'string' },
-                  password: { type: 'string' },
+                  new_password: { type: 'string' },
                 },
-                additionalProperties: true,
+                additionalProperties: false,
               },
             },
           },

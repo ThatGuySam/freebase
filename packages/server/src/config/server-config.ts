@@ -107,7 +107,7 @@ function parseNonNegativeInt(raw: string | undefined, fallback: number): number 
   if (!Number.isFinite(parsed) || parsed < 0) {
     return fallback;
   }
-  return fallback;
+  return parsed;
 }
 
 function parseBoolean(raw: string | undefined, fallback: boolean): boolean {

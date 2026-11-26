@@ -463,7 +463,11 @@ async function filterReadableFields(
     'read',
   );
 
-  if (readDecision.allowed && readDecision.allowedFields !== '*') {
+  if (!readDecision.allowed) {
+    return {};
+  }
+
+  if (readDecision.allowedFields !== '*') {
     const filtered: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(row)) {
       if (readDecision.allowedFields.has(key)) {
