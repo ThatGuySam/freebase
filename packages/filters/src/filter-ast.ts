@@ -95,10 +95,11 @@ export function parseFilterInput(
     return null;
   }
 
-  let parsed = raw;
+  let parsed: unknown = raw;
   if (typeof raw === 'string') {
     try {
-      parsed = JSON.parse(raw);
+      const parsedJson: unknown = JSON.parse(raw);
+      parsed = parsedJson;
     } catch {
       throw new FilterParseError('Filter must be valid JSON');
     }

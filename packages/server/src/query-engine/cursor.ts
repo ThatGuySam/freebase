@@ -47,7 +47,7 @@ const INVALID_CURSOR_MESSAGE = 'Invalid, tampered, or mismatched pagination curs
  * into a deduplicated array of `SortSpec` items.
  */
 export function parseSortInput(
-  rawSort: string | readonly SortSpec[] | null | undefined,
+  rawSort: string | readonly unknown[] | null | undefined,
 ): SortSpec[] {
   if (!rawSort) {
     return [];
@@ -57,18 +57,22 @@ export function parseSortInput(
     const seen = new Set<string>();
     const normalized: SortSpec[] = [];
     for (const item of rawSort) {
+      if (!isPlainObject(item)) {
+        throw new AppError('BAD_REQUEST', 'Invalid sort specification');
+      }
+      const rawField = item.field;
+      const rawDirection = item.direction;
       if (
-        !item ||
-        typeof item.field !== 'string' ||
-        item.field.trim() === '' ||
-        (item.direction !== 'asc' && item.direction !== 'desc')
+        typeof rawField !== 'string' ||
+        rawField.trim() === '' ||
+        (rawDirection !== 'asc' && rawDirection !== 'desc')
       ) {
         throw new AppError('BAD_REQUEST', 'Invalid sort specification');
       }
-      const field = item.field.trim();
+      const field = rawField.trim();
       if (!seen.has(field)) {
         seen.add(field);
-        normalized.push({ field, direction: item.direction });
+        normalized.push({ field, direction: rawDirection });
       }
     }
     return normalized;
@@ -229,7 +233,8 @@ export function decodeCursor(
   let decoded: unknown;
   try {
     const rawJson = Buffer.from(payloadB64, 'base64url').toString('utf8');
-    decoded = JSON.parse(rawJson);
+    const parsedJson: unknown = JSON.parse(rawJson);
+    decoded = parsedJson;
   } catch {
     throw invalidCursorError();
   }
@@ -245,9 +250,9 @@ export function decodeCursor(
 
   if (
     expectedSort.length === 0 ||
-    !Array.isArray(s) ||
+    !isUnknownArray(s) ||
     s.length !== expectedSort.length ||
-    !Array.isArray(vals) ||
+    !isUnknownArray(vals) ||
     vals.length !== expectedSort.length
   ) {
     throw invalidCursorError();
@@ -259,7 +264,7 @@ export function decodeCursor(
     const entry = s[i];
     if (
       !expected ||
-      !Array.isArray(entry) ||
+      !isUnknownArray(entry) ||
       entry.length !== 2 ||
       entry[0] !== expected.field ||
       entry[1] !== expected.direction
@@ -309,8 +314,11 @@ export function buildCursorWhereExpression(
   const disjuncts: RawBuilder<SqlBool>[] = [];
 
   for (let i = 0; i < sort.length; i += 1) {
-    const spec = sort[i]!;
-    const colSchema = columns[i]!;
+    const spec = sort[i];
+    const colSchema = columns[i];
+    if (!spec || !colSchema) {
+      throw invalidCursorError();
+    }
     const val = normalizedValues[i];
     const strictPredicate = buildStrictAfterPredicate(
       alias,
@@ -325,7 +333,10 @@ export function buildCursorWhereExpression(
 
     const prefixEqualities: RawBuilder<SqlBool>[] = [];
     for (let j = 0; j < i; j += 1) {
-      const prevCol = columns[j]!;
+      const prevCol = columns[j];
+      if (!prevCol) {
+        throw invalidCursorError();
+      }
       const prevVal = normalizedValues[j];
       prefixEqualities.push(buildEqualityPredicate(alias, prevCol, prevVal));
     }
@@ -338,23 +349,30 @@ export function buildCursorWhereExpression(
     }
   }
 
-  if (disjuncts.length === 0) {
+  const firstDisjunct = disjuncts[0];
+  if (!firstDisjunct) {
     return new SafeSqlExpression(sql<SqlBool>`false`);
   }
 
   const tupleOrExpr =
     disjuncts.length === 1
-      ? disjuncts[0]!
+      ? firstDisjunct
       : sql<SqlBool>`(${sql.join(disjuncts, sql` OR `)})`;
 
   if (sort.length === 1) {
     return new SafeSqlExpression(tupleOrExpr);
   }
 
+  const firstCol = columns[0];
+  const firstSort = sort[0];
+  if (!firstCol || !firstSort) {
+    return new SafeSqlExpression(tupleOrExpr);
+  }
+
   const leadingHint = buildLeadingColumnHint(
     alias,
-    columns[0]!,
-    sort[0]!.direction,
+    firstCol,
+    firstSort.direction,
     normalizedValues[0],
   );
 
@@ -447,6 +465,10 @@ function assertValidCursorScalar(value: unknown): void {
 
 function invalidCursorError(): AppError {
   return new AppError('INVALID_CURSOR', INVALID_CURSOR_MESSAGE);
+}
+
+function isUnknownArray(value: unknown): value is unknown[] {
+  return Array.isArray(value);
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {

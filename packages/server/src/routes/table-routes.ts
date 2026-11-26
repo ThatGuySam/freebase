@@ -71,7 +71,7 @@ export function createDynamicTableHandlers(deps: TableRouteDependencies): TableH
             actor: req.actor,
             table,
             accessDecision,
-            aggregate: params.aggregate ?? '{}',
+            aggregate: params.aggregate,
             groupBy: params.groupBy,
             filter: params.filter,
             limit: params.limit,

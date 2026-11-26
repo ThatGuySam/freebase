@@ -175,7 +175,13 @@ export async function createBaasServer(
         const srv = httpServer;
         httpServer = null;
         await new Promise<void>((resolve, reject) => {
-          srv.close((err) => (err ? reject(err) : resolve()));
+          srv.close((err) => {
+            if (err) {
+              reject(err);
+            } else {
+              resolve();
+            }
+          });
         });
       }
 

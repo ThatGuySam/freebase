@@ -93,7 +93,7 @@ async function main(): Promise<void> {
   process.on('SIGTERM', () => void shutdown('SIGTERM'));
 }
 
-main().catch((err) => {
+main().catch((err: unknown) => {
   process.stderr.write(`Fatal startup error: ${String(err)}\n`);
   process.exit(1);
 });

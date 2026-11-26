@@ -135,7 +135,7 @@ export class PasswordSignInProvider implements SignInProvider {
       id: user.id,
       email: user.email,
       kind: user.kind,
-      is_admin: Boolean(user.is_admin),
+      is_admin: user.is_admin,
     };
   }
 }

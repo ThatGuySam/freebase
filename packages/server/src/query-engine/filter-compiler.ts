@@ -87,8 +87,10 @@ export async function compileFilterToSql(
 }
 
 // Compile-time verification against FilterSqlCompiler contract
-const _filterCompilerContractCheck: FilterSqlCompiler = compileFilterToSql;
-void _filterCompilerContractCheck;
+function assertFilterCompilerContract(_fn: FilterSqlCompiler): void {
+  // Intentionally empty — ensures compileFilterToSql satisfies FilterSqlCompiler
+}
+assertFilterCompilerContract(compileFilterToSql);
 
 export function escapeLikePattern(raw: string): string {
   return raw.replace(/[\\%_]/g, '\\$&');
@@ -526,8 +528,12 @@ async function compileRelationNode(
     );
   }
 
+  if (!junctionTable) {
+    return toSafeExpression(sql<SqlBool>`false`);
+  }
+
   const juncAlias = `__fjunc_${subId}`;
-  const junctionTableIdent = sql.id(junctionTable!.schemaName, junctionTable!.name);
+  const junctionTableIdent = sql.id(junctionTable.schemaName, junctionTable.name);
 
   const outerJoinPredicate = sql<SqlBool>`${sql.id(juncAlias, relation.junctionSourceColumn)} = ${sql.id(context.alias, relation.sourceColumn)}`;
   const allPredicates: Expression<SqlBool>[] = [outerJoinPredicate, ...extraPredicates];
@@ -535,7 +541,7 @@ async function compileRelationNode(
   if (junctionDecision?.rowFilter) {
     const compiledJunctionPolicy = await compileFilterNode(
       junctionDecision.rowFilter,
-      junctionTable!,
+      junctionTable,
       {
         ...context,
         executor: context.executor,

@@ -179,7 +179,7 @@ function ensureObjectBody(body: unknown): Record<string, unknown> {
   if (typeof body !== 'object' || body === null || Array.isArray(body)) {
     throw new AppError('BAD_REQUEST', 'Request body must be a JSON object');
   }
-  const proto = Object.getPrototypeOf(body);
+  const proto: unknown = Object.getPrototypeOf(body);
   if (proto !== Object.prototype && proto !== null) {
     throw new AppError('BAD_REQUEST', 'Request body must be a JSON object');
   }

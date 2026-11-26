@@ -137,7 +137,8 @@ export async function executeWriteInTransaction(
     }
     rawRow = inserted;
   } else if (op.action === 'update') {
-    if (tableSchema.primaryKey.length !== 1) {
+    const pkColumn = tableSchema.primaryKey[0];
+    if (tableSchema.primaryKey.length !== 1 || !pkColumn) {
       throw new AppError(
         'BAD_REQUEST',
         'Single-record update requires a single-column primary key',
@@ -145,7 +146,6 @@ export async function executeWriteInTransaction(
     }
     validateRecordId(op.id);
 
-    const pkColumn = tableSchema.primaryKey[0]!;
     const pkColumnSchema = tableSchema.columns.get(pkColumn);
     if (pkColumnSchema && !isSyntacticallyValidPkValue(op.id, pkColumnSchema)) {
       throw new AppError('NOT_FOUND');
@@ -198,7 +198,8 @@ export async function executeWriteInTransaction(
     }
     rawRow = updated;
   } else {
-    if (tableSchema.primaryKey.length !== 1) {
+    const pkColumn = tableSchema.primaryKey[0];
+    if (tableSchema.primaryKey.length !== 1 || !pkColumn) {
       throw new AppError(
         'BAD_REQUEST',
         'Single-record delete requires a single-column primary key',
@@ -206,7 +207,6 @@ export async function executeWriteInTransaction(
     }
     validateRecordId(op.id);
 
-    const pkColumn = tableSchema.primaryKey[0]!;
     const pkColumnSchema = tableSchema.columns.get(pkColumn);
     if (pkColumnSchema && !isSyntacticallyValidPkValue(op.id, pkColumnSchema)) {
       throw new AppError('NOT_FOUND');
@@ -592,6 +592,18 @@ function stripWriteOnlyColumns(
   return sanitized;
 }
 
+function formatLargeIntegerScalar(val: unknown): string {
+  if (
+    typeof val === 'string' ||
+    typeof val === 'number' ||
+    typeof val === 'bigint' ||
+    typeof val === 'boolean'
+  ) {
+    return String(val);
+  }
+  return JSON.stringify(val);
+}
+
 function normalizeSingleValue(value: unknown, column: ColumnSchema | undefined): unknown {
   if (value === null || value === undefined) {
     return null;
@@ -607,15 +619,15 @@ function normalizeSingleValue(value: unknown, column: ColumnSchema | undefined):
 
   if (column?.isLargeInteger) {
     if (Array.isArray(value)) {
-      return value.map((item) =>
-        item === null || item === undefined ? null : String(item),
+      return (value as unknown[]).map((item) =>
+        item === null || item === undefined ? null : formatLargeIntegerScalar(item),
       );
     }
-    return String(value);
+    return formatLargeIntegerScalar(value);
   }
 
   if (Array.isArray(value)) {
-    return value.map((item) => normalizeSingleValue(item, undefined));
+    return (value as unknown[]).map((item) => normalizeSingleValue(item, undefined));
   }
 
   return value;
@@ -675,6 +687,6 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     return false;
   }
-  const proto = Object.getPrototypeOf(value);
+  const proto: unknown = Object.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;
 }

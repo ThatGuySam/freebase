@@ -33,12 +33,9 @@ export interface AuthResolver {
   resolveActor(req: Request): Promise<RequestActor> | RequestActor;
 }
 
-declare global {
-  // eslint-disable-next-line @typescript-eslint/no-namespace
-  namespace Express {
-    interface Request {
-      actor: RequestActor;
-      requestId: string;
-    }
+declare module 'http' {
+  interface IncomingMessage {
+    actor: RequestActor;
+    requestId: string;
   }
 }

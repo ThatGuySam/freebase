@@ -20,7 +20,7 @@ export function createRequestLogger(options: RequestLoggerOptions): RequestHandl
         route: req.originalUrl.split('?')[0] ?? req.path,
         status: res.statusCode,
         durationMs: Math.round(durationMs * 100) / 100,
-        userId: req.actor?.userId ?? null,
+        userId: req.actor.userId,
         timestamp: new Date().toISOString(),
       };
 

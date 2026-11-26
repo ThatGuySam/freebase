@@ -510,8 +510,15 @@ export async function executeListQuery(
 
       if (includeCursor) {
         for (let i = 0; i < effectiveSort.length; i += 1) {
-          const spec = effectiveSort[i]!;
-          const colSchema = params.table.columns.get(spec.field)!;
+          const spec = effectiveSort[i];
+          const colSchema = spec ? params.table.columns.get(spec.field) : undefined;
+          if (!spec || !colSchema) {
+            throw new AppError(
+              'UNKNOWN_FIELD',
+              `Unknown field "${spec?.field ?? ''}" on table "${params.table.name}"`,
+              { table: params.table.name, field: spec?.field ?? '' },
+            );
+          }
           selectColumns.push(
             sql`${formatCursorBookmarkColumn(rootAlias, colSchema)} AS ${sql.id(`__ord_${i}`)}`,
           );
@@ -545,8 +552,8 @@ export async function executeListQuery(
         const pageRows = hasMore ? rawRows.slice(0, limit) : rawRows;
         data = pageRows.map((row) => extractJsonRow(row.__row));
 
-        if (hasMore && pageRows.length > 0) {
-          const lastRaw = pageRows[pageRows.length - 1]!;
+        const lastRaw = pageRows[pageRows.length - 1];
+        if (hasMore && lastRaw) {
           const vals = effectiveSort.map((_, idx) => lastRaw[`__ord_${idx}`] ?? null);
           nextCursor = encodeCursor(
             {
@@ -623,12 +630,6 @@ export async function executeGetByIdQuery(
     throw new AppError('NOT_FOUND');
   }
 
-  if (params.table.primaryKey.length === 0) {
-    throw new AppError('BAD_REQUEST', 'Table has no primary key', {
-      table: params.table.name,
-    });
-  }
-
   if (params.table.primaryKey.length > 1) {
     throw new AppError(
       'BAD_REQUEST',
@@ -637,7 +638,12 @@ export async function executeGetByIdQuery(
     );
   }
 
-  const pkColumnName = params.table.primaryKey[0]!;
+  const pkColumnName = params.table.primaryKey[0];
+  if (!pkColumnName) {
+    throw new AppError('BAD_REQUEST', 'Table has no primary key', {
+      table: params.table.name,
+    });
+  }
   const pkColSchema = params.table.columns.get(pkColumnName);
   if (!pkColSchema || !isValidPrimaryKeyValue(params.id, pkColSchema)) {
     throw new AppError('NOT_FOUND');
@@ -895,7 +901,10 @@ export async function executeAggregateQuery(
     let pathPrefix = '';
 
     for (let hop = 0; hop < relationDepth; hop += 1) {
-      const relName = segments[hop]!;
+      const relName = segments[hop];
+      if (!relName) {
+        throw new AppError('BAD_REQUEST', `Invalid groupBy field path "${groupItem}"`);
+      }
       const rel = currentTable.relations.get(relName);
       if (!rel) {
         throw new AppError(
@@ -978,7 +987,10 @@ export async function executeAggregateQuery(
       currentAlias = joinSpec.alias;
     }
 
-    const leafFieldName = segments[segments.length - 1]!;
+    const leafFieldName = segments[segments.length - 1];
+    if (!leafFieldName) {
+      throw new AppError('BAD_REQUEST', `Invalid groupBy field path "${groupItem}"`);
+    }
     const leafDecision = await getOrLoadReadDecision(
       params.accessGate,
       params.actor,
@@ -1210,7 +1222,14 @@ async function resolveSelectionNode(
       );
     }
 
-    const relSchema = table.relations.get(relName)!;
+    const relSchema = table.relations.get(relName);
+    if (!relSchema) {
+      throw new AppError(
+        'UNKNOWN_FIELD',
+        `Unknown field "${relName}" on table "${table.name}"`,
+        { table: table.name, field: relName },
+      );
+    }
     const targetTable = ctx.schemaRegistry.tables.get(relSchema.targetTable);
     if (!targetTable) {
       throw new AppError(
@@ -1340,12 +1359,14 @@ async function buildSelectionJsonSql(
     }
 
     const grantingIndices: number[] = [];
+    const grantingRowFilters: Array<FilterNode | null> = [];
     let hasUnrestrictedGrant = false;
 
     for (let i = 0; i < rules.length; i += 1) {
-      const rule = rules[i]!;
-      if (ruleGrantsColumn(rule, col.name)) {
+      const rule = rules[i];
+      if (rule && ruleGrantsColumn(rule, col.name)) {
         grantingIndices.push(i);
+        grantingRowFilters.push(rule.rowFilter);
         if (rule.rowFilter === null) {
           hasUnrestrictedGrant = true;
         }
@@ -1366,9 +1387,7 @@ async function buildSelectionJsonSql(
     let fieldConditionExpr = compiledRuleSubsetCache.get(subsetKey);
 
     if (!fieldConditionExpr) {
-      const combinedSubsetFilter = combineFiltersWithOr(
-        grantingIndices.map((idx) => rules[idx]!.rowFilter),
-      );
+      const combinedSubsetFilter = combineFiltersWithOr(grantingRowFilters);
       if (!combinedSubsetFilter) {
         entries.push([col.name, formattedCol]);
         continue;
@@ -1491,8 +1510,7 @@ async function buildRelationSubquerySql(
   ];
   const outerOrderItems: RawBuilder<unknown>[] = [];
 
-  for (let i = 0; i < effectiveSort.length; i += 1) {
-    const spec = effectiveSort[i]!;
+  for (const [i, spec] of effectiveSort.entries()) {
     const ordColName = `__ord_${i}`;
     innerSelectCols.push(sql`${sql.id(relAlias, spec.field)} AS ${sql.id(ordColName)}`);
     outerOrderItems.push(
@@ -1652,7 +1670,10 @@ function insertFieldPath(
   index: number,
   fullPath: string,
 ): void {
-  const segment = segments[index]!;
+  const segment = segments[index];
+  if (segment === undefined) {
+    return;
+  }
   const isLast = index === segments.length - 1;
 
   if (segment === '*') {
@@ -1704,7 +1725,8 @@ function parseDeepOptions(
   let obj: unknown = rawDeep;
   if (typeof rawDeep === 'string') {
     try {
-      obj = JSON.parse(rawDeep);
+      const parsed: unknown = JSON.parse(rawDeep);
+      obj = parsed;
     } catch {
       throw new AppError('BAD_REQUEST', 'deep parameter must be valid JSON');
     }
@@ -1735,7 +1757,7 @@ function parseDeepNodeObject(
             'deep._sort must be a comma-separated string or array',
           );
         }
-        node.sort = parseSortInput(val as string | readonly SortSpec[]);
+        node.sort = parseSortInput(val);
       }
       continue;
     }
@@ -1975,7 +1997,8 @@ function parseAggregateSpec(
   let obj: unknown = raw;
   if (typeof raw === 'string') {
     try {
-      obj = JSON.parse(raw);
+      const parsed: unknown = JSON.parse(raw);
+      obj = parsed;
     } catch {
       throw new AppError('BAD_REQUEST', 'aggregate parameter must be valid JSON');
     }
@@ -2187,7 +2210,8 @@ function getOrLoadReadDecision(
 
 function extractJsonRow(raw: unknown): Record<string, unknown> {
   if (typeof raw === 'string') {
-    return JSON.parse(raw) as Record<string, unknown>;
+    const parsed: unknown = JSON.parse(raw);
+    return isPlainObject(parsed) ? parsed : {};
   }
   if (isPlainObject(raw)) {
     return raw;

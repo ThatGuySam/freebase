@@ -5,11 +5,6 @@ import type { ServerConfig } from '../config/server-config.js';
 import { AppError, mapDatabaseError } from '../errors/app-error.js';
 import type { DatabaseClient, DynamicDatabase } from './database-types.js';
 
-const PG_OID_INT8 = 20;
-const PG_OID_DATE = 1082;
-const PG_OID_TIMESTAMP = 1114;
-const PG_OID_TIMESTAMPTZ = 1184;
-
 const MIN_POSTGRES_VERSION_NUM = 140_000;
 
 const CONNECTION_ERROR_CODES = new Set([
@@ -29,16 +24,16 @@ export function configurePgTypeParsers(): void {
   }
 
   // Keep 64-bit integers as exact strings so JS numbers never lose precision
-  pg.types.setTypeParser(PG_OID_INT8, (val: string) => val);
+  pg.types.setTypeParser(pg.types.builtins.INT8, (val: string) => val);
 
   // Keep calendar dates as YYYY-MM-DD strings
-  pg.types.setTypeParser(PG_OID_DATE, (val: string) => val);
+  pg.types.setTypeParser(pg.types.builtins.DATE, (val: string) => val);
 
   // Normalize timestamp without time zone to ISO 8601 UTC string
-  pg.types.setTypeParser(PG_OID_TIMESTAMP, parseTimestampWithoutTz);
+  pg.types.setTypeParser(pg.types.builtins.TIMESTAMP, parseTimestampWithoutTz);
 
   // Normalize timestamp with time zone to ISO 8601 UTC string
-  pg.types.setTypeParser(PG_OID_TIMESTAMPTZ, parseTimestampWithTz);
+  pg.types.setTypeParser(pg.types.builtins.TIMESTAMPTZ, parseTimestampWithTz);
 
   pgTypeParsersConfigured = true;
 }

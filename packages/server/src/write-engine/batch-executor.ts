@@ -70,7 +70,7 @@ export async function executeBatchWrites(
     const stepResults: Array<Record<string, unknown>> = [];
 
     for (let i = 0; i < input.operations.length; i++) {
-      const rawStep = input.operations[i];
+      const rawStep: unknown = input.operations[i];
       try {
         const resolvedOp = resolveStepOperation(rawStep, i, stepResults);
         const stepOutcome = await executeWriteInTransaction(trx, resolvedOp, ctx);
@@ -78,19 +78,13 @@ export async function executeBatchWrites(
         committedEvents.push(stepOutcome.event);
       } catch (err) {
         const stepDetails: Record<string, unknown> = { stepIndex: i };
-        if (
-          typeof rawStep === 'object' &&
-          rawStep !== null &&
-          typeof rawStep.table === 'string'
-        ) {
-          stepDetails.table = rawStep.table;
-        }
-        if (
-          typeof rawStep === 'object' &&
-          rawStep !== null &&
-          typeof rawStep.action === 'string'
-        ) {
-          stepDetails.action = rawStep.action;
+        if (isPlainObject(rawStep)) {
+          if (typeof rawStep.table === 'string') {
+            stepDetails.table = rawStep.table;
+          }
+          if (typeof rawStep.action === 'string') {
+            stepDetails.action = rawStep.action;
+          }
         }
         throw mapDatabaseError(err, stepDetails);
       }
@@ -133,7 +127,7 @@ function normalizeBatchOptions(
 }
 
 function resolveStepOperation(
-  step: BatchOperationInput | undefined,
+  step: unknown,
   stepIndex: number,
   priorResults: ReadonlyArray<Record<string, unknown>>,
 ): WriteOperationInput {
@@ -160,7 +154,7 @@ function resolveStepOperation(
     );
   }
 
-  const refMeta = { stepIndex, table, action };
+  const refMeta: StepRefMeta = { stepIndex, table, action };
 
   if (action === 'create') {
     const rawData = step.data === undefined ? {} : step.data;
@@ -274,7 +268,9 @@ function evaluateStepReference(
   }
 
   const match = STEP_REF_PATTERN.exec(rawRef);
-  if (!match) {
+  const targetIndexStr = match?.[1];
+  const fieldPath = match?.[2];
+  if (!match || targetIndexStr === undefined || fieldPath === undefined) {
     throw new AppError(
       'BAD_REQUEST',
       `Invalid batch reference "${rawRef}" at step ${meta.stepIndex}`,
@@ -282,8 +278,7 @@ function evaluateStepReference(
     );
   }
 
-  const targetIndex = Number.parseInt(match[1]!, 10);
-  const fieldPath = match[2]!;
+  const targetIndex = Number.parseInt(targetIndexStr, 10);
 
   if (
     !Number.isInteger(targetIndex) ||
@@ -349,6 +344,6 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     return false;
   }
-  const proto = Object.getPrototypeOf(value);
+  const proto: unknown = Object.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;
 }

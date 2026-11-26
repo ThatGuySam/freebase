@@ -292,7 +292,7 @@ function buildSingleRecordPathItem(
   writeSchemaName: string,
 ): Record<string, unknown> {
   const tag = table.isSystem ? 'System Tables' : 'Tables';
-  const pkName = table.primaryKey[0]!;
+  const pkName = table.primaryKey[0] ?? 'id';
   const rowRef = { $ref: `#/components/schemas/${rowSchemaName}` };
   const idParameter = {
     name: 'id',

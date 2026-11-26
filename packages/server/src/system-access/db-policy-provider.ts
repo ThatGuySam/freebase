@@ -45,7 +45,9 @@ function isUuid(value: string): boolean {
   return UUID_PATTERN.test(value);
 }
 
-function extractAuthorizationHeader(req: Request): string | undefined {
+function extractAuthorizationHeader(req: {
+  headers?: Request['headers'];
+}): string | undefined {
   const raw = req.headers?.authorization;
   if (typeof raw === 'string') {
     return raw;
@@ -200,7 +202,7 @@ export function createJwtAuthResolver(
 
       return {
         userId: user.id,
-        isAdmin: Boolean(user.is_admin),
+        isAdmin: user.is_admin,
         roleIds: Array.isArray(user.role_ids) ? user.role_ids : [],
       };
     },
@@ -318,44 +320,41 @@ export function createDatabasePolicyProvider(
         return true;
       }
 
-      if (action === 'schema:refresh') {
+      const actionName: string = action;
+      if (actionName !== 'batch') {
         return false;
       }
 
       const runQuery = <T>(fn: (exec: KyselyExecutor) => Promise<T>): Promise<T> =>
         executor ? fn(executor) : dbClient.withTimeout((trx) => fn(trx));
 
-      if (action === 'batch') {
-        if (actor.userId) {
-          if (!isUuid(actor.userId)) {
-            return false;
-          }
-          const activeCheck = await runQuery((exec) => {
-            return sql<{ id: string }>`
-              SELECT id
-              FROM ${sql.id(schema, 'system_users')}
-              WHERE id = ${actor.userId}::uuid
-                AND status = 'active'
-              LIMIT 1
-            `.execute(exec);
-          });
-          return activeCheck.rows.length > 0;
+      if (actor.userId) {
+        if (!isUuid(actor.userId)) {
+          return false;
         }
-
-        const publicRoleCheck = await runQuery((exec) => {
+        const activeCheck = await runQuery((exec) => {
           return sql<{ id: string }>`
-            SELECT r.id
-            FROM ${sql.id(schema, 'system_roles')} r
-            INNER JOIN ${sql.id(schema, 'system_role_policies')} rp
-              ON rp.role_id = r.id
-            WHERE r.name = 'public'
+            SELECT id
+            FROM ${sql.id(schema, 'system_users')}
+            WHERE id = ${actor.userId}::uuid
+              AND status = 'active'
             LIMIT 1
           `.execute(exec);
         });
-        return publicRoleCheck.rows.length > 0;
+        return activeCheck.rows.length > 0;
       }
 
-      return false;
+      const publicRoleCheck = await runQuery((exec) => {
+        return sql<{ id: string }>`
+          SELECT r.id
+          FROM ${sql.id(schema, 'system_roles')} r
+          INNER JOIN ${sql.id(schema, 'system_role_policies')} rp
+            ON rp.role_id = r.id
+          WHERE r.name = 'public'
+          LIMIT 1
+        `.execute(exec);
+      });
+      return publicRoleCheck.rows.length > 0;
     },
   };
 }
