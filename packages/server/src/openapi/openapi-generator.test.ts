@@ -1,0 +1,376 @@
+import { describe, expect, it } from 'vitest';
+import type {
+  ColumnSchema,
+  SchemaRegistry,
+  TableSchema,
+} from '../schema/schema-types.js';
+import { generateOpenApiDocument } from './openapi-generator.js';
+
+function createColumn(
+  overrides: Partial<ColumnSchema> & Pick<ColumnSchema, 'name'>,
+): ColumnSchema {
+  return {
+    name: overrides.name,
+    dataType: overrides.dataType ?? 'text',
+    udtName: overrides.udtName ?? 'text',
+    jsonType: overrides.jsonType ?? 'string',
+    isNullable: overrides.isNullable ?? false,
+    hasDefault: overrides.hasDefault ?? false,
+    isPrimaryKey: overrides.isPrimaryKey ?? false,
+    isEnum: overrides.isEnum ?? false,
+    enumValues: overrides.enumValues,
+    isLargeInteger: overrides.isLargeInteger ?? false,
+  };
+}
+
+function createTable(
+  overrides: Partial<TableSchema> &
+    Pick<TableSchema, 'name' | 'routePath' | 'routeSlug'>,
+  columns: ColumnSchema[],
+): TableSchema {
+  return {
+    name: overrides.name,
+    schemaName: overrides.schemaName ?? 'public',
+    routePath: overrides.routePath,
+    routeSlug: overrides.routeSlug,
+    isSystem: overrides.isSystem ?? false,
+    isView: overrides.isView ?? false,
+    isInternal: overrides.isInternal ?? false,
+    primaryKey: overrides.primaryKey ?? [],
+    columns: new Map(columns.map((c) => [c.name, c])),
+    foreignKeys: overrides.foreignKeys ?? [],
+    relations: overrides.relations ?? new Map(),
+  };
+}
+
+function createFixtureRegistry(): SchemaRegistry {
+  const postsTable = createTable(
+    {
+      name: 'posts',
+      routePath: '/posts',
+      routeSlug: 'posts',
+      primaryKey: ['id'],
+    },
+    [
+      createColumn({
+        name: 'id',
+        dataType: 'bigint',
+        udtName: 'int8',
+        jsonType: 'string',
+        isPrimaryKey: true,
+        hasDefault: true,
+        isLargeInteger: true,
+      }),
+      createColumn({
+        name: 'title',
+        dataType: 'text',
+        udtName: 'text',
+        jsonType: 'string',
+      }),
+      createColumn({
+        name: 'status',
+        dataType: 'USER-DEFINED',
+        udtName: 'post_status',
+        jsonType: 'string',
+        isEnum: true,
+        enumValues: ['draft', 'published', 'archived'],
+      }),
+      createColumn({
+        name: 'subtitle',
+        dataType: 'text',
+        udtName: 'text',
+        jsonType: 'string',
+        isNullable: true,
+      }),
+      createColumn({
+        name: 'published_at',
+        dataType: 'timestamp with time zone',
+        udtName: 'timestamptz',
+        jsonType: 'string',
+        isNullable: true,
+      }),
+    ],
+  );
+
+  const systemUserRolesTable = createTable(
+    {
+      name: 'system_user_roles',
+      routePath: '/system/user_roles',
+      routeSlug: 'user_roles',
+      isSystem: true,
+      primaryKey: ['id'],
+    },
+    [
+      createColumn({
+        name: 'id',
+        dataType: 'uuid',
+        udtName: 'uuid',
+        jsonType: 'string',
+        isPrimaryKey: true,
+        hasDefault: true,
+      }),
+      createColumn({
+        name: 'user_id',
+        dataType: 'uuid',
+        udtName: 'uuid',
+        jsonType: 'string',
+      }),
+      createColumn({
+        name: 'role_id',
+        dataType: 'uuid',
+        udtName: 'uuid',
+        jsonType: 'string',
+      }),
+    ],
+  );
+
+  const publishedPostsView = createTable(
+    {
+      name: 'published_posts_summary',
+      routePath: '/published_posts_summary',
+      routeSlug: 'published_posts_summary',
+      isView: true,
+      primaryKey: ['id'],
+    },
+    [
+      createColumn({
+        name: 'id',
+        dataType: 'bigint',
+        udtName: 'int8',
+        jsonType: 'string',
+        isLargeInteger: true,
+      }),
+      createColumn({
+        name: 'title',
+        dataType: 'text',
+        udtName: 'text',
+        jsonType: 'string',
+      }),
+    ],
+  );
+
+  const systemSessionsInternal = createTable(
+    {
+      name: 'system_sessions',
+      routePath: '/system/sessions',
+      routeSlug: 'sessions',
+      isSystem: true,
+      isInternal: true,
+      primaryKey: ['id'],
+    },
+    [
+      createColumn({
+        name: 'id',
+        dataType: 'uuid',
+        udtName: 'uuid',
+        jsonType: 'string',
+        isPrimaryKey: true,
+      }),
+      createColumn({
+        name: 'token_hash',
+        dataType: 'text',
+        udtName: 'text',
+        jsonType: 'string',
+      }),
+    ],
+  );
+
+  const compositeJunctionTable = createTable(
+    {
+      name: 'post_tags',
+      routePath: '/post_tags',
+      routeSlug: 'post_tags',
+      primaryKey: ['post_id', 'tag_id'],
+    },
+    [
+      createColumn({
+        name: 'post_id',
+        dataType: 'bigint',
+        udtName: 'int8',
+        jsonType: 'string',
+        isPrimaryKey: true,
+        isLargeInteger: true,
+      }),
+      createColumn({
+        name: 'tag_id',
+        dataType: 'integer',
+        udtName: 'int4',
+        jsonType: 'integer',
+        isPrimaryKey: true,
+      }),
+    ],
+  );
+
+  const allTables = [
+    postsTable,
+    systemUserRolesTable,
+    publishedPostsView,
+    systemSessionsInternal,
+    compositeJunctionTable,
+  ];
+
+  return {
+    schemaName: 'public',
+    tables: new Map(allTables.map((t) => [t.name, t])),
+    userRouteMap: new Map([
+      ['posts', postsTable],
+      ['published_posts_summary', publishedPostsView],
+      ['post_tags', compositeJunctionTable],
+    ]),
+    systemRouteMap: new Map([['user_roles', systemUserRolesTable]]),
+    warnings: [],
+    refreshedAt: '2026-11-25T00:00:00.000Z',
+  };
+}
+
+describe('generateOpenApiDocument', () => {
+  it('produces an OpenAPI 3.1.0 specification with custom info and platform endpoints', () => {
+    const registry = createFixtureRegistry();
+    const doc = generateOpenApiDocument(registry, {
+      title: 'Test BaaS API',
+      version: '1.2.3',
+    });
+
+    expect(doc.openapi).toBe('3.1.0');
+    expect(doc.info).toMatchObject({
+      title: 'Test BaaS API',
+      version: '1.2.3',
+    });
+
+    const paths = doc.paths as Record<string, Record<string, unknown>>;
+    expect(paths['/system/health']?.get).toBeDefined();
+    expect(paths['/system/schema/refresh']?.post).toBeDefined();
+    expect(paths['/system/batch']?.post).toBeDefined();
+    expect(paths['/system/openapi.json']?.get).toBeDefined();
+    expect(paths['/system/login']?.post).toBeDefined();
+    expect(paths['/system/refresh']?.post).toBeDefined();
+    expect(paths['/system/logout']?.post).toBeDefined();
+    expect(paths['/system/password-reset/request']?.post).toBeDefined();
+    expect(paths['/system/password-reset/confirm']?.post).toBeDefined();
+  });
+
+  it('generates full CRUD routes and query parameters for user tables (/posts)', () => {
+    const doc = generateOpenApiDocument(createFixtureRegistry());
+    const paths = doc.paths as Record<string, Record<string, unknown>>;
+
+    const collectionPath = paths['/posts'];
+    expect(collectionPath).toBeDefined();
+    expect(collectionPath?.get).toBeDefined();
+    expect(collectionPath?.post).toBeDefined();
+
+    const getParams = (
+      collectionPath?.get as { parameters: Array<{ name: string }> }
+    ).parameters.map((p) => p.name);
+    expect(getParams).toEqual([
+      'fields',
+      'filter',
+      'sort',
+      'limit',
+      'offset',
+      'after',
+      'deep',
+      'meta',
+      'aggregate',
+      'groupBy',
+    ]);
+
+    const itemPath = paths['/posts/{id}'];
+    expect(itemPath).toBeDefined();
+    expect(itemPath?.get).toBeDefined();
+    expect(itemPath?.patch).toBeDefined();
+    expect(itemPath?.delete).toBeDefined();
+
+    // Composite PK tables get collection routes but no single-ID item route
+    expect(paths['/post_tags']?.get).toBeDefined();
+    expect(paths['/post_tags']?.post).toBeDefined();
+    expect(paths['/post_tags/{id}']).toBeUndefined();
+  });
+
+  it('generates exposed system table routes (/system/user_roles)', () => {
+    const doc = generateOpenApiDocument(createFixtureRegistry());
+    const paths = doc.paths as Record<string, Record<string, unknown>>;
+
+    expect(paths['/system/user_roles']?.get).toBeDefined();
+    expect(paths['/system/user_roles']?.post).toBeDefined();
+    expect(paths['/system/user_roles/{id}']?.get).toBeDefined();
+    expect(paths['/system/user_roles/{id}']?.patch).toBeDefined();
+    expect(paths['/system/user_roles/{id}']?.delete).toBeDefined();
+
+    const schemas = (
+      doc.components as { schemas: Record<string, Record<string, unknown>> }
+    ).schemas;
+    expect(schemas.SystemUserRolesRow).toBeDefined();
+    expect(schemas.SystemUserRolesWriteInput).toBeDefined();
+  });
+
+  it('exposes only GET routes (no POST, PATCH, or DELETE) for read-only views', () => {
+    const doc = generateOpenApiDocument(createFixtureRegistry());
+    const paths = doc.paths as Record<string, Record<string, unknown>>;
+
+    const viewCollection = paths['/published_posts_summary'];
+    expect(viewCollection?.get).toBeDefined();
+    expect(viewCollection?.post).toBeUndefined();
+
+    const viewItem = paths['/published_posts_summary/{id}'];
+    expect(viewItem?.get).toBeDefined();
+    expect(viewItem?.patch).toBeUndefined();
+    expect(viewItem?.delete).toBeUndefined();
+
+    const schemas = (
+      doc.components as { schemas: Record<string, Record<string, unknown>> }
+    ).schemas;
+    expect(schemas.PublishedPostsSummaryRow).toBeDefined();
+    expect(schemas.PublishedPostsSummaryWriteInput).toBeUndefined();
+  });
+
+  it('excludes internal system tables (system_sessions) from paths and schemas', () => {
+    const doc = generateOpenApiDocument(createFixtureRegistry());
+    const paths = doc.paths as Record<string, unknown>;
+    const schemas = (doc.components as { schemas: Record<string, unknown> })
+      .schemas;
+
+    expect(paths['/system/sessions']).toBeUndefined();
+    expect(paths['/system/sessions/{id}']).toBeUndefined();
+    expect(paths['/system_sessions']).toBeUndefined();
+    expect(schemas.SystemSessionsRow).toBeUndefined();
+    expect(schemas.SystemSessionsWriteInput).toBeUndefined();
+  });
+
+  it('maps enum values, nullable 3.1 types, timestamps, and int8 string descriptions accurately', () => {
+    const doc = generateOpenApiDocument(createFixtureRegistry());
+    const schemas = (
+      doc.components as {
+        schemas: Record<
+          string,
+          { properties: Record<string, Record<string, unknown>> }
+        >;
+      }
+    ).schemas;
+
+    const postsProps = schemas.PostsRow!.properties;
+
+    // int8 / bigint serialized as string with explicit description
+    expect(postsProps.id).toMatchObject({
+      type: 'string',
+    });
+    expect(String(postsProps.id?.description)).toContain('int8');
+    expect(String(postsProps.id?.description)).toContain('string');
+
+    // Postgres ENUM values preserved
+    expect(postsProps.status).toEqual({
+      type: 'string',
+      enum: ['draft', 'published', 'archived'],
+    });
+
+    // OpenAPI 3.1 nullable type array
+    expect(postsProps.subtitle).toEqual({
+      type: ['string', 'null'],
+    });
+
+    // Nullable timestamptz with ISO date-time format
+    expect(postsProps.published_at).toEqual({
+      type: ['string', 'null'],
+      format: 'date-time',
+    });
+  });
+});
