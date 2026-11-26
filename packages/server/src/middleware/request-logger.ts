@@ -2,12 +2,16 @@ import crypto from 'node:crypto';
 import type { RequestHandler } from 'express';
 import type { RequestActor } from '../auth/request-actor.js';
 
+const SAFE_REQUEST_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+
 export function createRequestLogger(options: RequestLoggerOptions): RequestHandler {
   return (req, res, next) => {
-    const requestId =
-      (typeof req.headers['x-request-id'] === 'string' &&
-        req.headers['x-request-id'].trim()) ||
-      crypto.randomUUID();
+    const rawRequestId = req.headers['x-request-id'];
+    const candidateRequestId =
+      typeof rawRequestId === 'string' ? rawRequestId.trim() : '';
+    const requestId = SAFE_REQUEST_ID_RE.test(candidateRequestId)
+      ? candidateRequestId
+      : crypto.randomUUID();
     req.requestId = requestId;
     res.setHeader('x-request-id', requestId);
 

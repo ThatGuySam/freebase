@@ -43,7 +43,9 @@ export async function createBaasServer(
   }
 
   let currentSchema = await introspectSchema(dbClient, config.databaseSchema);
-  let currentOpenApi = generateOpenApiDocument(currentSchema);
+  let currentOpenApi = generateOpenApiDocument(currentSchema, {
+    enableSystemTables: config.enableSystemTables,
+  });
 
   logSchemaWarnings(currentSchema, options.onWarning);
 
@@ -57,7 +59,7 @@ export async function createBaasServer(
   const authResolver: AuthResolver | undefined = options.authResolver ?? dbPolicyProvider;
 
   const policyProvider: PolicyProvider | undefined =
-    options.policyProvider ?? (config.bootstrapOpenAccess ? undefined : dbPolicyProvider);
+    options.policyProvider ?? dbPolicyProvider;
 
   const accessGate = createAccessGate({
     bootstrapOpenAccess: config.bootstrapOpenAccess,
@@ -70,9 +72,13 @@ export async function createBaasServer(
       ? createAuthService({ dbClient, config, mailer })
       : undefined);
 
-  const refreshSchema = async (): Promise<SchemaRegistry> => {
+  let refreshInFlight: Promise<unknown> = Promise.resolve();
+
+  const performSchemaRefresh = async (): Promise<SchemaRegistry> => {
     const nextSchema = await introspectSchema(dbClient, config.databaseSchema);
-    const nextOpenApi = generateOpenApiDocument(nextSchema);
+    const nextOpenApi = generateOpenApiDocument(nextSchema, {
+      enableSystemTables: config.enableSystemTables,
+    });
     currentSchema = nextSchema;
     currentOpenApi = nextOpenApi;
     logSchemaWarnings(nextSchema, options.onWarning);
@@ -82,6 +88,15 @@ export async function createBaasServer(
     }
 
     return nextSchema;
+  };
+
+  const refreshSchema = (): Promise<SchemaRegistry> => {
+    const nextRefresh = refreshInFlight.then(performSchemaRefresh, performSchemaRefresh);
+    refreshInFlight = nextRefresh.then(
+      () => undefined,
+      () => undefined,
+    );
+    return nextRefresh;
   };
 
   const app = express();
@@ -116,6 +131,7 @@ export async function createBaasServer(
     createSystemRouter({
       dbClient,
       accessGate,
+      config,
       authService,
       getSchemaRegistry: () => currentSchema,
       getOpenApiDocument: () => currentOpenApi,

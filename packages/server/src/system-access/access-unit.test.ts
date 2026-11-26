@@ -45,6 +45,27 @@ describe('password-hash (scrypt)', () => {
     await expect(verifyPassword('hunter22', 'scrypt$xyz$1234')).resolves.toBe(false);
     await expect(verifyPassword('hunter22', 'scrypt$abc$1234')).resolves.toBe(false);
   });
+
+  it('enforces the 256-byte UTF-8 password cap in hashPassword and verifyPassword', async () => {
+    const exact256Bytes = 'a'.repeat(256);
+    const exactHash = await hashPassword(exact256Bytes);
+    await expect(verifyPassword(exact256Bytes, exactHash)).resolves.toBe(true);
+
+    const ascii257Bytes = 'a'.repeat(257);
+    await expect(hashPassword(ascii257Bytes)).rejects.toMatchObject({
+      code: 'VALIDATION_ERROR',
+      status: 422,
+    });
+    await expect(verifyPassword(ascii257Bytes, exactHash)).resolves.toBe(false);
+
+    // 65 4-byte UTF-8 emojis = 65 characters (< 256 chars) but 260 UTF-8 bytes (> 256 bytes)
+    const multibyte260Bytes = '🚀'.repeat(65);
+    await expect(hashPassword(multibyte260Bytes)).rejects.toMatchObject({
+      code: 'VALIDATION_ERROR',
+      status: 422,
+    });
+    await expect(verifyPassword(multibyte260Bytes, exactHash)).resolves.toBe(false);
+  });
 });
 
 describe('jwt (RFC 7519 HS256)', () => {
@@ -190,6 +211,33 @@ describe('mailer', () => {
       expect(loggedOutput).not.toContain('super-secret-reset-token');
     } finally {
       infoSpy.mockRestore();
+    }
+  });
+
+  it('does not retain sentMessages in memory when emailTransport !== "log"', async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+
+    try {
+      const webhookMailer = createMailer({
+        emailTransport: 'webhook',
+        emailFrom: 'noreply@example.com',
+        emailWebhookUrl: 'https://hooks.example.com/email',
+        smtpPort: 587,
+        smtpSecure: false,
+      });
+
+      await webhookMailer.send({
+        to: 'alice@example.com',
+        subject: 'Reset your password',
+        text: 'Reset token: secret-token',
+      });
+
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(webhookMailer.sentMessages).toEqual([]);
+    } finally {
+      fetchSpy.mockRestore();
     }
   });
 });

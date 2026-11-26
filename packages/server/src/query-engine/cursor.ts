@@ -42,6 +42,40 @@ export interface CursorPayload {
 const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
 const INVALID_CURSOR_MESSAGE = 'Invalid, tampered, or mismatched pagination cursor';
 
+const NON_CURSOR_SORTABLE_UDTS = new Set([
+  'json',
+  'jsonb',
+  'bytea',
+  'interval',
+  'xml',
+  'point',
+  'polygon',
+  'circle',
+  'box',
+  'path',
+  'line',
+  'lseg',
+  'tsvector',
+  'tsquery',
+  'geometry',
+  'geography',
+]);
+
+/**
+ * Returns true if `column` has a scalar B-tree ordering and round-trips cleanly
+ * through JSON cursor bookmarks without failing Page 2 scalar validation.
+ */
+export function isCursorSortableColumn(column: ColumnSchema): boolean {
+  const udt = column.udtName.toLowerCase();
+  if (udt.startsWith('_') || column.dataType.toUpperCase() === 'ARRAY') {
+    return false;
+  }
+  if (NON_CURSOR_SORTABLE_UDTS.has(udt)) {
+    return false;
+  }
+  return true;
+}
+
 /**
  * Parses a comma-separated sort string (e.g. `"-created_at,id"`) or `SortSpec[]`
  * into a deduplicated array of `SortSpec` items.
@@ -153,12 +187,14 @@ export function normalizeSortWithTiebreaker(
 export function buildOrderByItems(
   alias: string,
   sort: readonly SortSpec[],
+  columnExpressions?: ReadonlyMap<string, Expression<unknown>>,
 ): RawBuilder<unknown>[] {
-  return sort.map((spec) =>
-    spec.direction === 'asc'
-      ? sql`${sql.id(alias, spec.field)} ASC NULLS LAST`
-      : sql`${sql.id(alias, spec.field)} DESC NULLS FIRST`,
-  );
+  return sort.map((spec) => {
+    const colExpr = columnExpressions?.get(spec.field) ?? sql.id(alias, spec.field);
+    return spec.direction === 'asc'
+      ? sql`${colExpr} ASC NULLS LAST`
+      : sql`${colExpr} DESC NULLS FIRST`;
+  });
 }
 
 /**
@@ -167,8 +203,9 @@ export function buildOrderByItems(
 export function buildOrderByClause(
   alias: string,
   sort: readonly SortSpec[],
+  columnExpressions?: ReadonlyMap<string, Expression<unknown>>,
 ): RawBuilder<unknown> {
-  return sql.join(buildOrderByItems(alias, sort), sql`, `);
+  return sql.join(buildOrderByItems(alias, sort, columnExpressions), sql`, `);
 }
 
 /**
@@ -292,6 +329,7 @@ export function buildCursorWhereExpression(
   table: TableSchema,
   sort: readonly SortSpec[],
   cursorValues: readonly unknown[],
+  columnExpressions?: ReadonlyMap<string, Expression<unknown>>,
 ): Expression<SqlBool> {
   if (sort.length === 0 || cursorValues.length !== sort.length) {
     throw invalidCursorError();
@@ -320,11 +358,13 @@ export function buildCursorWhereExpression(
       throw invalidCursorError();
     }
     const val = normalizedValues[i];
+    const customColExpr = columnExpressions?.get(colSchema.name);
     const strictPredicate = buildStrictAfterPredicate(
       alias,
       colSchema,
       spec.direction,
       val,
+      customColExpr,
     );
 
     if (!strictPredicate) {
@@ -338,7 +378,14 @@ export function buildCursorWhereExpression(
         throw invalidCursorError();
       }
       const prevVal = normalizedValues[j];
-      prefixEqualities.push(buildEqualityPredicate(alias, prevCol, prevVal));
+      prefixEqualities.push(
+        buildEqualityPredicate(
+          alias,
+          prevCol,
+          prevVal,
+          columnExpressions?.get(prevCol.name),
+        ),
+      );
     }
 
     if (prefixEqualities.length === 0) {
@@ -374,6 +421,7 @@ export function buildCursorWhereExpression(
     firstCol,
     firstSort.direction,
     normalizedValues[0],
+    columnExpressions?.get(firstCol.name),
   );
 
   if (!leadingHint) {
@@ -388,8 +436,10 @@ function buildStrictAfterPredicate(
   column: ColumnSchema,
   direction: SortDirection,
   cursorVal: unknown,
+  colRefOverride?: Expression<unknown>,
 ): RawBuilder<SqlBool> | null {
-  const colRef = sql.id(alias, column.name);
+  const colRef = colRefOverride ?? sql.id(alias, column.name);
+  const effectiveNullable = column.isNullable || colRefOverride !== undefined;
 
   if (direction === 'asc') {
     // ASC NULLS LAST: small .. large, NULL
@@ -398,7 +448,7 @@ function buildStrictAfterPredicate(
       return null;
     }
     assertValidCursorScalar(cursorVal);
-    if (column.isNullable) {
+    if (effectiveNullable) {
       return sql<SqlBool>`(${colRef} > ${cursorVal} OR ${colRef} IS NULL)`;
     }
     return sql<SqlBool>`${colRef} > ${cursorVal}`;
@@ -417,8 +467,9 @@ function buildEqualityPredicate(
   alias: string,
   column: ColumnSchema,
   cursorVal: unknown,
+  colRefOverride?: Expression<unknown>,
 ): RawBuilder<SqlBool> {
-  const colRef = sql.id(alias, column.name);
+  const colRef = colRefOverride ?? sql.id(alias, column.name);
   if (cursorVal === null) {
     return sql<SqlBool>`${colRef} IS NULL`;
   }
@@ -431,8 +482,10 @@ function buildLeadingColumnHint(
   col0: ColumnSchema,
   direction0: SortDirection,
   val0: unknown,
+  col0RefOverride?: Expression<unknown>,
 ): RawBuilder<SqlBool> | null {
-  const col0Ref = sql.id(alias, col0.name);
+  const col0Ref = col0RefOverride ?? sql.id(alias, col0.name);
+  const effectiveNullable = col0.isNullable || col0RefOverride !== undefined;
 
   if (direction0 === 'asc') {
     // ASC NULLS LAST
@@ -440,7 +493,7 @@ function buildLeadingColumnHint(
       return sql<SqlBool>`${col0Ref} IS NULL`;
     }
     assertValidCursorScalar(val0);
-    if (!col0.isNullable) {
+    if (!effectiveNullable) {
       return sql<SqlBool>`${col0Ref} >= ${val0}`;
     }
     return sql<SqlBool>`(${col0Ref} >= ${val0} OR ${col0Ref} IS NULL)`;

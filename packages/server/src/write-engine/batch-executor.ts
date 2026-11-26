@@ -95,7 +95,18 @@ export async function executeBatchWrites(
 
   for (const plugin of plugins) {
     if (plugin.onAfterWrite) {
-      await plugin.onAfterWrite(committedEvents);
+      try {
+        await plugin.onAfterWrite(committedEvents);
+      } catch (err) {
+        console.error(
+          JSON.stringify({
+            level: 'error',
+            event: 'plugin.after_write_failed',
+            plugin: plugin.name,
+            message: err instanceof Error ? err.message : 'Unknown plugin error',
+          }),
+        );
+      }
     }
   }
 
@@ -168,7 +179,7 @@ function resolveStepOperation(
         refMeta,
       );
     }
-    const resolvedData = resolveRefsInObject(rawData, priorResults, refMeta);
+    const resolvedData = resolveStepData(rawData, priorResults, refMeta);
     return {
       action: 'create',
       table,
@@ -176,7 +187,7 @@ function resolveStepOperation(
     };
   }
 
-  const resolvedIdRaw = resolveRefsInValue(step.id, priorResults, refMeta);
+  const resolvedIdRaw = resolveTopLevelFieldValue(step.id, priorResults, refMeta);
   const resolvedId = coerceResolvedId(resolvedIdRaw, refMeta);
 
   if (action === 'update') {
@@ -190,7 +201,7 @@ function resolveStepOperation(
         refMeta,
       );
     }
-    const resolvedData = resolveRefsInObject(step.data, priorResults, refMeta);
+    const resolvedData = resolveStepData(step.data, priorResults, refMeta);
     return {
       action: 'update',
       table,
@@ -212,14 +223,14 @@ type StepRefMeta = {
   action: 'create' | 'update' | 'delete';
 };
 
-function resolveRefsInObject(
-  obj: Record<string, unknown>,
+function resolveStepData(
+  rawData: Record<string, unknown>,
   priorResults: ReadonlyArray<Record<string, unknown>>,
   meta: StepRefMeta,
 ): Record<string, unknown> {
   const resolved: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(obj)) {
-    const resolvedValue = resolveRefsInValue(value, priorResults, meta);
+  for (const [key, value] of Object.entries(rawData)) {
+    const resolvedValue = resolveTopLevelFieldValue(value, priorResults, meta);
     if (key === '__proto__') {
       Object.defineProperty(resolved, key, {
         value: resolvedValue,
@@ -234,22 +245,14 @@ function resolveRefsInObject(
   return resolved;
 }
 
-function resolveRefsInValue(
+function resolveTopLevelFieldValue(
   value: unknown,
   priorResults: ReadonlyArray<Record<string, unknown>>,
   meta: StepRefMeta,
 ): unknown {
-  if (Array.isArray(value)) {
-    return value.map((item) => resolveRefsInValue(item, priorResults, meta));
+  if (isPlainObject(value) && Object.prototype.hasOwnProperty.call(value, '$ref')) {
+    return evaluateStepReference(value, priorResults, meta);
   }
-
-  if (isPlainObject(value)) {
-    if (Object.prototype.hasOwnProperty.call(value, '$ref')) {
-      return evaluateStepReference(value, priorResults, meta);
-    }
-    return resolveRefsInObject(value, priorResults, meta);
-  }
-
   return value;
 }
 

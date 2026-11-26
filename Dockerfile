@@ -7,6 +7,7 @@ RUN corepack enable && corepack prepare pnpm@10.6.0 --activate
 WORKDIR /app
 
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
+COPY LICENSE ./
 COPY packages/filters/package.json ./packages/filters/package.json
 COPY packages/server/package.json ./packages/server/package.json
 COPY packages/test-harness/package.json ./packages/test-harness/package.json
@@ -28,6 +29,7 @@ ENV NODE_ENV=production
 ENV PORT=3000
 
 COPY --from=builder --chown=node:node /prod/server ./
+COPY --from=builder /app/LICENSE ./LICENSE
 
 USER node
 

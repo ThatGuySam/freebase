@@ -3,12 +3,19 @@ import {
   combineFiltersWithOr,
   type FilterNode,
 } from '@baas/filters';
-import { sql, type Expression, type SqlBool, type Transaction } from 'kysely';
+import {
+  sql,
+  type Expression,
+  type RawBuilder,
+  type SqlBool,
+  type Transaction,
+} from 'kysely';
 import {
   INTERNAL_SYSTEM_TABLES,
   isWriteOnlyColumn,
   type AccessDecision,
   type AccessGate,
+  type NormalizedPolicyRule,
 } from '../access/access-gate.js';
 import type { FilterSqlCompiler } from '../access/filter-compiler-contract.js';
 import type { RequestActor } from '../auth/request-actor.js';
@@ -20,6 +27,9 @@ import type {
   SchemaRegistry,
   TableSchema,
 } from '../schema/schema-types.js';
+
+const DEFAULT_MAX_NESTING_DEPTH = 5;
+const CTID_COLUMN_ALIAS = '__baas_ctid';
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SIGNED_INT_PATTERN = /^-?\d+$/;
@@ -37,6 +47,7 @@ export interface WriteContext {
   accessGate: AccessGate;
   actor: RequestActor;
   compileFilter: FilterSqlCompiler;
+  maxNestingDepth?: number;
 }
 
 export type WriteOperationInput =
@@ -96,8 +107,23 @@ export async function executeWriteInTransaction(
     }
   }
 
+  const maxDepth = ctx.maxNestingDepth ?? DEFAULT_MAX_NESTING_DEPTH;
   const tableIdent = sql.id(tableSchema.schemaName, tableSchema.name);
-  let rawRow: Record<string, unknown>;
+
+  if (op.action === 'delete') {
+    return executeDeleteInTransaction(
+      trx,
+      op.id,
+      tableSchema,
+      tableIdent,
+      decision,
+      ctx,
+      maxDepth,
+    );
+  }
+
+  let savedRow: Record<string, unknown>;
+  let savedCtid: string;
   let effectiveCheckFilter: FilterNode | null = decision.checkFilter;
 
   if (op.action === 'create') {
@@ -121,29 +147,27 @@ export async function executeWriteInTransaction(
       entries.length === 0
         ? sql<
             Record<string, unknown>
-          >`INSERT INTO ${tableIdent} DEFAULT VALUES RETURNING *`
+          >`INSERT INTO ${tableIdent} DEFAULT VALUES RETURNING ctid::text AS ${sql.id(
+            CTID_COLUMN_ALIAS,
+          )}, *`
         : sql<Record<string, unknown>>`INSERT INTO ${tableIdent} (${sql.join(
             entries.map(([col]) => sql.id(col)),
             sql`, `,
           )}) VALUES (${sql.join(
             entries.map(([, val]) => sql`${val}`),
             sql`, `,
-          )}) RETURNING *`;
+          )}) RETURNING ctid::text AS ${sql.id(CTID_COLUMN_ALIAS)}, *`;
 
     const insertResult = await insertQuery.execute(trx);
     const inserted = insertResult.rows[0];
     if (!inserted) {
       throw new AppError('INTERNAL_ERROR', 'Insert did not return a row');
     }
-    rawRow = inserted;
-  } else if (op.action === 'update') {
-    const pkColumn = tableSchema.primaryKey[0];
-    if (tableSchema.primaryKey.length !== 1 || !pkColumn) {
-      throw new AppError(
-        'BAD_REQUEST',
-        'Single-record update requires a single-column primary key',
-      );
-    }
+    const extracted = extractCtidAndCleanRow(inserted);
+    savedCtid = extracted.ctid;
+    savedRow = extracted.cleanedRow;
+  } else {
+    const pkColumn = requireSinglePkColumn(tableSchema, 'update');
     validateRecordId(op.id);
 
     const pkColumnSchema = tableSchema.columns.get(pkColumn);
@@ -157,100 +181,169 @@ export async function executeWriteInTransaction(
       decision.allowedFields,
       true,
     );
-    const scopedFilters = resolveRuleScopedWriteFilters(
-      'update',
-      Object.keys(preparedData),
-      decision,
-      tableSchema.name,
-      ctx.actor.isAdmin,
-    );
-    effectiveCheckFilter = scopedFilters.checkFilter;
-
+    const writtenKeys = Object.keys(preparedData);
     const setAssignments = Object.entries(preparedData).map(
       ([col, val]) => sql`${sql.id(col)} = ${val}`,
     );
-    const wherePredicates: Expression<SqlBool>[] = [
-      sql<SqlBool>`${sql.id('t', pkColumn)} = ${op.id}`,
-    ];
 
-    if (scopedFilters.rowFilter) {
-      const rowExpr = await ctx.compileFilter(scopedFilters.rowFilter, tableSchema, {
-        schemaRegistry: ctx.schemaRegistry,
-        accessGate: ctx.accessGate,
-        actor: ctx.actor,
-        alias: 't',
-        executor: trx,
-      });
-      wherePredicates.push(rowExpr);
-    }
-
-    const updateQuery = sql<Record<string, unknown>>`UPDATE ${tableIdent} AS ${sql.id(
-      't',
-    )} SET ${sql.join(setAssignments, sql`, `)} WHERE ${sql.join(
-      wherePredicates,
-      sql` AND `,
-    )} RETURNING *`;
-
-    const updateResult = await updateQuery.execute(trx);
-    const updated = updateResult.rows[0];
-    if (!updated) {
-      throw new AppError('NOT_FOUND');
-    }
-    rawRow = updated;
-  } else {
-    const pkColumn = tableSchema.primaryKey[0];
-    if (tableSchema.primaryKey.length !== 1 || !pkColumn) {
-      throw new AppError(
-        'BAD_REQUEST',
-        'Single-record delete requires a single-column primary key',
+    if (!ctx.actor.isAdmin && decision.rules && decision.rules.length > 0) {
+      const rules = decision.rules;
+      const preUpdateFilters = resolveRuleScopedWriteFilters(
+        'update',
+        writtenKeys,
+        decision,
+        tableSchema.name,
+        false,
       );
+
+      const ruleCaseSelects: RawBuilder<unknown>[] = [];
+      for (let i = 0; i < rules.length; i += 1) {
+        const rule = rules[i];
+        if (!rule || rule.rowFilter === null) {
+          ruleCaseSelects.push(sql`true AS ${sql.id(`__r${i}`)}`);
+        } else {
+          const ruleRowExpr = await compilePolicyFilter(
+            rule.rowFilter,
+            tableSchema,
+            ctx,
+            trx,
+            maxDepth,
+          );
+          ruleCaseSelects.push(
+            sql`(CASE WHEN (${ruleRowExpr}) THEN true ELSE false END) AS ${sql.id(
+              `__r${i}`,
+            )}`,
+          );
+        }
+      }
+
+      const lockPredicates: Expression<SqlBool>[] = [
+        sql<SqlBool>`${sql.id('t', pkColumn)} = ${op.id}`,
+      ];
+      if (preUpdateFilters.rowFilter !== null) {
+        const combinedRowExpr = await compilePolicyFilter(
+          preUpdateFilters.rowFilter,
+          tableSchema,
+          ctx,
+          trx,
+          maxDepth,
+        );
+        lockPredicates.push(sql<SqlBool>`(${combinedRowExpr})`);
+      }
+
+      const lockResult = await sql<Record<string, unknown>>`SELECT ${sql.join(
+        ruleCaseSelects,
+        sql`, `,
+      )} FROM ${tableIdent} AS ${sql.id('t')} WHERE ${sql.join(
+        lockPredicates,
+        sql` AND `,
+      )} FOR UPDATE`.execute(trx);
+
+      const lockRow = lockResult.rows[0];
+      if (!lockRow) {
+        throw new AppError('NOT_FOUND');
+      }
+
+      const matchedRules = rules.filter(
+        (rule, idx) => rule.rowFilter === null || lockRow[`__r${idx}`] === true,
+      );
+      if (matchedRules.length === 0) {
+        throw new AppError('NOT_FOUND');
+      }
+
+      const perKeyCheckFilters: FilterNode[] = [];
+      for (const key of writtenKeys) {
+        const matchedRulesForKey = matchedRules.filter(
+          (r) => r.fields === '*' || r.fields.has(key),
+        );
+        if (matchedRulesForKey.length === 0) {
+          throw new AppError('NOT_FOUND');
+        }
+        if (!matchedRulesForKey.some((r) => r.checkFilter === null)) {
+          const combinedKeyCheck = combineFiltersWithOr(
+            matchedRulesForKey.map((r) => r.checkFilter),
+          );
+          if (combinedKeyCheck) {
+            perKeyCheckFilters.push(combinedKeyCheck);
+          }
+        }
+      }
+      effectiveCheckFilter = combineFiltersWithAnd(perKeyCheckFilters);
+
+      const updateResult = await sql<
+        Record<string, unknown>
+      >`UPDATE ${tableIdent} AS ${sql.id(
+        't',
+      )} SET ${sql.join(setAssignments, sql`, `)} WHERE ${sql.id(
+        't',
+        pkColumn,
+      )} = ${op.id} RETURNING ctid::text AS ${sql.id(CTID_COLUMN_ALIAS)}, *`.execute(trx);
+
+      const updated = updateResult.rows[0];
+      if (!updated) {
+        throw new AppError('NOT_FOUND');
+      }
+      const extracted = extractCtidAndCleanRow(updated);
+      savedCtid = extracted.ctid;
+      savedRow = extracted.cleanedRow;
+    } else {
+      const wherePredicates: Expression<SqlBool>[] = [
+        sql<SqlBool>`${sql.id('t', pkColumn)} = ${op.id}`,
+      ];
+      if (decision.rowFilter !== null) {
+        const rowExpr = await compilePolicyFilter(
+          decision.rowFilter,
+          tableSchema,
+          ctx,
+          trx,
+          maxDepth,
+        );
+        wherePredicates.push(sql<SqlBool>`(${rowExpr})`);
+      }
+
+      const updateResult = await sql<
+        Record<string, unknown>
+      >`UPDATE ${tableIdent} AS ${sql.id(
+        't',
+      )} SET ${sql.join(setAssignments, sql`, `)} WHERE ${sql.join(
+        wherePredicates,
+        sql` AND `,
+      )} RETURNING ctid::text AS ${sql.id(CTID_COLUMN_ALIAS)}, *`.execute(trx);
+
+      const updated = updateResult.rows[0];
+      if (!updated) {
+        throw new AppError('NOT_FOUND');
+      }
+      const extracted = extractCtidAndCleanRow(updated);
+      savedCtid = extracted.ctid;
+      savedRow = extracted.cleanedRow;
+      effectiveCheckFilter = decision.checkFilter;
     }
-    validateRecordId(op.id);
-
-    const pkColumnSchema = tableSchema.columns.get(pkColumn);
-    if (pkColumnSchema && !isSyntacticallyValidPkValue(op.id, pkColumnSchema)) {
-      throw new AppError('NOT_FOUND');
-    }
-
-    const wherePredicates: Expression<SqlBool>[] = [
-      sql<SqlBool>`${sql.id('t', pkColumn)} = ${op.id}`,
-    ];
-
-    if (decision.rowFilter) {
-      const rowExpr = await ctx.compileFilter(decision.rowFilter, tableSchema, {
-        schemaRegistry: ctx.schemaRegistry,
-        accessGate: ctx.accessGate,
-        actor: ctx.actor,
-        alias: 't',
-        executor: trx,
-      });
-      wherePredicates.push(rowExpr);
-    }
-
-    const deleteQuery = sql<
-      Record<string, unknown>
-    >`DELETE FROM ${tableIdent} AS ${sql.id(
-      't',
-    )} WHERE ${sql.join(wherePredicates, sql` AND `)} RETURNING *`;
-
-    const deleteResult = await deleteQuery.execute(trx);
-    const deleted = deleteResult.rows[0];
-    if (!deleted) {
-      throw new AppError('NOT_FOUND');
-    }
-    rawRow = deleted;
   }
 
-  if (
-    (op.action === 'create' || op.action === 'update') &&
-    effectiveCheckFilter !== null
-  ) {
-    await verifyAfterSaveCheckFilter(trx, tableSchema, rawRow, effectiveCheckFilter, ctx);
+  if (effectiveCheckFilter !== null) {
+    await verifyAfterSaveCheckFilter(
+      trx,
+      tableSchema,
+      savedCtid,
+      effectiveCheckFilter,
+      ctx,
+      maxDepth,
+    );
   }
 
-  const normalizedRow = normalizeRowValues(rawRow, tableSchema);
-  const sanitizedRow = stripWriteOnlyColumns(normalizedRow, tableSchema.name);
-  const visibleRecord = await filterReadableFields(sanitizedRow, tableSchema, ctx, trx);
+  const sanitizedRow = normalizeReturnedRow(
+    savedRow,
+    getNonWriteOnlyColumns(tableSchema),
+  );
+  const visibleRecord = await projectSavedRowForCaller(
+    trx,
+    tableSchema,
+    savedRow,
+    savedCtid,
+    ctx,
+    maxDepth,
+  );
 
   const event: WriteLifecycleEvent = {
     table: tableSchema.name,
@@ -289,11 +382,180 @@ export async function executeSingleWrite(
 
   for (const plugin of plugins) {
     if (plugin.onAfterWrite) {
-      await plugin.onAfterWrite([result.event]);
+      try {
+        await plugin.onAfterWrite([result.event]);
+      } catch (err) {
+        console.error(
+          JSON.stringify({
+            level: 'error',
+            event: 'plugin.after_write_failed',
+            plugin: plugin.name,
+            message: err instanceof Error ? err.message : 'Unknown plugin error',
+          }),
+        );
+      }
     }
   }
 
   return result.record;
+}
+
+async function executeDeleteInTransaction(
+  trx: Transaction<DynamicDatabase>,
+  id: string,
+  tableSchema: TableSchema,
+  tableIdent: ReturnType<typeof sql.id>,
+  decision: AccessDecision,
+  ctx: WriteContext,
+  maxDepth: number,
+): Promise<WriteOperationResult> {
+  const pkColumn = requireSinglePkColumn(tableSchema, 'delete');
+  validateRecordId(id);
+
+  const pkColumnSchema = tableSchema.columns.get(pkColumn);
+  if (pkColumnSchema && !isSyntacticallyValidPkValue(id, pkColumnSchema)) {
+    throw new AppError('NOT_FOUND');
+  }
+
+  const readDecision = await ctx.accessGate.authorizeTableAction(
+    ctx.actor,
+    tableSchema.name,
+    'read',
+    trx,
+  );
+  const readableColumns = getReadableColumns(tableSchema, readDecision);
+  const eventColumns = getNonWriteOnlyColumns(tableSchema);
+
+  const wherePredicates: Expression<SqlBool>[] = [
+    sql<SqlBool>`${sql.id('t', pkColumn)} = ${id}`,
+  ];
+  if (decision.rowFilter !== null) {
+    const deleteRowExpr = await compilePolicyFilter(
+      decision.rowFilter,
+      tableSchema,
+      ctx,
+      trx,
+      maxDepth,
+    );
+    wherePredicates.push(sql<SqlBool>`(${deleteRowExpr})`);
+  }
+
+  const returningItems: RawBuilder<unknown>[] = [sql`true AS ${sql.id('__deleted')}`];
+
+  for (let i = 0; i < eventColumns.length; i += 1) {
+    const col = eventColumns[i];
+    if (col) {
+      returningItems.push(sql`${sql.id('t', col.name)} AS ${sql.id(`__e${i}`)}`);
+    }
+  }
+
+  if (readDecision.allowed && readableColumns.length > 0) {
+    if (readDecision.rowFilter === null) {
+      returningItems.push(sql`true AS ${sql.id('__readable')}`);
+    } else {
+      const readRowExpr = await compilePolicyFilter(
+        readDecision.rowFilter,
+        tableSchema,
+        ctx,
+        trx,
+        maxDepth,
+      );
+      returningItems.push(
+        sql`(CASE WHEN (${readRowExpr}) THEN true ELSE false END) AS ${sql.id(
+          '__readable',
+        )}`,
+      );
+    }
+
+    const visibleSelects = await buildReadableColumnSelectExpressions(
+      readableColumns,
+      readDecision,
+      tableSchema,
+      ctx,
+      trx,
+      maxDepth,
+    );
+    returningItems.push(...visibleSelects);
+  }
+
+  const deleteResult = await sql<
+    Record<string, unknown>
+  >`DELETE FROM ${tableIdent} AS ${sql.id(
+    't',
+  )} WHERE ${sql.join(wherePredicates, sql` AND `)} RETURNING ${sql.join(
+    returningItems,
+    sql`, `,
+  )}`.execute(trx);
+
+  const deletedRow = deleteResult.rows[0];
+  if (!deletedRow) {
+    throw new AppError('NOT_FOUND');
+  }
+
+  const sanitizedRow = normalizeIndexedRow(deletedRow, eventColumns, '__e');
+  const visibleRecord =
+    readDecision.allowed && readableColumns.length > 0 && deletedRow.__readable === true
+      ? normalizeIndexedRow(deletedRow, readableColumns, '__v')
+      : {};
+
+  return {
+    record: visibleRecord,
+    event: {
+      table: tableSchema.name,
+      action: 'delete',
+      record: sanitizedRow,
+      actor: ctx.actor,
+    },
+  };
+}
+
+function requireSinglePkColumn(
+  tableSchema: TableSchema,
+  actionName: 'update' | 'delete',
+): string {
+  const pkColumn = tableSchema.primaryKey[0];
+  if (tableSchema.primaryKey.length !== 1 || !pkColumn) {
+    throw new AppError(
+      'BAD_REQUEST',
+      `Single-record ${actionName} requires a single-column primary key`,
+    );
+  }
+  return pkColumn;
+}
+
+function extractCtidAndCleanRow(row: Record<string, unknown>): {
+  ctid: string;
+  cleanedRow: Record<string, unknown>;
+} {
+  const rawCtid = row[CTID_COLUMN_ALIAS];
+  if (typeof rawCtid !== 'string' || rawCtid.length === 0) {
+    throw new AppError('INTERNAL_ERROR', 'Write operation did not return row ctid');
+  }
+  const cleanedRow: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(row)) {
+    if (key === CTID_COLUMN_ALIAS) {
+      continue;
+    }
+    setSafeProperty(cleanedRow, key, value);
+  }
+  return { ctid: rawCtid, cleanedRow };
+}
+
+function compilePolicyFilter(
+  filter: FilterNode,
+  tableSchema: TableSchema,
+  ctx: WriteContext,
+  trx: Transaction<DynamicDatabase>,
+  maxDepth: number,
+): Promise<Expression<SqlBool>> {
+  return ctx.compileFilter(filter, tableSchema, {
+    schemaRegistry: ctx.schemaRegistry,
+    accessGate: ctx.accessGate,
+    actor: ctx.actor,
+    alias: 't',
+    executor: trx,
+    maxDepth,
+  });
 }
 
 function validateRecordId(id: unknown): asserts id is string {
@@ -505,91 +767,283 @@ function prepareColumnValue(
 async function verifyAfterSaveCheckFilter(
   trx: Transaction<DynamicDatabase>,
   tableSchema: TableSchema,
-  savedRow: Record<string, unknown>,
+  savedCtid: string,
   checkFilter: FilterNode,
   ctx: WriteContext,
+  maxDepth: number,
 ): Promise<void> {
-  const checkExpr = await ctx.compileFilter(checkFilter, tableSchema, {
-    schemaRegistry: ctx.schemaRegistry,
-    accessGate: ctx.accessGate,
-    actor: ctx.actor,
-    alias: 't',
-    executor: trx,
-  });
-
-  const predicates: Expression<SqlBool>[] = [];
-
-  if (tableSchema.primaryKey.length > 0) {
-    for (const pkCol of tableSchema.primaryKey) {
-      const pkValue = savedRow[pkCol];
-      if (pkValue === null || pkValue === undefined) {
-        predicates.push(sql<SqlBool>`${sql.id('t', pkCol)} IS NULL`);
-      } else {
-        predicates.push(sql<SqlBool>`${sql.id('t', pkCol)} = ${pkValue}`);
-      }
-    }
-  } else {
-    for (const [colName, colSchema] of tableSchema.columns.entries()) {
-      if (
-        colSchema.udtName === 'json' ||
-        colSchema.udtName === 'jsonb' ||
-        colSchema.dataType === 'json' ||
-        colSchema.dataType === 'jsonb'
-      ) {
-        continue;
-      }
-      const colValue = savedRow[colName];
-      if (colValue === null || colValue === undefined) {
-        predicates.push(sql<SqlBool>`${sql.id('t', colName)} IS NULL`);
-      } else {
-        predicates.push(sql<SqlBool>`${sql.id('t', colName)} = ${colValue}`);
-      }
-    }
-  }
-
-  predicates.push(checkExpr);
+  const checkExpr = await compilePolicyFilter(
+    checkFilter,
+    tableSchema,
+    ctx,
+    trx,
+    maxDepth,
+  );
 
   const tableIdent = sql.id(tableSchema.schemaName, tableSchema.name);
   const verifiedResult = await sql<{ matched: number }>`SELECT 1 AS ${sql.id(
     'matched',
-  )} FROM ${tableIdent} AS ${sql.id('t')} WHERE ${sql.join(
-    predicates,
-    sql` AND `,
-  )} LIMIT 1`.execute(trx);
+  )} FROM ${tableIdent} AS ${sql.id('t')} WHERE ${sql.id(
+    't',
+    'ctid',
+  )} = ${savedCtid}::tid AND (${checkExpr}) LIMIT 1`.execute(trx);
 
   if (verifiedResult.rows.length === 0) {
     throw new AppError('VALIDATION_ERROR', 'Saved record violates policy check rules');
   }
 }
 
-function normalizeRowValues(
-  row: Record<string, unknown>,
-  tableSchema: TableSchema,
-): Record<string, unknown> {
-  const normalized: Record<string, unknown> = {};
+function getNonWriteOnlyColumns(tableSchema: TableSchema): ColumnSchema[] {
+  const cols: ColumnSchema[] = [];
+  for (const col of tableSchema.columns.values()) {
+    if (!isWriteOnlyColumn(tableSchema.name, col.name)) {
+      cols.push(col);
+    }
+  }
+  return cols;
+}
 
-  for (const [key, value] of Object.entries(row)) {
-    const col = tableSchema.columns.get(key);
-    setSafeProperty(normalized, key, normalizeSingleValue(value, col));
+function getReadableColumns(
+  tableSchema: TableSchema,
+  readDecision: AccessDecision,
+): ColumnSchema[] {
+  if (!readDecision.allowed) {
+    return [];
+  }
+  const cols: ColumnSchema[] = [];
+  for (const col of tableSchema.columns.values()) {
+    if (isWriteOnlyColumn(tableSchema.name, col.name)) {
+      continue;
+    }
+    if (readDecision.allowedFields === '*' || readDecision.allowedFields.has(col.name)) {
+      cols.push(col);
+    }
+  }
+  return cols;
+}
+
+type ColumnMaskRequirement =
+  | { kind: 'unmasked' }
+  | { kind: 'always_null' }
+  | { kind: 'conditional'; subsetKey: string; filter: FilterNode };
+
+function resolveColumnMaskRequirement(
+  colName: string,
+  rules: readonly NormalizedPolicyRule[],
+): ColumnMaskRequirement {
+  const grantingIndices: number[] = [];
+  const grantingRowFilters: Array<FilterNode | null> = [];
+
+  for (let i = 0; i < rules.length; i += 1) {
+    const rule = rules[i];
+    if (rule && (rule.fields === '*' || rule.fields.has(colName))) {
+      if (rule.rowFilter === null) {
+        return { kind: 'unmasked' };
+      }
+      grantingIndices.push(i);
+      grantingRowFilters.push(rule.rowFilter);
+    }
   }
 
+  if (grantingIndices.length === 0) {
+    return { kind: 'always_null' };
+  }
+
+  if (grantingIndices.length === rules.length) {
+    return { kind: 'unmasked' };
+  }
+
+  const combined = combineFiltersWithOr(grantingRowFilters);
+  if (!combined) {
+    return { kind: 'unmasked' };
+  }
+
+  return {
+    kind: 'conditional',
+    subsetKey: grantingIndices.join(','),
+    filter: combined,
+  };
+}
+
+function hasAnyRuleMaskedColumn(
+  readableColumns: readonly ColumnSchema[],
+  readDecision: AccessDecision,
+  isAdmin: boolean,
+): boolean {
+  const rules = readDecision.rules;
+  if (isAdmin || !rules || rules.length <= 1) {
+    return false;
+  }
+  for (const col of readableColumns) {
+    const req = resolveColumnMaskRequirement(col.name, rules);
+    if (req.kind !== 'unmasked') {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function buildReadableColumnSelectExpressions(
+  readableColumns: readonly ColumnSchema[],
+  readDecision: AccessDecision,
+  tableSchema: TableSchema,
+  ctx: WriteContext,
+  trx: Transaction<DynamicDatabase>,
+  maxDepth: number,
+): Promise<RawBuilder<unknown>[]> {
+  const rules = readDecision.rules;
+  const maskingRules =
+    !ctx.actor.isAdmin && rules !== undefined && rules.length > 1 ? rules : null;
+  const compiledSubsetCache = new Map<string, Expression<SqlBool>>();
+  const selects: RawBuilder<unknown>[] = [];
+
+  for (let i = 0; i < readableColumns.length; i += 1) {
+    const col = readableColumns[i];
+    if (!col) {
+      continue;
+    }
+    const aliasIdent = sql.id(`__v${i}`);
+    const colRef = sql.id('t', col.name);
+
+    if (!maskingRules) {
+      selects.push(sql`${colRef} AS ${aliasIdent}`);
+      continue;
+    }
+
+    const maskReq = resolveColumnMaskRequirement(col.name, maskingRules);
+    if (maskReq.kind === 'unmasked') {
+      selects.push(sql`${colRef} AS ${aliasIdent}`);
+      continue;
+    }
+
+    if (maskReq.kind === 'always_null') {
+      selects.push(sql`NULL AS ${aliasIdent}`);
+      continue;
+    }
+
+    let conditionExpr = compiledSubsetCache.get(maskReq.subsetKey);
+    if (!conditionExpr) {
+      conditionExpr = await compilePolicyFilter(
+        maskReq.filter,
+        tableSchema,
+        ctx,
+        trx,
+        maxDepth,
+      );
+      compiledSubsetCache.set(maskReq.subsetKey, conditionExpr);
+    }
+
+    selects.push(
+      sql`CASE WHEN (${conditionExpr}) THEN ${colRef} ELSE NULL END AS ${aliasIdent}`,
+    );
+  }
+
+  return selects;
+}
+
+async function projectSavedRowForCaller(
+  trx: Transaction<DynamicDatabase>,
+  tableSchema: TableSchema,
+  savedRow: Record<string, unknown>,
+  savedCtid: string,
+  ctx: WriteContext,
+  maxDepth: number,
+): Promise<Record<string, unknown>> {
+  const readDecision = await ctx.accessGate.authorizeTableAction(
+    ctx.actor,
+    tableSchema.name,
+    'read',
+    trx,
+  );
+
+  if (!readDecision.allowed) {
+    return {};
+  }
+
+  const readableColumns = getReadableColumns(tableSchema, readDecision);
+  if (readableColumns.length === 0) {
+    return {};
+  }
+
+  const needsRuleMasking = hasAnyRuleMaskedColumn(
+    readableColumns,
+    readDecision,
+    ctx.actor.isAdmin,
+  );
+
+  if (readDecision.rowFilter === null && !needsRuleMasking) {
+    return normalizeReturnedRow(savedRow, readableColumns);
+  }
+
+  const selectItems = await buildReadableColumnSelectExpressions(
+    readableColumns,
+    readDecision,
+    tableSchema,
+    ctx,
+    trx,
+    maxDepth,
+  );
+
+  const wherePredicates: Expression<SqlBool>[] = [
+    sql<SqlBool>`${sql.id('t', 'ctid')} = ${savedCtid}::tid`,
+  ];
+
+  if (readDecision.rowFilter !== null) {
+    const readRowExpr = await compilePolicyFilter(
+      readDecision.rowFilter,
+      tableSchema,
+      ctx,
+      trx,
+      maxDepth,
+    );
+    wherePredicates.push(sql<SqlBool>`(${readRowExpr})`);
+  }
+
+  const tableIdent = sql.id(tableSchema.schemaName, tableSchema.name);
+  const projResult = await sql<Record<string, unknown>>`SELECT ${sql.join(
+    selectItems,
+    sql`, `,
+  )} FROM ${tableIdent} AS ${sql.id('t')} WHERE ${sql.join(
+    wherePredicates,
+    sql` AND `,
+  )} LIMIT 1`.execute(trx);
+
+  const projRow = projResult.rows[0];
+  if (!projRow) {
+    return {};
+  }
+
+  return normalizeIndexedRow(projRow, readableColumns, '__v');
+}
+
+function normalizeReturnedRow(
+  row: Record<string, unknown>,
+  columns: readonly ColumnSchema[],
+): Record<string, unknown> {
+  const normalized: Record<string, unknown> = {};
+  for (const col of columns) {
+    setSafeProperty(normalized, col.name, normalizeSingleValue(row[col.name], col));
+  }
   return normalized;
 }
 
-function stripWriteOnlyColumns(
+function normalizeIndexedRow(
   row: Record<string, unknown>,
-  tableName: string,
+  columns: readonly ColumnSchema[],
+  aliasPrefix: string,
 ): Record<string, unknown> {
-  const sanitized: Record<string, unknown> = {};
-
-  for (const [key, value] of Object.entries(row)) {
-    if (isWriteOnlyColumn(tableName, key)) {
-      continue;
+  const normalized: Record<string, unknown> = {};
+  for (let i = 0; i < columns.length; i += 1) {
+    const col = columns[i];
+    if (col) {
+      setSafeProperty(
+        normalized,
+        col.name,
+        normalizeSingleValue(row[`${aliasPrefix}${i}`], col),
+      );
     }
-    setSafeProperty(sanitized, key, value);
   }
-
-  return sanitized;
+  return normalized;
 }
 
 function formatLargeIntegerScalar(val: unknown): string {
@@ -631,39 +1085,6 @@ function normalizeSingleValue(value: unknown, column: ColumnSchema | undefined):
   }
 
   return value;
-}
-
-async function filterReadableFields(
-  row: Record<string, unknown>,
-  tableSchema: TableSchema,
-  ctx: WriteContext,
-  trx: Transaction<DynamicDatabase>,
-): Promise<Record<string, unknown>> {
-  const readDecision = await ctx.accessGate.authorizeTableAction(
-    ctx.actor,
-    tableSchema.name,
-    'read',
-    trx,
-  );
-
-  if (!readDecision.allowed) {
-    return {};
-  }
-
-  if (readDecision.allowedFields !== '*') {
-    const filtered: Record<string, unknown> = {};
-    for (const [key, value] of Object.entries(row)) {
-      if (
-        readDecision.allowedFields.has(key) &&
-        !isWriteOnlyColumn(tableSchema.name, key)
-      ) {
-        setSafeProperty(filtered, key, value);
-      }
-    }
-    return filtered;
-  }
-
-  return row;
 }
 
 function setSafeProperty(

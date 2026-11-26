@@ -42,7 +42,7 @@
 - [ ] Add magic links, Google, and GitHub sign-in providers
 - [ ] Add Clerk and enterprise SSO token verification
 - [ ] Add expiring policy grants, approval flows, and optional policy lookup caching
-      Definition of Done: External providers and revocable user tokens plug into the exact same `RequestActor` and policy check pipeline.
+      Definition of Done: External providers and revocable user tokens plug into the exact same user identity and permission check.
 
 ### Platform Extensions
 
@@ -82,7 +82,7 @@
 > goal: Trigger multi-step automations from data changes, schedules, or webhooks using a Postgres-backed queue with no Redis dependency.
 
 - [ ] Write workflows spec
-- [ ] Build `system_flows`, `system_flow_steps`, `system_flow_runs`, and `system_jobs` queue with retries, delays, and crash recovery
+- [ ] Build the workflow runner and `system_jobs` Postgres queue with retries, delays, and crash recovery
 - [ ] Support data triggers, cron schedules, webhooks (`/system/hooks/<name>`), and steps executing under a chosen user's policies
       Definition of Done: Workflows trigger reliably after committed writes or webhooks, survive server restarts via `system_jobs`, and enforce user policies on every step.
 

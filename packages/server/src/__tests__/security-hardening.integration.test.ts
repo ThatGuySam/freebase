@@ -5,6 +5,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   createBaasServer,
   hashPassword,
+  loadServerConfig,
   type BaasServerInstance,
   type ServerPlugin,
   type WriteLifecycleEvent,
@@ -78,7 +79,7 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
       DELETE FROM system_user_roles;
       DELETE FROM system_roles;
       DELETE FROM system_policies;
-      TRUNCATE project_tags, tags, tasks, projects RESTART IDENTITY CASCADE;
+      TRUNCATE audit_events_nopk, project_tags, tags, tasks, projects RESTART IDENTITY CASCADE;
     `);
   }
 
@@ -137,6 +138,11 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
 
       CREATE VIEW readonly_projects_view AS
         SELECT id, name, title, status FROM projects;
+
+      CREATE TABLE audit_events_nopk (
+        event_type text NOT NULL,
+        payload jsonb NOT NULL
+      );
     `);
 
     await server.refreshSchema();
@@ -1104,6 +1110,602 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
         .set('Authorization', `Bearer ${adminAccessToken}`);
       expect(adminGetUserRes.status).toBe(404);
       expect(readBody<ApiErrorResponse>(adminGetUserRes)).toEqual(expectedNotFoundBody);
+    });
+  });
+
+  describe('7. Multi-Rule CASE WHEN Masking Across PATCH, Filter, Cursor Sort & Aggregates', () => {
+    let adminPublishedProjectId = '';
+    let bobPublishedProjectId = '';
+    let bobDraftProjectId = '';
+
+    beforeAll(async () => {
+      await resetPoliciesAndProjectData();
+
+      const adminPubRes = await request(server.app)
+        .post('/projects')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          name: 'Admin Flagship',
+          title: 'Admin Published Project',
+          status: 'published',
+          pinned: false,
+          internal_budget: 950000,
+          owner_user_id: adminUserId,
+        });
+      expect(adminPubRes.status).toBe(201);
+      adminPublishedProjectId = String(
+        readBody<ApiItemResponse<IdRecord>>(adminPubRes).data.id,
+      );
+
+      const bobPubRes = await request(server.app)
+        .post('/projects')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          name: 'Bob Launch',
+          title: 'Bob Published Project',
+          status: 'published',
+          pinned: false,
+          internal_budget: 42000,
+          owner_user_id: bobId,
+        });
+      expect(bobPubRes.status).toBe(201);
+      bobPublishedProjectId = String(
+        readBody<ApiItemResponse<IdRecord>>(bobPubRes).data.id,
+      );
+
+      const bobDraftRes = await request(server.app)
+        .post('/projects')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          name: 'Bob Secret Draft',
+          title: 'Bob Draft Project',
+          status: 'draft',
+          pinned: false,
+          internal_budget: 18500,
+          owner_user_id: bobId,
+        });
+      expect(bobDraftRes.status).toBe(201);
+      bobDraftProjectId = String(
+        readBody<ApiItemResponse<IdRecord>>(bobDraftRes).data.id,
+      );
+
+      const policyRes = await request(server.app)
+        .post('/system/policies')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          name: 'bob-multi-rule-masking-projects',
+          rules: [
+            {
+              table: 'projects',
+              action: 'read',
+              fields: ['id', 'title', 'status', 'pinned'],
+              rowFilter: { status: { _equals: 'published' } },
+            },
+            {
+              table: 'projects',
+              action: 'read',
+              fields: ['id', 'title', 'status', 'pinned', 'internal_budget'],
+              rowFilter: { owner_user_id: { _equals: '$CURRENT_USER' } },
+            },
+            {
+              table: 'projects',
+              action: 'update',
+              fields: ['pinned'],
+              rowFilter: { status: { _equals: 'published' } },
+            },
+          ],
+        });
+      expect(policyRes.status).toBe(201);
+
+      const grantRes = await request(server.app)
+        .post('/system/user_policies')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          user_id: bobId,
+          policy_id: readBody<ApiItemResponse<StringIdRecord>>(policyRes).data.id,
+        });
+      expect(grantRes.status).toBe(201);
+    });
+
+    afterAll(async () => {
+      await resetPoliciesAndProjectData();
+    });
+
+    it('masks internal_budget to null in PATCH response when Bob pins Admin published project', async () => {
+      const patchRes = await request(server.app)
+        .patch(`/projects/${adminPublishedProjectId}`)
+        .set('Authorization', `Bearer ${bobAccessToken}`)
+        .send({ pinned: true });
+
+      expect(patchRes.status).toBe(200);
+      const patched = readBody<
+        ApiItemResponse<{
+          id: string;
+          title: string;
+          status: string;
+          pinned: boolean;
+          internal_budget: number | null;
+        }>
+      >(patchRes).data;
+
+      expect(patched).toEqual({
+        id: adminPublishedProjectId,
+        title: 'Admin Published Project',
+        status: 'published',
+        pinned: true,
+        internal_budget: null,
+      });
+    });
+
+    it('masks internal_budget in client filter so _greater_than 500000 never matches Admin published project', async () => {
+      const highBudgetFilterRes = await request(server.app)
+        .get('/projects')
+        .query({
+          filter: JSON.stringify({
+            internal_budget: { _greater_than: 500000 },
+          }),
+        })
+        .set('Authorization', `Bearer ${bobAccessToken}`);
+
+      expect(highBudgetFilterRes.status).toBe(200);
+      expect(readBody<ApiListResponse>(highBudgetFilterRes).data).toEqual([]);
+
+      // Sanity check: filtering on Bob's own budget range still matches Bob's project
+      const bobBudgetFilterRes = await request(server.app)
+        .get('/projects')
+        .query({
+          filter: JSON.stringify({
+            internal_budget: { _greater_than: 20000 },
+          }),
+        })
+        .set('Authorization', `Bearer ${bobAccessToken}`);
+
+      expect(bobBudgetFilterRes.status).toBe(200);
+      const matched = readBody<ApiListResponse<IdRecord>>(bobBudgetFilterRes).data;
+      expect(matched).toHaveLength(1);
+      expect(String(matched[0]?.id)).toBe(bobPublishedProjectId);
+    });
+
+    it('masks internal_budget in aggregate max and groupBy so Admin 950000 is never leaked', async () => {
+      const maxAggRes = await request(server.app)
+        .get('/projects')
+        .query({
+          aggregate: JSON.stringify({ max: ['internal_budget'] }),
+        })
+        .set('Authorization', `Bearer ${bobAccessToken}`);
+
+      expect(maxAggRes.status).toBe(200);
+      const maxRows =
+        readBody<ApiListResponse<{ max: { internal_budget: number | null } }>>(
+          maxAggRes,
+        ).data;
+      expect(maxRows).toEqual([{ max: { internal_budget: 42000 } }]);
+
+      const groupByRes = await request(server.app)
+        .get('/projects')
+        .query({
+          aggregate: JSON.stringify({ count: ['*'] }),
+          groupBy: 'internal_budget',
+        })
+        .set('Authorization', `Bearer ${bobAccessToken}`);
+
+      expect(groupByRes.status).toBe(200);
+      const groupedRows = readBody<
+        ApiListResponse<{
+          internal_budget: number | null;
+          count: { '*': number };
+        }>
+      >(groupByRes).data;
+      expect(groupedRows).toEqual([
+        { internal_budget: 18500, count: { '*': 1 } },
+        { internal_budget: 42000, count: { '*': 1 } },
+        { internal_budget: null, count: { '*': 1 } },
+      ]);
+      expect(JSON.stringify(groupByRes.body)).not.toContain('950000');
+    });
+
+    it('never leaks 950000 in rows or meta.next_cursor on sort=-internal_budget with meta=cursor', async () => {
+      const singlePageRes = await request(server.app)
+        .get('/projects')
+        .query({
+          sort: '-internal_budget',
+          limit: 10,
+          meta: 'cursor',
+        })
+        .set('Authorization', `Bearer ${bobAccessToken}`);
+
+      expect(singlePageRes.status).toBe(200);
+      const singlePageBody = readBody<
+        ApiListResponse<{
+          id: string;
+          internal_budget: number | null;
+        }>
+      >(singlePageRes);
+
+      expect(singlePageBody.data.map((r) => r.id)).toEqual([
+        adminPublishedProjectId,
+        bobPublishedProjectId,
+        bobDraftProjectId,
+      ]);
+      expect(singlePageBody.data.map((r) => r.internal_budget)).toEqual([
+        null,
+        42000,
+        18500,
+      ]);
+      expect(singlePageBody.meta?.next_cursor).toBeNull();
+      expect(JSON.stringify(singlePageRes.body)).not.toContain('950000');
+
+      // Walk 1-row pages so meta.next_cursor is non-null on Admin's row and verify cursor payload
+      const collectedIds: string[] = [];
+      let afterCursor: string | undefined;
+
+      for (let pageIdx = 0; pageIdx < 4; pageIdx += 1) {
+        const pageRes = await request(server.app)
+          .get('/projects')
+          .query({
+            sort: '-internal_budget',
+            limit: 1,
+            meta: 'cursor',
+            ...(afterCursor !== undefined ? { after: afterCursor } : {}),
+          })
+          .set('Authorization', `Bearer ${bobAccessToken}`);
+
+        expect(pageRes.status).toBe(200);
+        expect(JSON.stringify(pageRes.body)).not.toContain('950000');
+
+        const pageBody =
+          readBody<ApiListResponse<{ id: string; internal_budget: number | null }>>(
+            pageRes,
+          );
+        for (const row of pageBody.data) {
+          expect(row.internal_budget).not.toBe(950000);
+          collectedIds.push(row.id);
+        }
+
+        const nextCursor = pageBody.meta?.next_cursor;
+        if (typeof nextCursor === 'string') {
+          const payloadSegment = nextCursor.split('.')[0] ?? '';
+          const decodedCursorJson = Buffer.from(payloadSegment, 'base64url').toString(
+            'utf8',
+          );
+          expect(decodedCursorJson).not.toContain('950000');
+          afterCursor = nextCursor;
+        } else {
+          break;
+        }
+      }
+
+      expect(collectedIds).toEqual([
+        adminPublishedProjectId,
+        bobPublishedProjectId,
+        bobDraftProjectId,
+      ]);
+    });
+  });
+
+  describe('8. Cross-Rule (rowFilter, checkFilter) Splicing Blocked on PATCH', () => {
+    let bobDraftId = '';
+
+    beforeAll(async () => {
+      await resetPoliciesAndProjectData();
+
+      const seedRes = await request(server.app)
+        .post('/projects')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          name: 'Bob Splicing Target',
+          title: 'Pre-Update Draft Unpinned',
+          status: 'draft',
+          pinned: false,
+          owner_user_id: bobId,
+        });
+      expect(seedRes.status).toBe(201);
+      bobDraftId = String(readBody<ApiItemResponse<IdRecord>>(seedRes).data.id);
+
+      // Two update rules on the SAME column (`status`):
+      // - Rule 1 matches the pre-update row (owner_user_id = $CURRENT_USER) and requires status = 'draft'
+      // - Rule 2 does NOT match the pre-update row (pinned = true is false) and has checkFilter: null
+      const policyRes = await request(server.app)
+        .post('/system/policies')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          name: 'bob-overlapping-status-update-rules',
+          rules: [
+            {
+              table: 'projects',
+              action: 'read',
+              fields: ['id', 'title', 'status', 'pinned'],
+            },
+            {
+              table: 'projects',
+              action: 'update',
+              fields: ['status'],
+              rowFilter: { owner_user_id: { _equals: '$CURRENT_USER' } },
+              checkFilter: { status: { _equals: 'draft' } },
+            },
+            {
+              table: 'projects',
+              action: 'update',
+              fields: ['status'],
+              rowFilter: { pinned: { _equals: true } },
+              checkFilter: null,
+            },
+          ],
+        });
+      expect(policyRes.status).toBe(201);
+
+      const grantRes = await request(server.app)
+        .post('/system/user_policies')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          user_id: bobId,
+          policy_id: readBody<ApiItemResponse<StringIdRecord>>(policyRes).data.id,
+        });
+      expect(grantRes.status).toBe(201);
+    });
+
+    afterAll(async () => {
+      await resetPoliciesAndProjectData();
+    });
+
+    it('rolls back PATCH to status="published" with 422 VALIDATION_ERROR instead of splicing unmatched Rule 2 checkFilter: null', async () => {
+      const patchRes = await request(server.app)
+        .patch(`/projects/${bobDraftId}`)
+        .set('Authorization', `Bearer ${bobAccessToken}`)
+        .send({ status: 'published' });
+
+      expect(patchRes.status).toBe(422);
+      expect(readBody<ApiErrorResponse>(patchRes).error.code).toBe('VALIDATION_ERROR');
+
+      const dbCheck = await pg.pool.query<{ status: string }>(
+        `SELECT status FROM projects WHERE id = $1::bigint`,
+        [bobDraftId],
+      );
+      expect(dbCheck.rows[0]).toEqual({ status: 'draft' });
+    });
+  });
+
+  describe('9. Wildcard table="*" Blocked on system_* Tables', () => {
+    beforeAll(async () => {
+      await resetPoliciesAndProjectData();
+
+      const wildcardPolicyRes = await request(server.app)
+        .post('/system/policies')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          name: 'bob-wildcard-all-user-tables',
+          rules: [
+            {
+              table: '*',
+              action: '*',
+              fields: '*',
+            },
+          ],
+        });
+      expect(wildcardPolicyRes.status).toBe(201);
+
+      const grantRes = await request(server.app)
+        .post('/system/user_policies')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          user_id: bobId,
+          policy_id: readBody<ApiItemResponse<StringIdRecord>>(wildcardPolicyRes).data.id,
+        });
+      expect(grantRes.status).toBe(201);
+    });
+
+    afterAll(async () => {
+      await resetPoliciesAndProjectData();
+    });
+
+    it('still returns 404 NOT_FOUND for GET /system/users and POST /system/policies while allowing user tables', async () => {
+      const getSystemUsersRes = await request(server.app)
+        .get('/system/users')
+        .set('Authorization', `Bearer ${bobAccessToken}`);
+      expect(getSystemUsersRes.status).toBe(404);
+      expect(readBody<ApiErrorResponse>(getSystemUsersRes).error.code).toBe('NOT_FOUND');
+
+      const postSystemPoliciesRes = await request(server.app)
+        .post('/system/policies')
+        .set('Authorization', `Bearer ${bobAccessToken}`)
+        .send({
+          name: 'attempted-self-escalation',
+          rules: [{ table: 'system_users', action: '*', fields: '*' }],
+        });
+      expect(postSystemPoliciesRes.status).toBe(404);
+      expect(readBody<ApiErrorResponse>(postSystemPoliciesRes).error.code).toBe(
+        'NOT_FOUND',
+      );
+
+      // User tables ARE accessible via `{ table: '*', action: '*', fields: '*' }`
+      const createProjectRes = await request(server.app)
+        .post('/projects')
+        .set('Authorization', `Bearer ${bobAccessToken}`)
+        .send({
+          name: 'Wildcard User Table Project',
+          title: 'Allowed User Table Write',
+          status: 'draft',
+        });
+      expect(createProjectRes.status).toBe(201);
+
+      const listProjectsRes = await request(server.app)
+        .get('/projects')
+        .set('Authorization', `Bearer ${bobAccessToken}`);
+      expect(listProjectsRes.status).toBe(200);
+      expect(readBody<ApiListResponse>(listProjectsRes).data).toHaveLength(1);
+    });
+  });
+
+  describe('10. PK-less Table ctid checkFilter Enforcement', () => {
+    beforeAll(async () => {
+      await resetPoliciesAndProjectData();
+
+      const policyRes = await request(server.app)
+        .post('/system/policies')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          name: 'bob-nopk-audit-events',
+          rules: [
+            {
+              table: 'audit_events_nopk',
+              action: 'read',
+              fields: ['event_type', 'payload'],
+            },
+            {
+              table: 'audit_events_nopk',
+              action: 'create',
+              fields: ['event_type', 'payload'],
+              checkFilter: {
+                payload: { _not_contains: 'forbidden_secret' },
+              },
+            },
+          ],
+        });
+      expect(policyRes.status).toBe(201);
+
+      const grantRes = await request(server.app)
+        .post('/system/user_policies')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          user_id: bobId,
+          policy_id: readBody<ApiItemResponse<StringIdRecord>>(policyRes).data.id,
+        });
+      expect(grantRes.status).toBe(201);
+    });
+
+    afterAll(async () => {
+      await resetPoliciesAndProjectData();
+    });
+
+    it('rejects and rolls back a second row with identical scalar column when its jsonb payload violates checkFilter', async () => {
+      // 1. Insert first valid row on PK-less table
+      const validInsertRes = await request(server.app)
+        .post('/audit_events_nopk')
+        .set('Authorization', `Bearer ${bobAccessToken}`)
+        .send({
+          event_type: 'user.signup',
+          payload: { tier: 'standard', ok: true },
+        });
+      expect(validInsertRes.status).toBe(201);
+      expect(readBody<ApiItemResponse>(validInsertRes).data).toEqual({
+        event_type: 'user.signup',
+        payload: { tier: 'standard', ok: true },
+      });
+
+      // 2. Insert second row with the EXACT same scalar column `event_type` ("user.signup")
+      //    but a `checkFilter`-violating `jsonb` value — `ctid` check must inspect THIS row and roll back!
+      const violatingInsertRes = await request(server.app)
+        .post('/audit_events_nopk')
+        .set('Authorization', `Bearer ${bobAccessToken}`)
+        .send({
+          event_type: 'user.signup',
+          payload: { tier: 'enterprise', leak: 'forbidden_secret' },
+        });
+      expect(violatingInsertRes.status).toBe(422);
+      expect(readBody<ApiErrorResponse>(violatingInsertRes).error.code).toBe(
+        'VALIDATION_ERROR',
+      );
+
+      const dbRows = await pg.pool.query<{
+        event_type: string;
+        payload: Record<string, unknown>;
+      }>(`SELECT event_type, payload FROM audit_events_nopk`);
+      expect(dbRows.rows).toEqual([
+        {
+          event_type: 'user.signup',
+          payload: { tier: 'standard', ok: true },
+        },
+      ]);
+    });
+  });
+
+  describe('11. 256-Byte Password Cap DoS Guard & Production Placeholder Secret Guard', () => {
+    it('returns 401 UNAUTHORIZED on POST /system/login with a 1,000-char password and 422 VALIDATION_ERROR on POST /system/password-reset/confirm with a 300-char password', async () => {
+      const oversizedLoginRes = await request(server.app)
+        .post('/system/login')
+        .send({
+          email: 'bob@example.com',
+          password: 'p'.repeat(1000),
+        });
+      expect(oversizedLoginRes.status).toBe(401);
+      expect(readBody<ApiErrorResponse>(oversizedLoginRes).error.code).toBe(
+        'UNAUTHORIZED',
+      );
+
+      const oversizedResetConfirmRes = await request(server.app)
+        .post('/system/password-reset/confirm')
+        .send({
+          token: 'non-empty-reset-token',
+          new_password: 'n'.repeat(300),
+        });
+      expect(oversizedResetConfirmRes.status).toBe(422);
+      expect(readBody<ApiErrorResponse>(oversizedResetConfirmRes).error.code).toBe(
+        'VALIDATION_ERROR',
+      );
+    });
+
+    it('rejects .env.example placeholder secrets, short (< 32 char) secrets, and default ADMIN_PASSWORD when NODE_ENV is production', () => {
+      const validProdCursorSecret = 'prod-cursor-secret-with-strong-entropy-012345';
+      const validProdJwtSecret = 'prod-jwt-secret-with-strong-entropy-0123456789';
+      const baseProdEnv: NodeJS.ProcessEnv = {
+        NODE_ENV: 'production',
+        DATABASE_URL: 'postgres://localhost:5432/baas',
+      };
+
+      // Rejects .env.example placeholder JWT_SECRET (even though >= 32 chars)
+      expect(() =>
+        loadServerConfig({
+          ...baseProdEnv,
+          CURSOR_SECRET: validProdCursorSecret,
+          JWT_SECRET: 'change-me-in-production-jwt-secret-32-chars',
+        }),
+      ).toThrow(/JWT_SECRET/);
+
+      // Rejects .env.example placeholder CURSOR_SECRET (even though >= 32 chars)
+      expect(() =>
+        loadServerConfig({
+          ...baseProdEnv,
+          CURSOR_SECRET: 'change-me-in-production-cursor-secret-32-chars',
+          JWT_SECRET: validProdJwtSecret,
+        }),
+      ).toThrow(/CURSOR_SECRET/);
+
+      // Rejects short (< 32 char) CURSOR_SECRET and JWT_SECRET
+      expect(() =>
+        loadServerConfig({
+          ...baseProdEnv,
+          CURSOR_SECRET: 'short-cursor-secret-under-32',
+          JWT_SECRET: validProdJwtSecret,
+        }),
+      ).toThrow(/CURSOR_SECRET/);
+
+      expect(() =>
+        loadServerConfig({
+          ...baseProdEnv,
+          CURSOR_SECRET: validProdCursorSecret,
+          JWT_SECRET: 'short-jwt-secret-under-32',
+        }),
+      ).toThrow(/JWT_SECRET/);
+
+      // Rejects .env.example placeholder ADMIN_PASSWORD
+      expect(() =>
+        loadServerConfig({
+          ...baseProdEnv,
+          CURSOR_SECRET: validProdCursorSecret,
+          JWT_SECRET: validProdJwtSecret,
+          ADMIN_PASSWORD: 'change-me-admin-password',
+        }),
+      ).toThrow(/ADMIN_PASSWORD/);
+
+      // Accepts strong non-placeholder secrets in production
+      const accepted = loadServerConfig({
+        ...baseProdEnv,
+        CURSOR_SECRET: validProdCursorSecret,
+        JWT_SECRET: validProdJwtSecret,
+        ADMIN_PASSWORD: 'strong-unique-production-admin-password',
+      });
+      expect(accepted.cursorSecret).toBe(validProdCursorSecret);
+      expect(accepted.jwtSecret).toBe(validProdJwtSecret);
     });
   });
 });

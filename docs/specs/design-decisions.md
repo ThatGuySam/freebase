@@ -72,7 +72,7 @@ Full wire details in [`rest-api-and-foundation.md`](rest-api-and-foundation.md) 
 - **Live schema discovery:** Tables, views, columns, keys, and enums read at boot; warns on foreign keys missing an index.
 - **Connection pool:** Configurable pool size, SSL + custom CA cert, boot retries, per-request timeouts, clean shutdown.
 - **Errors & logs:** Secret-free request logs; clean database error mapping (`409` duplicate, `422` invalid data, `504` timeout).
-- **Tested on real Postgres:** 100 unit and integration tests against Postgres 14 and 16+.
+- **Tested on real Postgres:** 113 unit and integration tests against Postgres 14 and 16+.
 
 ### Instant REST API
 

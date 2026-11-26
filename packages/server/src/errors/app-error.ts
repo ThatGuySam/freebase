@@ -88,10 +88,12 @@ export function mapDatabaseError(
           baseDetails,
         );
       case '22P02':
+      case '22P05':
       case '22001':
       case '22003':
       case '22007':
       case '22008':
+      case '22021':
         return new AppError(
           'VALIDATION_ERROR',
           'Invalid value format or range for column type',

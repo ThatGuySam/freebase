@@ -1,4 +1,7 @@
 import { randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
+import { AppError } from '../errors/app-error.js';
+
+export const MAX_PASSWORD_BYTES = 256;
 
 const SALT_BYTES = 16;
 const KEY_LENGTH_BYTES = 64;
@@ -26,6 +29,9 @@ function isValidHexBytes(value: string): boolean {
 }
 
 export async function hashPassword(plainText: string): Promise<string> {
+  if (Buffer.byteLength(plainText, 'utf8') > MAX_PASSWORD_BYTES) {
+    throw new AppError('VALIDATION_ERROR', 'Password must not exceed 256 bytes');
+  }
   const salt = randomBytes(SALT_BYTES);
   const derivedKey = await deriveScryptKey(plainText, salt, KEY_LENGTH_BYTES);
   return `${HASH_PREFIX}$${salt.toString('hex')}$${derivedKey.toString('hex')}`;
@@ -35,6 +41,13 @@ export async function verifyPassword(
   plainText: string,
   storedHash: string,
 ): Promise<boolean> {
+  if (
+    plainText.length === 0 ||
+    Buffer.byteLength(plainText, 'utf8') > MAX_PASSWORD_BYTES
+  ) {
+    return false;
+  }
+
   const parts = storedHash.split('$');
   if (parts.length !== 3) {
     return false;

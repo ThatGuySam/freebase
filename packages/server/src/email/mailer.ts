@@ -79,7 +79,6 @@ export function createMailer(config: MailerConfig): Mailer {
             text: msg.text,
             ...(msg.html ? { html: msg.html } : {}),
           });
-          recordMessage(msg);
           return;
         }
 
@@ -107,7 +106,6 @@ export function createMailer(config: MailerConfig): Mailer {
               `Email webhook request failed with status ${response.status}`,
             );
           }
-          recordMessage(msg);
           return;
         }
 

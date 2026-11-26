@@ -1,4 +1,5 @@
 import {
+  combineFiltersWithOr,
   resolveFilterValue,
   type ComparisonOperator,
   type FieldComparisonNode,
@@ -96,6 +97,119 @@ export function escapeLikePattern(raw: string): string {
   return raw.replace(/[\\%_]/g, '\\$&');
 }
 
+/**
+ * Returns true if `columnName` is only granted by a strict subset of restricted rules
+ * in `readDecision.rules` and therefore requires `CASE WHEN` row-level masking.
+ */
+export function columnRequiresRuleMasking(
+  columnName: string,
+  readDecision: AccessDecision,
+  isAdmin: boolean,
+): boolean {
+  if (isAdmin || !readDecision.rules || readDecision.rules.length === 0) {
+    return false;
+  }
+
+  let grantingCount = 0;
+  for (const rule of readDecision.rules) {
+    if (rule.fields === '*' || rule.fields.has(columnName)) {
+      if (rule.rowFilter === null) {
+        return false;
+      }
+      grantingCount += 1;
+    }
+  }
+
+  return grantingCount < readDecision.rules.length;
+}
+
+/**
+ * Wraps `columnRef` in `(CASE WHEN <grantingRuleRowFilters> THEN <columnRef> ELSE NULL END)`
+ * whenever `columnName` is only granted by a subset of restricted rules in `readDecision.rules`.
+ * Returns `columnRef` wrapped as a safe `Expression` when no masking is needed.
+ */
+export async function buildRuleMaskedColumnSql(
+  columnRef: Expression<unknown>,
+  columnName: string,
+  tableSchema: TableSchema,
+  readDecision: AccessDecision,
+  compileContext: ExtendedCompileFilterContext,
+): Promise<Expression<unknown>> {
+  const state: InternalCompileState = {
+    nextSubqueryId: 0,
+    now: compileContext.now ?? new Date(),
+    readDecisionCache: new Map(),
+  };
+
+  return buildInternalRuleMaskedColumnSql(
+    columnRef,
+    columnName,
+    tableSchema,
+    readDecision,
+    compileContext,
+    state,
+  );
+}
+
+async function buildInternalRuleMaskedColumnSql(
+  columnRef: Expression<unknown>,
+  columnName: string,
+  tableSchema: TableSchema,
+  readDecision: AccessDecision,
+  compileContext: ExtendedCompileFilterContext,
+  state: InternalCompileState,
+): Promise<Expression<unknown>> {
+  if (
+    compileContext.actor.isAdmin ||
+    !readDecision.rules ||
+    readDecision.rules.length === 0
+  ) {
+    return new SafeSqlExpression(columnRef);
+  }
+
+  const rules = readDecision.rules;
+  const grantingRowFilters: FilterNode[] = [];
+  let grantingCount = 0;
+
+  for (const rule of rules) {
+    if (rule.fields === '*' || rule.fields.has(columnName)) {
+      grantingCount += 1;
+      if (rule.rowFilter === null) {
+        return new SafeSqlExpression(columnRef);
+      }
+      grantingRowFilters.push(rule.rowFilter);
+    }
+  }
+
+  if (grantingCount === rules.length) {
+    return new SafeSqlExpression(columnRef);
+  }
+
+  if (grantingCount === 0) {
+    return toSafeExpression(sql`NULL`);
+  }
+
+  const combinedGrantFilter = combineFiltersWithOr(grantingRowFilters);
+  if (!combinedGrantFilter) {
+    return new SafeSqlExpression(columnRef);
+  }
+
+  const grantingCond = await compileFilterNode(
+    combinedGrantFilter,
+    tableSchema,
+    {
+      ...compileContext,
+      depth: 0,
+      enforceFieldVisibility: false,
+    },
+    state,
+  );
+
+  return toSafeExpression(
+    sql`(CASE WHEN ${grantingCond} THEN ${columnRef} ELSE NULL END)`,
+  );
+}
+
 async function compileFilterNode(
   node: FilterNode,
   table: TableSchema,
@@ -175,8 +289,9 @@ async function compileComparisonNode(
     return toSafeExpression(sql<SqlBool>`false`);
   }
 
+  let decision: AccessDecision | undefined;
   if (context.enforceFieldVisibility) {
-    const decision = await getCachedReadDecision(context, table.name, state);
+    decision = await getCachedReadDecision(context, table.name, state);
     if (
       !decision.allowed ||
       (decision.allowedFields !== '*' && !decision.allowedFields.has(column.name))
@@ -205,24 +320,52 @@ async function compileComparisonNode(
     }
   }
 
-  const colRef = sql.id(context.alias, column.name);
+  const rawColRef = sql.id(context.alias, column.name);
+  let colRef: Expression<unknown> = rawColRef;
+  let isMasked = false;
+
+  if (
+    context.enforceFieldVisibility &&
+    decision &&
+    columnRequiresRuleMasking(column.name, decision, context.actor.isAdmin)
+  ) {
+    colRef = await buildInternalRuleMaskedColumnSql(
+      rawColRef,
+      column.name,
+      table,
+      decision,
+      context,
+      state,
+    );
+    isMasked = true;
+  }
+
   const resolvedValue = resolveFilterValue(rawValue, {
     currentUserId: context.actor.userId,
     now: state.now,
   });
 
   return toSafeExpression(
-    buildComparisonSql(colRef, column, node.operator, resolvedValue, table.name),
+    buildComparisonSql(
+      colRef,
+      column,
+      node.operator,
+      resolvedValue,
+      table.name,
+      isMasked,
+    ),
   );
 }
 
 function buildComparisonSql(
-  colRef: RawBuilder<unknown>,
+  colRef: Expression<unknown>,
   column: ColumnSchema,
   operator: ComparisonOperator,
   value: unknown,
   tableName: string,
+  isMasked = false,
 ): RawBuilder<SqlBool> {
+  const effectiveNullable = column.isNullable || isMasked;
   switch (operator) {
     case '_equals': {
       if (value === undefined) {
@@ -251,7 +394,7 @@ function buildComparisonSql(
         return sql<SqlBool>`${colRef} IS NOT NULL`;
       }
       assertScalarComparable(value, operator, column.name, tableName);
-      if (column.isNullable) {
+      if (effectiveNullable) {
         return sql<SqlBool>`(${colRef} <> ${value} OR ${colRef} IS NULL)`;
       }
       return sql<SqlBool>`${colRef} <> ${value}`;
@@ -339,7 +482,7 @@ function buildComparisonSql(
       if (hasNull) {
         return sql<SqlBool>`(${notInClause} AND ${colRef} IS NOT NULL)`;
       }
-      return column.isNullable
+      return effectiveNullable
         ? sql<SqlBool>`(${notInClause} OR ${colRef} IS NULL)`
         : notInClause;
     }

@@ -5,7 +5,7 @@ import type { DatabaseClient } from '../db/database-types.js';
 import { createMailer, type Mailer } from '../email/mailer.js';
 import { AppError } from '../errors/app-error.js';
 import { signAccessToken } from './jwt.js';
-import { hashPassword, verifyPassword } from './password-hash.js';
+import { hashPassword, MAX_PASSWORD_BYTES, verifyPassword } from './password-hash.js';
 
 const TOKEN_RANDOM_BYTES = 32;
 const MIN_PASSWORD_LENGTH = 8;
@@ -101,6 +101,10 @@ export class PasswordSignInProvider implements SignInProvider {
       rawPassword.length === 0
     ) {
       throw new AppError('BAD_REQUEST', 'Email and password are required');
+    }
+
+    if (Buffer.byteLength(rawPassword, 'utf8') > MAX_PASSWORD_BYTES) {
+      throw new AppError('UNAUTHORIZED', 'Invalid email or password');
     }
 
     const normalizedEmail = rawEmail.trim().toLowerCase();
@@ -315,9 +319,14 @@ export function createAuthService(
       }
 
       const normalizedEmail = email.trim().toLowerCase();
+      const rawToken = generateRandomToken();
+      const tokenHash = sha256Hex(rawToken);
+      const expiresAt = new Date(
+        Date.now() + config.passwordResetTtlSeconds * 1000,
+      ).toISOString();
 
-      const lookup = await dbClient.withTimeout(async (trx) => {
-        return sql<{ id: string; email: string }>`
+      const targetEmail = await dbClient.withTimeout(async (trx) => {
+        const lookup = await sql<{ id: string; email: string }>`
           SELECT id, email
           FROM ${sql.id(schema, 'system_users')}
           WHERE LOWER(email) = LOWER(${normalizedEmail})
@@ -325,21 +334,41 @@ export function createAuthService(
             AND kind = 'human'
             AND email IS NOT NULL
           LIMIT 1
+          FOR UPDATE
         `.execute(trx);
-      });
 
-      const user = lookup.rows[0];
-      if (!user) {
-        return { success: true };
-      }
+        const user = lookup.rows[0];
+        if (!user) {
+          return null;
+        }
 
-      const rawToken = generateRandomToken();
-      const tokenHash = sha256Hex(rawToken);
-      const expiresAt = new Date(
-        Date.now() + config.passwordResetTtlSeconds * 1000,
-      ).toISOString();
+        await sql`
+          DELETE FROM ${sql.id(schema, 'system_password_resets')}
+          WHERE user_id = ${user.id}::uuid
+            AND expires_at <= now()
+        `.execute(trx);
 
-      await dbClient.withTimeout(async (trx) => {
+        const recentCheck = await sql<{ id: string }>`
+          SELECT id
+          FROM ${sql.id(schema, 'system_password_resets')}
+          WHERE user_id = ${user.id}::uuid
+            AND used_at IS NULL
+            AND expires_at > now()
+            AND created_at > now() - interval '60 seconds'
+          LIMIT 1
+        `.execute(trx);
+
+        if (recentCheck.rows.length > 0) {
+          return null;
+        }
+
+        await sql`
+          UPDATE ${sql.id(schema, 'system_password_resets')}
+          SET used_at = now()
+          WHERE user_id = ${user.id}::uuid
+            AND used_at IS NULL
+        `.execute(trx);
+
         await sql`
           INSERT INTO ${sql.id(schema, 'system_password_resets')} (
             user_id,
@@ -352,7 +381,13 @@ export function createAuthService(
             ${expiresAt}::timestamptz
           )
         `.execute(trx);
+
+        return user.email;
       });
+
+      if (!targetEmail) {
+        return { success: true };
+      }
 
       const separator = config.passwordResetUrlBase.includes('?') ? '&' : '?';
       const resetLink = `${config.passwordResetUrlBase}${separator}token=${encodeURIComponent(rawToken)}`;
@@ -360,7 +395,7 @@ export function createAuthService(
 
       try {
         await mailer.send({
-          to: user.email,
+          to: targetEmail,
           subject: 'Reset your password',
           text: `Use the following link to reset your password:\n\n${resetLink}\n\nThis link expires in ${ttlMinutes} minutes.`,
         });
@@ -388,8 +423,14 @@ export function createAuthService(
         );
       }
 
+      if (Buffer.byteLength(newPassword, 'utf8') > MAX_PASSWORD_BYTES) {
+        throw new AppError(
+          'VALIDATION_ERROR',
+          `Password must not exceed ${MAX_PASSWORD_BYTES} bytes`,
+        );
+      }
+
       const tokenHash = sha256Hex(token);
-      const newPasswordHash = await hashPassword(newPassword);
 
       await dbClient.withTimeout(async (trx) => {
         const claimed = await sql<{ user_id: string }>`
@@ -409,11 +450,19 @@ export function createAuthService(
           throw new AppError('BAD_REQUEST', 'Invalid or expired password reset token');
         }
 
+        const newPasswordHash = await hashPassword(newPassword);
+
         await sql`
           UPDATE ${sql.id(schema, 'system_users')}
           SET password_hash = ${newPasswordHash},
               updated_at = now()
           WHERE id = ${resetRow.user_id}::uuid
+        `.execute(trx);
+
+        await sql`
+          DELETE FROM ${sql.id(schema, 'system_password_resets')}
+          WHERE user_id = ${resetRow.user_id}::uuid
+            AND (expires_at <= now() OR used_at IS NULL)
         `.execute(trx);
 
         await sql`

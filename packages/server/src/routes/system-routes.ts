@@ -1,5 +1,6 @@
 import { Router as createExpressRouter, type Router } from 'express';
 import type { AccessGate } from '../access/access-gate.js';
+import type { ServerConfig } from '../config/server-config.js';
 import type { DatabaseClient } from '../db/database-types.js';
 import { AppError } from '../errors/app-error.js';
 import type { ServerPlugin } from '../plugins/server-plugin.js';
@@ -57,15 +58,17 @@ export function createSystemRouter(deps: SystemRouteDependencies): Router {
   });
 
   router.post('/batch', async (req, res) => {
+    const writeCtx = {
+      schemaRegistry: deps.getSchemaRegistry(),
+      accessGate: deps.accessGate,
+      actor: req.actor,
+      compileFilter: compileFilterToSql,
+      maxNestingDepth: deps.config.maxNestingDepth,
+    };
     const results = await executeBatchWrites(
       deps.dbClient,
       req.body as BatchWriteRequest,
-      {
-        schemaRegistry: deps.getSchemaRegistry(),
-        accessGate: deps.accessGate,
-        actor: req.actor,
-        compileFilter: compileFilterToSql,
-      },
+      writeCtx,
       { plugins: deps.plugins },
     );
 
@@ -140,6 +143,9 @@ export function createSystemRouter(deps: SystemRouteDependencies): Router {
   });
 
   const resolveSystemTable = (slug: string): TableSchema => {
+    if (!deps.config.enableSystemTables) {
+      throw new AppError('NOT_FOUND');
+    }
     const table = deps.getSchemaRegistry().systemRouteMap.get(slug);
     if (!table || table.isInternal) {
       throw new AppError('NOT_FOUND');
@@ -189,6 +195,7 @@ function ensureObjectBody(body: unknown): Record<string, unknown> {
 export interface SystemRouteDependencies {
   dbClient: DatabaseClient;
   accessGate: AccessGate;
+  config: ServerConfig;
   authService?: AuthService;
   getSchemaRegistry: () => SchemaRegistry;
   getOpenApiDocument: () => Record<string, unknown>;

@@ -32,15 +32,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
-        with:
-          version: 10
       - uses: actions/setup-node@v4
         with:
           node-version: 20
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm lint
+      - run: pnpm format:check
       - run: pnpm build
       - run: pnpm test
         env:
           TEST_DATABASE_URL: postgres://baas_test:baas_test_password@localhost:5432/baas_test
+      - name: Verify Docker image build
+        if: matrix.pg_version == '17'
+        run: docker build -t backend-in-a-box:ci .

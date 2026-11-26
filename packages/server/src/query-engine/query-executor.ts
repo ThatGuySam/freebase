@@ -32,11 +32,16 @@ import {
   buildOrderByClause,
   decodeCursor,
   encodeCursor,
+  isCursorSortableColumn,
   normalizeSortWithTiebreaker,
   parseSortInput,
   type SortSpec,
 } from './cursor.js';
-import { compileFilterToSql } from './filter-compiler.js';
+import {
+  buildRuleMaskedColumnSql,
+  columnRequiresRuleMasking,
+  compileFilterToSql,
+} from './filter-compiler.js';
 
 export type QueryEngineConfig = Pick<
   ServerConfig,
@@ -193,12 +198,29 @@ const NON_JSON_NATIVE_UDTS = new Set([
 const AGGREGATE_FUNCTIONS = ['count', 'sum', 'avg', 'min', 'max'] as const;
 type AggregateFunctionName = (typeof AGGREGATE_FUNCTIONS)[number];
 
-const NON_MIN_MAX_UDTS = new Set(['bool', 'json', 'jsonb', 'uuid']);
+const NON_MIN_MAX_UDTS = new Set([
+  'bytea',
+  'xml',
+  'point',
+  'polygon',
+  'circle',
+  'box',
+  'path',
+  'line',
+  'lseg',
+  'tsvector',
+  'tsquery',
+  'json',
+  'jsonb',
+  'bool',
+  'uuid',
+]);
 const MAX_LOGICAL_AST_DEPTH = 32;
 const MAX_IN_ARRAY_LENGTH = 5000;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const INTEGER_STR_RE = /^-?\d+$/;
+const NUMERIC_STR_RE = /^-?\d+(?:\.\d+)?$/;
 const INT2_MIN = -32768n;
 const INT2_MAX = 32767n;
 const INT4_MIN = -2147483648n;
@@ -218,34 +240,55 @@ export function isValidPrimaryKeyValue(
     return false;
   }
   const str = String(rawId);
-
-  switch (pkColumn.udtName) {
-    case 'uuid':
-      return UUID_RE.test(str);
-    case 'int2': {
-      if (!INTEGER_STR_RE.test(str)) {
-        return false;
-      }
-      const val = BigInt(str);
-      return val >= INT2_MIN && val <= INT2_MAX;
-    }
-    case 'int4': {
-      if (!INTEGER_STR_RE.test(str)) {
-        return false;
-      }
-      const val = BigInt(str);
-      return val >= INT4_MIN && val <= INT4_MAX;
-    }
-    case 'int8': {
-      if (!INTEGER_STR_RE.test(str)) {
-        return false;
-      }
-      const val = BigInt(str);
-      return val >= INT8_MIN && val <= INT8_MAX;
-    }
-    default:
-      return true;
+  if (str.includes('\0')) {
+    return false;
   }
+
+  if (pkColumn.enumValues && pkColumn.enumValues.length > 0) {
+    return pkColumn.enumValues.includes(str);
+  }
+
+  const udt = pkColumn.udtName.toLowerCase();
+  const dataType = pkColumn.dataType.toLowerCase();
+
+  if (udt === 'uuid' || dataType === 'uuid') {
+    return UUID_RE.test(str);
+  }
+
+  if (udt === 'int2' || dataType === 'smallint') {
+    if (!INTEGER_STR_RE.test(str)) {
+      return false;
+    }
+    const val = BigInt(str);
+    return val >= INT2_MIN && val <= INT2_MAX;
+  }
+
+  if (udt === 'int4' || dataType === 'integer') {
+    if (!INTEGER_STR_RE.test(str)) {
+      return false;
+    }
+    const val = BigInt(str);
+    return val >= INT4_MIN && val <= INT4_MAX;
+  }
+
+  if (udt === 'int8' || dataType === 'bigint') {
+    if (!INTEGER_STR_RE.test(str)) {
+      return false;
+    }
+    const val = BigInt(str);
+    return val >= INT8_MIN && val <= INT8_MAX;
+  }
+
+  if (
+    udt === 'numeric' ||
+    udt === 'decimal' ||
+    dataType === 'numeric' ||
+    dataType === 'decimal'
+  ) {
+    return NUMERIC_STR_RE.test(str);
+  }
+
+  return true;
 }
 
 /**
@@ -291,8 +334,9 @@ export function buildJsonObjectSql(
 export function formatColumnForJsonb(
   alias: string,
   column: ColumnSchema,
+  colRefOverride?: Expression<unknown>,
 ): RawBuilder<unknown> {
-  const colRef = sql.id(alias, column.name);
+  const colRef = colRefOverride ?? sql.id(alias, column.name);
 
   if (
     column.isLargeInteger ||
@@ -371,6 +415,8 @@ export async function executeListQuery(
     );
   }
 
+  const hasAfterCursor = params.after !== undefined && params.after !== '';
+
   if (params.offset !== undefined) {
     if (
       typeof params.offset !== 'number' ||
@@ -379,13 +425,15 @@ export async function executeListQuery(
     ) {
       throw new AppError('BAD_REQUEST', 'Offset must be a non-negative integer');
     }
-    if (params.offset > 0 && params.after !== undefined && params.after !== '') {
-      throw new AppError('BAD_REQUEST', 'Cannot combine offset and after cursor');
+    if (hasAfterCursor) {
+      throw new AppError(
+        'BAD_REQUEST',
+        'Cannot combine cursor pagination ("after") with "offset"',
+      );
     }
   }
 
   const metaFlags = parseMetaFlags(params.meta);
-  const hasAfterCursor = params.after !== undefined && params.after !== '';
   const includeCursor = hasAfterCursor || metaFlags.has('cursor');
   const includeTotalCount = metaFlags.has('total_count');
 
@@ -415,14 +463,54 @@ export async function executeListQuery(
   validateSortFields(userSort, params.table, rootDecision);
   const effectiveSort = normalizeSortWithTiebreaker(userSort, params.table.primaryKey);
 
-  if (includeCursor && effectiveSort.length === 0) {
-    throw new AppError(
-      'BAD_REQUEST',
-      `Cursor pagination on "${params.table.name}" requires an explicit sort field because the table has no primary key`,
-    );
+  if (includeCursor) {
+    if (params.table.primaryKey.length === 0) {
+      throw new AppError(
+        'BAD_REQUEST',
+        `Cursor pagination requires table "${params.table.name}" to have a primary key`,
+        { table: params.table.name },
+      );
+    }
+
+    validateSortFields(effectiveSort, params.table, rootDecision);
+
+    for (const spec of effectiveSort) {
+      const col = params.table.columns.get(spec.field);
+      if (col && !isCursorSortableColumn(col)) {
+        throw new AppError(
+          'BAD_REQUEST',
+          `Column "${col.name}" of type "${col.udtName}" cannot be used for cursor pagination`,
+          { table: params.table.name, field: col.name, type: col.udtName },
+        );
+      }
+    }
   }
 
   const rootAlias = '__root';
+  const sortColumnExpressions = new Map<string, Expression<unknown>>();
+  for (const spec of effectiveSort) {
+    if (columnRequiresRuleMasking(spec.field, rootDecision, params.actor.isAdmin)) {
+      const maskedExpr = await buildRuleMaskedColumnSql(
+        sql.id(rootAlias, spec.field),
+        spec.field,
+        params.table,
+        rootDecision,
+        {
+          schemaRegistry: params.schemaRegistry,
+          accessGate: params.accessGate,
+          actor: params.actor,
+          executor: params.db,
+          alias: rootAlias,
+          depth: 0,
+          maxDepth: params.config.maxNestingDepth,
+          enforceFieldVisibility: false,
+          now,
+        },
+      );
+      sortColumnExpressions.set(spec.field, maskedExpr);
+    }
+  }
+
   let cursorWhereExpr: Expression<SqlBool> | null = null;
   if (hasAfterCursor && params.after) {
     const decodedCursor = decodeCursor(
@@ -436,6 +524,7 @@ export async function executeListQuery(
       params.table,
       effectiveSort,
       decodedCursor.vals,
+      sortColumnExpressions,
     );
   }
 
@@ -520,7 +609,11 @@ export async function executeListQuery(
             );
           }
           selectColumns.push(
-            sql`${formatCursorBookmarkColumn(rootAlias, colSchema)} AS ${sql.id(`__ord_${i}`)}`,
+            sql`${formatCursorBookmarkColumn(
+              rootAlias,
+              colSchema,
+              sortColumnExpressions.get(spec.field),
+            )} AS ${sql.id(`__ord_${i}`)}`,
           );
         }
       }
@@ -532,7 +625,7 @@ export async function executeListQuery(
           : sql``;
       const orderBySql =
         effectiveSort.length > 0
-          ? sql` ORDER BY ${buildOrderByClause(rootAlias, effectiveSort)}`
+          ? sql` ORDER BY ${buildOrderByClause(rootAlias, effectiveSort, sortColumnExpressions)}`
           : sql``;
       const offsetSql =
         !hasAfterCursor && params.offset && params.offset > 0
@@ -785,6 +878,11 @@ export async function executeAggregateQuery(
 
   const normalizedAgg = parseAggregateSpec(params.aggregate);
   const groupByItems = parseGroupByInput(params.groupBy);
+  const effectiveLimit =
+    groupByItems.length > 0
+      ? (params.limit ??
+        Math.min(params.config.defaultPageLimit, params.config.maxPageLimit))
+      : params.limit;
 
   let requestedOutputCount = groupByItems.length;
   for (const fnName of AGGREGATE_FUNCTIONS) {
@@ -800,6 +898,30 @@ export async function executeAggregateQuery(
   }
 
   const rootAlias = '__root';
+  const rootMaskedColCache = new Map<string, Expression<unknown>>();
+
+  const getRootColumnExpr = async (colName: string): Promise<Expression<unknown>> => {
+    const cached = rootMaskedColCache.get(colName);
+    if (cached) {
+      return cached;
+    }
+    const rawRef = sql.id(rootAlias, colName);
+    const expr = columnRequiresRuleMasking(colName, rootDecision, params.actor.isAdmin)
+      ? await buildRuleMaskedColumnSql(rawRef, colName, params.table, rootDecision, {
+          schemaRegistry: params.schemaRegistry,
+          accessGate: params.accessGate,
+          actor: params.actor,
+          executor: params.db,
+          alias: rootAlias,
+          depth: 0,
+          maxDepth: params.config.maxNestingDepth,
+          enforceFieldVisibility: false,
+          now,
+        })
+      : toSafeExpression(rawRef);
+    rootMaskedColCache.set(colName, expr);
+    return expr;
+  };
 
   // Validate and build aggregate metric expressions
   const aggregateJsonEntries: Array<[string, RawBuilder<unknown>]> = [];
@@ -841,7 +963,11 @@ export async function executeAggregateQuery(
         assertMinMaxColumn(col, fnName, params.table.name);
       }
 
-      fnEntries.push([col.name, buildAggregateMetricSql(fnName, rootAlias, col)]);
+      const colExpr = await getRootColumnExpr(col.name);
+      fnEntries.push([
+        col.name,
+        buildAggregateMetricSql(fnName, rootAlias, col, colExpr),
+      ]);
     }
 
     aggregateJsonEntries.push([fnName, buildJsonObjectSql(fnEntries)]);
@@ -860,6 +986,10 @@ export async function executeAggregateQuery(
   ]);
   let nextJoinId = 0;
 
+  const groupByLateralAlias = '__gmask';
+  const lateralMaskedProjections: RawBuilder<unknown>[] = [];
+  let nextLateralMaskId = 0;
+
   const groupBySqlRefs: RawBuilder<unknown>[] = [];
   const groupByJsonEntries: Array<[string, RawBuilder<unknown>]> = [];
 
@@ -877,8 +1007,22 @@ export async function executeAggregateQuery(
           { table: params.table.name, field: groupItem },
         );
       }
-      groupBySqlRefs.push(sql`${sql.id(rootAlias, col.name)}`);
-      groupByJsonEntries.push([groupItem, formatColumnForJsonb(rootAlias, col)]);
+
+      if (columnRequiresRuleMasking(col.name, rootDecision, params.actor.isAdmin)) {
+        const maskedExpr = await getRootColumnExpr(col.name);
+        nextLateralMaskId += 1;
+        const maskColName = `__gm_${nextLateralMaskId}`;
+        lateralMaskedProjections.push(sql`${maskedExpr} AS ${sql.id(maskColName)}`);
+        const maskedColRef = sql.id(groupByLateralAlias, maskColName);
+        groupBySqlRefs.push(sql`${maskedColRef}`);
+        groupByJsonEntries.push([
+          groupItem,
+          formatColumnForJsonb(groupByLateralAlias, col, maskedColRef),
+        ]);
+      } else {
+        groupBySqlRefs.push(sql`${sql.id(rootAlias, col.name)}`);
+        groupByJsonEntries.push([groupItem, formatColumnForJsonb(rootAlias, col)]);
+      }
       continue;
     }
 
@@ -914,14 +1058,6 @@ export async function executeAggregateQuery(
         );
       }
 
-      if (rel.kind !== 'many-to-one') {
-        throw new AppError(
-          'BAD_REQUEST',
-          `groupBy relation "${relName}" on table "${currentTable.name}" must be a many-to-one relation`,
-          { table: currentTable.name, relation: relName },
-        );
-      }
-
       const targetTable = params.schemaRegistry.tables.get(rel.targetTable);
       if (!targetTable) {
         throw new AppError(
@@ -943,6 +1079,39 @@ export async function executeAggregateQuery(
           'UNKNOWN_FIELD',
           `Unknown relation "${relName}" on table "${currentTable.name}"`,
           { table: currentTable.name, field: relName },
+        );
+      }
+
+      if (rel.kind === 'many-to-many') {
+        const junctionTable = params.schemaRegistry.tables.get(rel.junctionTable);
+        if (!junctionTable) {
+          throw new AppError(
+            'UNKNOWN_FIELD',
+            `Unknown relation "${relName}" on table "${currentTable.name}"`,
+            { table: currentTable.name, field: relName },
+          );
+        }
+        const junctionDecision = await getOrLoadReadDecision(
+          params.accessGate,
+          params.actor,
+          junctionTable.name,
+          readDecisionCache,
+          params.db,
+        );
+        if (!junctionDecision.allowed) {
+          throw new AppError(
+            'UNKNOWN_FIELD',
+            `Unknown relation "${relName}" on table "${currentTable.name}"`,
+            { table: currentTable.name, field: relName },
+          );
+        }
+      }
+
+      if (rel.kind !== 'many-to-one') {
+        throw new AppError(
+          'BAD_REQUEST',
+          `groupBy relation "${relName}" on table "${currentTable.name}" must be a many-to-one relation`,
+          { table: currentTable.name, relation: relName },
         );
       }
 
@@ -1013,8 +1182,37 @@ export async function executeAggregateQuery(
       );
     }
 
-    groupBySqlRefs.push(sql`${sql.id(currentAlias, leafCol.name)}`);
-    groupByJsonEntries.push([groupItem, formatColumnForJsonb(currentAlias, leafCol)]);
+    if (columnRequiresRuleMasking(leafCol.name, leafDecision, params.actor.isAdmin)) {
+      const maskedLeafExpr = await buildRuleMaskedColumnSql(
+        sql.id(currentAlias, leafCol.name),
+        leafCol.name,
+        currentTable,
+        leafDecision,
+        {
+          schemaRegistry: params.schemaRegistry,
+          accessGate: params.accessGate,
+          actor: params.actor,
+          executor: params.db,
+          alias: currentAlias,
+          depth: relationDepth,
+          maxDepth: params.config.maxNestingDepth,
+          enforceFieldVisibility: false,
+          now,
+        },
+      );
+      nextLateralMaskId += 1;
+      const maskColName = `__gm_${nextLateralMaskId}`;
+      lateralMaskedProjections.push(sql`${maskedLeafExpr} AS ${sql.id(maskColName)}`);
+      const maskedColRef = sql.id(groupByLateralAlias, maskColName);
+      groupBySqlRefs.push(sql`${maskedColRef}`);
+      groupByJsonEntries.push([
+        groupItem,
+        formatColumnForJsonb(groupByLateralAlias, leafCol, maskedColRef),
+      ]);
+    } else {
+      groupBySqlRefs.push(sql`${sql.id(currentAlias, leafCol.name)}`);
+      groupByJsonEntries.push([groupItem, formatColumnForJsonb(currentAlias, leafCol)]);
+    }
   }
 
   // Root WHERE filters
@@ -1053,7 +1251,7 @@ export async function executeAggregateQuery(
     wherePredicates.push(userFilterSql);
   }
 
-  if (params.limit === 0) {
+  if (effectiveLimit === 0) {
     return { data: [] };
   }
 
@@ -1075,6 +1273,13 @@ export async function executeAggregateQuery(
   }
 
   const joinsSql = joinClauses.length > 0 ? sql.join(joinClauses, sql``) : sql``;
+  const lateralSql =
+    lateralMaskedProjections.length > 0
+      ? sql` CROSS JOIN LATERAL (SELECT ${sql.join(
+          lateralMaskedProjections,
+          sql`, `,
+        )}) AS ${sql.id(groupByLateralAlias)}`
+      : sql``;
   const whereSql =
     wherePredicates.length > 0
       ? sql` WHERE ${sql.join(wherePredicates, sql` AND `)}`
@@ -1090,7 +1295,8 @@ export async function executeAggregateQuery(
           sql`, `,
         )}`
       : sql``;
-  const limitSql = params.limit !== undefined ? sql` LIMIT ${params.limit}` : sql``;
+  const limitSql =
+    effectiveLimit !== undefined ? sql` LIMIT ${sql.val(effectiveLimit)}` : sql``;
   const offsetSql =
     params.offset !== undefined && params.offset > 0
       ? sql` OFFSET ${params.offset}`
@@ -1098,7 +1304,7 @@ export async function executeAggregateQuery(
 
   const query = sql<{
     __row: Record<string, unknown>;
-  }>`SELECT ${rowJsonSql} AS ${sql.id('__row')} FROM ${rootTableIdent} AS ${sql.id(rootAlias)}${joinsSql}${whereSql}${groupBySql}${orderBySql}${limitSql}${offsetSql}`;
+  }>`SELECT ${rowJsonSql} AS ${sql.id('__row')} FROM ${rootTableIdent} AS ${sql.id(rootAlias)}${joinsSql}${lateralSql}${whereSql}${groupBySql}${orderBySql}${limitSql}${offsetSql}`;
 
   try {
     const res = await query.execute(params.db);
@@ -1499,9 +1705,33 @@ async function buildRelationSubquerySql(
     targetTable.primaryKey,
   );
 
-  const nestedLimit = relSel.deepNode?.limit;
+  const nestedLimit = relSel.deepNode?.limit ?? state.config.maxPageLimit;
   if (nestedLimit === 0) {
     return toSafeExpression(sql`'[]'::jsonb`);
+  }
+
+  const nestedSortExpressions = new Map<string, Expression<unknown>>();
+  for (const spec of effectiveSort) {
+    if (columnRequiresRuleMasking(spec.field, targetDecision, state.actor.isAdmin)) {
+      const maskedExpr = await buildRuleMaskedColumnSql(
+        sql.id(relAlias, spec.field),
+        spec.field,
+        targetTable,
+        targetDecision,
+        {
+          schemaRegistry: state.schemaRegistry,
+          accessGate: state.accessGate,
+          actor: state.actor,
+          executor: state.executor,
+          alias: relAlias,
+          depth,
+          maxDepth: state.config.maxNestingDepth,
+          enforceFieldVisibility: false,
+          now: state.now,
+        },
+      );
+      nestedSortExpressions.set(spec.field, maskedExpr);
+    }
   }
 
   const subWrapperAlias = `__sub_${relId}`;
@@ -1512,7 +1742,9 @@ async function buildRelationSubquerySql(
 
   for (const [i, spec] of effectiveSort.entries()) {
     const ordColName = `__ord_${i}`;
-    innerSelectCols.push(sql`${sql.id(relAlias, spec.field)} AS ${sql.id(ordColName)}`);
+    const sortColExpr =
+      nestedSortExpressions.get(spec.field) ?? sql.id(relAlias, spec.field);
+    innerSelectCols.push(sql`${sortColExpr} AS ${sql.id(ordColName)}`);
     outerOrderItems.push(
       spec.direction === 'asc'
         ? sql`${sql.id(subWrapperAlias, ordColName)} ASC NULLS LAST`
@@ -1522,9 +1754,9 @@ async function buildRelationSubquerySql(
 
   const innerOrderBySql =
     effectiveSort.length > 0
-      ? sql` ORDER BY ${buildOrderByClause(relAlias, effectiveSort)}`
+      ? sql` ORDER BY ${buildOrderByClause(relAlias, effectiveSort, nestedSortExpressions)}`
       : sql``;
-  const innerLimitSql = nestedLimit !== undefined ? sql` LIMIT ${nestedLimit}` : sql``;
+  const innerLimitSql = sql` LIMIT ${sql.val(nestedLimit)}`;
 
   let innerSubquerySql: RawBuilder<unknown>;
 
@@ -1953,8 +2185,9 @@ function validateSortFields(
 function formatCursorBookmarkColumn(
   alias: string,
   column: ColumnSchema,
+  colRefOverride?: Expression<unknown>,
 ): RawBuilder<unknown> {
-  const colRef = sql.id(alias, column.name);
+  const colRef = colRefOverride ?? sql.id(alias, column.name);
 
   if (
     column.isLargeInteger ||
@@ -2094,8 +2327,9 @@ function buildAggregateMetricSql(
   fnName: AggregateFunctionName,
   alias: string,
   column: ColumnSchema,
+  colRefOverride?: Expression<unknown>,
 ): RawBuilder<unknown> {
-  const colRef = sql.id(alias, column.name);
+  const colRef = colRefOverride ?? sql.id(alias, column.name);
 
   switch (fnName) {
     case 'count':
@@ -2124,7 +2358,7 @@ function buildAggregateMetricSql(
 
 function formatAggregatedMinMaxSql(
   fn: 'min' | 'max',
-  colRef: RawBuilder<unknown>,
+  colRef: Expression<unknown>,
   column: ColumnSchema,
 ): RawBuilder<unknown> {
   const aggCall = fn === 'min' ? sql`min(${colRef})` : sql`max(${colRef})`;
@@ -2183,7 +2417,7 @@ function assertMinMaxColumn(
   fnName: 'min' | 'max',
   tableName: string,
 ): void {
-  if (NON_MIN_MAX_UDTS.has(column.udtName)) {
+  if (NON_MIN_MAX_UDTS.has(column.udtName.toLowerCase())) {
     throw new AppError(
       'BAD_REQUEST',
       `Cannot compute min/max on column "${column.name}" of type "${column.udtName}"`,

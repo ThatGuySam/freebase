@@ -436,4 +436,95 @@ describe('generateOpenApiDocument', () => {
       type: ['string', 'null'],
     });
   });
+
+  it('describes /system/health { data } envelope, optional /system/login provider, required /system/logout body, and enableSystemTables: false', () => {
+    const registry = createFixtureRegistry();
+    const doc = generateOpenApiDocument(registry);
+    const paths = doc.paths as Record<string, Record<string, unknown>>;
+
+    // 1. /system/health wraps payload inside { data: { status, database, timestamp } }
+    const healthGet = paths['/system/health']?.get as {
+      responses: {
+        '200': {
+          content: {
+            'application/json': {
+              schema: Record<string, unknown>;
+            };
+          };
+        };
+      };
+    };
+    expect(healthGet.responses['200'].content['application/json'].schema).toEqual({
+      type: 'object',
+      required: ['data'],
+      properties: {
+        data: {
+          type: 'object',
+          required: ['status', 'database', 'timestamp'],
+          properties: {
+            status: { type: 'string', enum: ['ok'] },
+            database: { type: 'string', enum: ['connected'] },
+            timestamp: { type: 'string', format: 'date-time' },
+          },
+          additionalProperties: false,
+        },
+      },
+      additionalProperties: false,
+    });
+
+    // 2. /system/login defines optional `provider` alongside required `email` and `password`
+    const loginPost = paths['/system/login']?.post as {
+      requestBody: {
+        required: boolean;
+        content: {
+          'application/json': {
+            schema: {
+              required: string[];
+              properties: Record<string, unknown>;
+            };
+          };
+        };
+      };
+    };
+    const loginSchema = loginPost.requestBody.content['application/json'].schema;
+    expect(loginPost.requestBody.required).toBe(true);
+    expect(loginSchema.required).toEqual(['email', 'password']);
+    expect(loginSchema.properties.provider).toEqual({ type: 'string' });
+
+    // 3. /system/logout requires requestBody with `refresh_token`
+    const logoutPost = paths['/system/logout']?.post as {
+      requestBody: {
+        required: boolean;
+        content: {
+          'application/json': {
+            schema: {
+              required: string[];
+              properties: Record<string, unknown>;
+            };
+          };
+        };
+      };
+    };
+    const logoutSchema = logoutPost.requestBody.content['application/json'].schema;
+    expect(logoutPost.requestBody.required).toBe(true);
+    expect(logoutSchema.required).toEqual(['refresh_token']);
+    expect(logoutSchema.properties.refresh_token).toEqual({ type: 'string' });
+
+    // 4. enableSystemTables: false omits exposed system tables such as /system/user_roles
+    const disabledSystemDoc = generateOpenApiDocument(registry, {
+      enableSystemTables: false,
+    });
+    const disabledPaths = disabledSystemDoc.paths as Record<string, unknown>;
+    const disabledSchemas = (
+      disabledSystemDoc.components as { schemas: Record<string, unknown> }
+    ).schemas;
+
+    expect(disabledPaths['/system/user_roles']).toBeUndefined();
+    expect(disabledPaths['/system/user_roles/{id}']).toBeUndefined();
+    expect(disabledPaths['/system/users']).toBeUndefined();
+    expect(disabledPaths['/system/users/{id}']).toBeUndefined();
+    expect(disabledSchemas.SystemUserRolesRow).toBeUndefined();
+    expect(disabledSchemas.SystemUserRolesWriteInput).toBeUndefined();
+    expect(disabledPaths['/posts']).toBeDefined();
+  });
 });

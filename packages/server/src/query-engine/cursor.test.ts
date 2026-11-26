@@ -1431,4 +1431,158 @@ describe('Filter Compiler & Query Executor', () => {
       message: 'Cannot compute min/max on column "meta" of type "jsonb"',
     });
   });
+
+  it('rejects PK-less view cursors, offset=0 + after, hidden PK tiebreakers, and unauthorized O2M groupBy', async () => {
+    const { registry, usersTable, postsTable } = buildBlogRegistry();
+    const pklessView: TableSchema = {
+      ...makeTable('posts_summary_view', [makeCol('title')], [], []),
+      isView: true,
+    };
+    (registry.tables as Map<string, TableSchema>).set(pklessView.name, pklessView);
+
+    const openGate = createAccessGate({ bootstrapOpenAccess: true });
+    const mock = createMockDb();
+
+    // 1. Cursor pagination rejects PK-less views with 400 BAD_REQUEST
+    await expect(
+      executeListQuery({
+        db: mock.db,
+        schemaRegistry: registry,
+        accessGate: openGate,
+        config: TEST_CONFIG,
+        actor: ADMIN_ACTOR,
+        table: pklessView,
+        meta: 'cursor',
+      }),
+    ).rejects.toMatchObject({
+      code: 'BAD_REQUEST',
+      status: 400,
+    });
+
+    await expect(
+      executeListQuery({
+        db: mock.db,
+        schemaRegistry: registry,
+        accessGate: openGate,
+        config: TEST_CONFIG,
+        actor: ADMIN_ACTOR,
+        table: pklessView,
+        after: 'any-cursor-token',
+      }),
+    ).rejects.toMatchObject({
+      code: 'BAD_REQUEST',
+      status: 400,
+    });
+
+    // 2. Rejects combining offset=0 with after cursor (400 BAD_REQUEST)
+    const sampleCursor = encodeCursor(
+      {
+        v: 1,
+        t: 'posts',
+        s: [['id', 'asc']],
+        vals: ['1'],
+      },
+      TEST_SECRET,
+    );
+
+    await expect(
+      executeListQuery({
+        db: mock.db,
+        schemaRegistry: registry,
+        accessGate: openGate,
+        config: TEST_CONFIG,
+        actor: ADMIN_ACTOR,
+        table: postsTable,
+        offset: 0,
+        after: sampleCursor,
+      }),
+    ).rejects.toMatchObject({
+      code: 'BAD_REQUEST',
+      status: 400,
+    });
+
+    // 3. Rejects hidden PK tiebreakers on cursor pagination with 400 UNKNOWN_FIELD
+    const hiddenPkGate = createAccessGate({
+      bootstrapOpenAccess: false,
+      policyProvider: {
+        getRulesForActor(_actor, tableName) {
+          if (tableName === 'posts') {
+            return [
+              {
+                table: 'posts',
+                action: 'read',
+                // `id` PK intentionally excluded from allowedFields
+                fields: ['title', 'score'],
+              },
+            ];
+          }
+          return [];
+        },
+      },
+    });
+
+    await expect(
+      executeListQuery({
+        db: mock.db,
+        schemaRegistry: registry,
+        accessGate: hiddenPkGate,
+        config: TEST_CONFIG,
+        actor: USER_ACTOR,
+        table: postsTable,
+        fields: 'title,score',
+        sort: '-score',
+        meta: 'cursor',
+      }),
+    ).rejects.toMatchObject({
+      code: 'UNKNOWN_FIELD',
+      status: 400,
+    });
+
+    // 4. Aggregate groupBy hides unauthorized O2M relations with 400 UNKNOWN_FIELD
+    const usersOnlyGate = createAccessGate({
+      bootstrapOpenAccess: false,
+      policyProvider: {
+        getRulesForActor(_actor, tableName) {
+          if (tableName === 'users') {
+            return [{ table: 'users', action: 'read', fields: '*' }];
+          }
+          // `posts` O2M target intentionally denied
+          return [];
+        },
+      },
+    });
+
+    await expect(
+      executeAggregateQuery({
+        db: mock.db,
+        schemaRegistry: registry,
+        accessGate: usersOnlyGate,
+        config: TEST_CONFIG,
+        actor: USER_ACTOR,
+        table: usersTable,
+        aggregate: { count: ['*'] },
+        groupBy: ['posts.title'],
+      }),
+    ).rejects.toMatchObject({
+      code: 'UNKNOWN_FIELD',
+      status: 400,
+    });
+
+    // Authorized actor attempting O2M groupBy gets 400 BAD_REQUEST (not UNKNOWN_FIELD)
+    await expect(
+      executeAggregateQuery({
+        db: mock.db,
+        schemaRegistry: registry,
+        accessGate: openGate,
+        config: TEST_CONFIG,
+        actor: ADMIN_ACTOR,
+        table: usersTable,
+        aggregate: { count: ['*'] },
+        groupBy: ['posts.title'],
+      }),
+    ).rejects.toMatchObject({
+      code: 'BAD_REQUEST',
+      status: 400,
+    });
+  });
 });

@@ -1,3 +1,14 @@
+const MIN_PRODUCTION_SECRET_LENGTH = 32;
+
+const DISALLOWED_PRODUCTION_SECRETS = new Set([
+  'dev-cursor-secret-change-in-production',
+  'dev-jwt-secret-change-in-production',
+  'change-me-in-production-cursor-secret-32-chars',
+  'change-me-in-production-jwt-secret-32-chars',
+]);
+
+const DISALLOWED_PRODUCTION_ADMIN_PASSWORDS = new Set(['change-me-admin-password']);
+
 export function loadServerConfig(
   env: NodeJS.ProcessEnv = process.env,
   overrides: Partial<ServerConfig> = {},
@@ -11,23 +22,37 @@ export function loadServerConfig(
     overrides.enableSystemTables ?? parseBoolean(env.ENABLE_SYSTEM_TABLES, true);
   const rawCursorSecret = overrides.cursorSecret ?? env.CURSOR_SECRET;
   const rawJwtSecret = overrides.jwtSecret ?? env.JWT_SECRET;
+  const rawAdminPassword = overrides.adminPassword ?? env.ADMIN_PASSWORD;
 
   if (env.NODE_ENV === 'production') {
     if (
       !rawCursorSecret ||
-      rawCursorSecret.trim().length === 0 ||
-      rawCursorSecret === 'dev-cursor-secret-change-in-production'
+      rawCursorSecret.trim().length < MIN_PRODUCTION_SECRET_LENGTH ||
+      DISALLOWED_PRODUCTION_SECRETS.has(rawCursorSecret.trim())
     ) {
-      throw new Error('CURSOR_SECRET must be set to a strong secret in production');
+      throw new Error(
+        `CURSOR_SECRET must be set to a strong secret (at least ${MIN_PRODUCTION_SECRET_LENGTH} characters) in production`,
+      );
     }
 
     if (
-      enableSystemTables &&
+      (enableSystemTables || rawJwtSecret !== undefined) &&
       (!rawJwtSecret ||
-        rawJwtSecret.trim().length === 0 ||
-        rawJwtSecret === 'dev-jwt-secret-change-in-production')
+        rawJwtSecret.trim().length < MIN_PRODUCTION_SECRET_LENGTH ||
+        DISALLOWED_PRODUCTION_SECRETS.has(rawJwtSecret.trim()))
     ) {
-      throw new Error('JWT_SECRET must be set to a strong secret in production');
+      throw new Error(
+        `JWT_SECRET must be set to a strong secret (at least ${MIN_PRODUCTION_SECRET_LENGTH} characters) in production`,
+      );
+    }
+
+    if (
+      rawAdminPassword !== undefined &&
+      DISALLOWED_PRODUCTION_ADMIN_PASSWORDS.has(rawAdminPassword.trim())
+    ) {
+      throw new Error(
+        'ADMIN_PASSWORD must not use the default placeholder password in production',
+      );
     }
   }
 

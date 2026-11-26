@@ -2,6 +2,13 @@
 
 ## 2026-11-26
 
+### Final Production Cleanup
+
+- **Closed multi-policy permission leaks:** Enforced per-rule field masking across write responses, filters, sorts, cursor bookmarks, and summaries, and required before-save and after-save rules to match under the same policy rule on updates.
+- **Protected platform tables from wildcards:** Blocked `table: "*"` policies from granting access to `system_*` tables unless named explicitly.
+- **Hardened auth, secrets & cursors:** Capped password size before hashing to prevent CPU spikes, rejected `.env.example` placeholder secrets and short secrets in production, kept reset links out of memory outside dev log mode, and guarded cursor bookmarks on keyless views and hidden primary keys.
+- **Test & CI coverage:** Expanded real-Postgres and unit suite to **113 passing tests**, added `LICENSE` to the Docker image, and added formatting + Docker build checks to CI.
+
 ### Plain-English Docs & Specs
 
 - Rewrote `README.md` and `docs/` in plain, direct English.

@@ -15,7 +15,7 @@ Fully open-source backend in a box: point it at an existing Postgres, get an ins
 
 - **Server:** TypeScript on Node; SQL built on the fly by Kysely from the introspected table structure
 - **Database:** Postgres 14+ only; `pg` driver; one `DATABASE_URL`
-- **Admin UI:** React (grid, React Flow schema editor, plug-and-play content editing)
+- **Admin UI:** React (grid, React Flow schema editor, plug-and-play content editing) (planned)
 - **Deploy:** Docker image, env-var config
 
 ## Foundational decisions (locked unless an ADR overrides)
@@ -29,7 +29,7 @@ Fully open-source backend in a box: point it at an existing Postgres, get an ins
 7. **One filter format everywhere** — JSON (`_and`, `_or`, `_equals`, …) for API, permissions, AI tools and the grid. Variables like `$CURRENT_USER` are server-filled and never pasted into SQL.
 8. **Nested reads are a single query** of nested subqueries, with per-link sort/limit and guaranteed order.
 9. **One core write function**; batches and nested writes reuse it. Batches are all-or-nothing.
-10. **Pluggable sign-in, uniform after.** Every method returns the same verified user. Short JWT (~15 min, user ID only) + DB-stored refresh token. Policies looked up per request.
+10. **Pluggable sign-in, uniform after.** Every method returns the same verified user. Short JWT (15 min default, user ID only) + DB-stored rotating refresh token (30 days default). Policies looked up per request.
 11. **AI is a user** with kind "AI", on the same roles and policies. The MCP server only acts as its AI user.
 12. **Pooler-safe.** No reliance on session settings (PgBouncer, Supabase pooler).
 13. **No Redis required.** Job queue lives in Postgres; Valkey cache is optional and late.
@@ -38,24 +38,21 @@ Fully open-source backend in a box: point it at an existing Postgres, get an ins
 
 - User tables at the root: `posts` → `/posts`
 - Platform tables and actions under `/system`, `system_` prefix stripped, underscores kept: `system_user_roles` → `/system/user_roles`
-- Platform actions: `/system/login`, `/system/refresh`, `/system/logout`, `/system/batch`, `/system/schema/refresh`, `/system/mcp`
-- Internal tables with no route: `system_sessions`, `system_jobs`
-- Exact system tables per feature are picked when that feature is built
+- Platform actions built in V1: `/system/health`, `/system/openapi.json`, `/system/schema/refresh`, `/system/batch`, `/system/login`, `/system/refresh`, `/system/logout`, `/system/password-reset/request`, `/system/password-reset/confirm` (plus planned `/system/mcp`)
+- Internal tables with no route: `system_sessions`, `system_password_resets`, `system_jobs`
+- Exact system tables per future feature are picked when that feature is built
 
 ## Landmines
 
 - **Large IDs** must be serialized as strings or they get rounded in JS clients.
 - **Bookmark pagination** must append the ID as the last sort tiebreaker, handle mixed directions and nulls, and be signed; tampered or mismatched bookmarks are rejected.
-- **Deep pages** need the first-sort-column hint (2.5 ms vs 149 ms in the prototype).
-- **Untested in the prototype:** malformed IDs in many-to-any links, nested updates and deletes, nested one-to-many writes, concurrent writers.
-- **Spec conflict:** magic links are listed as v1 under Login but as a future milestone elsewhere. Resolve before building login.
-- **Prototype baseline:** 47 checks passed on PGlite with Kysely 0.27.6.
+- **Deep pages** need the first-sort-column hint (~2.5 ms vs ~149 ms on 200k rows).
+- **V1 baseline:** Verified against real Postgres 14 and 16+ integration suites.
+- **Future milestone landmines:** Malformed IDs in many-to-any links, nested updates and deletes, nested one-to-many writes, and concurrent writers on nested payloads.
 
 ## Open decisions
 
-- Project name and license
-- Exact token lifetimes; caching policy lookups if slow
-- Which actions become AI tools; safeguards for destructive changes
-- Realtime: change detection, WebSockets vs SSE, per-user filtering
-- Workflows timing (v1 or after)
-- Admin screens for creating and assigning policies
+- Final public project name (currently `Backend-in-a-Box` / `@baas/*`; licensed Apache-2.0)
+- AI tool selection and safeguards for destructive changes
+- Realtime transport (WebSockets vs SSE), change detection, and per-user filtering
+- Admin UI screens for grid editing, schema viewing, and policy assignment

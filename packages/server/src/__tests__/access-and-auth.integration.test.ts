@@ -1022,6 +1022,12 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
           rules: [
             {
               table: 'articles',
+              action: 'read',
+              fields: ['id', 'author_user_id', 'title', 'body', 'status', 'created_at'],
+              rowFilter: { author_user_id: { _equals: '$CURRENT_USER' } },
+            },
+            {
+              table: 'articles',
               action: 'create',
               fields: ['title', 'body', 'status', 'author_user_id'],
               rowFilter: { author_user_id: { _equals: '$CURRENT_USER' } },
@@ -1076,6 +1082,7 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
         title: 'Bob Freshly Authored Draft',
         status: 'draft',
       });
+      expect(createdArticle).not.toHaveProperty('secret_notes');
       bobCreatedDraftId = String(createdArticle.id);
 
       const dbRow = await pg.pool.query<{

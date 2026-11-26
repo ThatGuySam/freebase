@@ -13,7 +13,11 @@ export const INTERNAL_SYSTEM_TABLES = new Set([
  * filtered, sorted, grouped, aggregated, or returned in HTTP/plugin/OpenAPI outputs.
  */
 export const WRITE_ONLY_TABLE_COLUMNS: ReadonlyMap<string, ReadonlySet<string>> = new Map(
-  [['system_users', new Set(['password_hash'])]],
+  [
+    ['system_users', new Set(['password_hash'])],
+    ['system_sessions', new Set(['refresh_token_hash'])],
+    ['system_password_resets', new Set(['token_hash'])],
+  ],
 );
 
 export function isWriteOnlyColumn(tableName: string, columnName: string): boolean {
@@ -36,6 +40,19 @@ export function createAccessGate(options: AccessGateOptions): AccessGate {
         return ALLOW_ALL_DECISION;
       }
 
+      if (options.bootstrapOpenAccess) {
+        if (options.policyProvider && tableName.startsWith('system_')) {
+          const rules = await options.policyProvider.getRulesForActor(
+            actor,
+            tableName,
+            action,
+            executor,
+          );
+          return mergePolicyRules(rules);
+        }
+        return ALLOW_ALL_DECISION;
+      }
+
       if (options.policyProvider) {
         const rules = await options.policyProvider.getRulesForActor(
           actor,
@@ -44,10 +61,6 @@ export function createAccessGate(options: AccessGateOptions): AccessGate {
           executor,
         );
         return mergePolicyRules(rules);
-      }
-
-      if (options.bootstrapOpenAccess) {
-        return ALLOW_ALL_DECISION;
       }
 
       return DENY_DECISION;
@@ -66,6 +79,16 @@ export function createAccessGate(options: AccessGateOptions): AccessGate {
         return true;
       }
 
+      if (options.bootstrapOpenAccess) {
+        if (options.policyProvider && action === 'schema:refresh') {
+          if (options.policyProvider.canPerformSystemAction) {
+            return options.policyProvider.canPerformSystemAction(actor, action, executor);
+          }
+          return false;
+        }
+        return true;
+      }
+
       if (options.policyProvider) {
         if (options.policyProvider.canPerformSystemAction) {
           return options.policyProvider.canPerformSystemAction(actor, action, executor);
@@ -73,7 +96,7 @@ export function createAccessGate(options: AccessGateOptions): AccessGate {
         return action === 'openapi';
       }
 
-      return options.bootstrapOpenAccess;
+      return false;
     },
   };
 }
@@ -86,7 +109,10 @@ export function mergePolicyRules(rules: PolicyRule[]): AccessDecision {
     if (rule.fields === '*' || rule.fields.includes('*')) {
       ruleFields = '*';
     } else {
-      const cleaned = rule.fields.filter((f) => f.length > 0);
+      const cleaned = rule.fields.filter(
+        (f) =>
+          f.length > 0 && (rule.action !== 'read' || !isWriteOnlyColumn(rule.table, f)),
+      );
       if (cleaned.length === 0) {
         continue;
       }

@@ -33,7 +33,6 @@ interface ActorLookupRow {
   id: string;
   is_admin: boolean;
   status: string;
-  role_ids: string[];
 }
 
 interface PolicyRulesRow {
@@ -90,6 +89,10 @@ function toMatchingPolicyRule(
     return null;
   }
 
+  if (ruleTable === '*' && targetTable.startsWith('system_')) {
+    return null;
+  }
+
   if (
     typeof ruleAction !== 'string' ||
     (ruleAction !== targetAction && ruleAction !== '*')
@@ -131,9 +134,16 @@ function toMatchingPolicyRule(
   const rowFilter = isRuleFilterValue(candidate.rowFilter)
     ? candidate.rowFilter
     : undefined;
-  const checkFilter = isRuleFilterValue(candidate.checkFilter)
+  const explicitCheckFilter = isRuleFilterValue(candidate.checkFilter)
     ? candidate.checkFilter
     : undefined;
+  const checkFilter =
+    ruleAction === '*' &&
+    targetAction === 'create' &&
+    candidate.checkFilter === undefined &&
+    rowFilter !== undefined
+      ? rowFilter
+      : explicitCheckFilter;
 
   return {
     table: targetTable,
@@ -182,16 +192,10 @@ export function createJwtAuthResolver(
           SELECT
             u.id,
             u.is_admin,
-            u.status,
-            COALESCE(
-              array_agg(ur.role_id::text) FILTER (WHERE ur.role_id IS NOT NULL),
-              ARRAY[]::text[]
-            ) AS role_ids
+            u.status
           FROM ${sql.id(schema, 'system_users')} u
-          LEFT JOIN ${sql.id(schema, 'system_user_roles')} ur
-            ON ur.user_id = u.id
           WHERE u.id = ${verified.userId}::uuid
-          GROUP BY u.id
+          LIMIT 1
         `.execute(trx);
       });
 
@@ -203,7 +207,7 @@ export function createJwtAuthResolver(
       return {
         userId: user.id,
         isAdmin: user.is_admin,
-        roleIds: Array.isArray(user.role_ids) ? user.role_ids : [],
+        roleIds: [],
       };
     },
   };

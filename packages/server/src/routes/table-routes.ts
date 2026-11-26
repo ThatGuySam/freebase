@@ -141,6 +141,13 @@ export function createDynamicTableHandlers(deps: TableRouteDependencies): TableH
     },
 
     async create(req: Request, res: Response, table: TableSchema): Promise<void> {
+      const writeCtx = {
+        schemaRegistry: deps.getSchemaRegistry(),
+        accessGate: deps.accessGate,
+        actor: req.actor,
+        compileFilter: compileFilterToSql,
+        maxNestingDepth: deps.config.maxNestingDepth,
+      };
       const record = await executeSingleWrite(
         deps.dbClient,
         {
@@ -148,12 +155,7 @@ export function createDynamicTableHandlers(deps: TableRouteDependencies): TableH
           table: table.name,
           data: req.body as Record<string, unknown>,
         },
-        {
-          schemaRegistry: deps.getSchemaRegistry(),
-          accessGate: deps.accessGate,
-          actor: req.actor,
-          compileFilter: compileFilterToSql,
-        },
+        writeCtx,
         deps.plugins,
       );
 
@@ -166,6 +168,13 @@ export function createDynamicTableHandlers(deps: TableRouteDependencies): TableH
       table: TableSchema,
       id: string,
     ): Promise<void> {
+      const writeCtx = {
+        schemaRegistry: deps.getSchemaRegistry(),
+        accessGate: deps.accessGate,
+        actor: req.actor,
+        compileFilter: compileFilterToSql,
+        maxNestingDepth: deps.config.maxNestingDepth,
+      };
       const record = await executeSingleWrite(
         deps.dbClient,
         {
@@ -174,12 +183,7 @@ export function createDynamicTableHandlers(deps: TableRouteDependencies): TableH
           id,
           data: req.body as Record<string, unknown>,
         },
-        {
-          schemaRegistry: deps.getSchemaRegistry(),
-          accessGate: deps.accessGate,
-          actor: req.actor,
-          compileFilter: compileFilterToSql,
-        },
+        writeCtx,
         deps.plugins,
       );
 
@@ -192,6 +196,13 @@ export function createDynamicTableHandlers(deps: TableRouteDependencies): TableH
       table: TableSchema,
       id: string,
     ): Promise<void> {
+      const writeCtx = {
+        schemaRegistry: deps.getSchemaRegistry(),
+        accessGate: deps.accessGate,
+        actor: req.actor,
+        compileFilter: compileFilterToSql,
+        maxNestingDepth: deps.config.maxNestingDepth,
+      };
       const record = await executeSingleWrite(
         deps.dbClient,
         {
@@ -199,12 +210,7 @@ export function createDynamicTableHandlers(deps: TableRouteDependencies): TableH
           table: table.name,
           id,
         },
-        {
-          schemaRegistry: deps.getSchemaRegistry(),
-          accessGate: deps.accessGate,
-          actor: req.actor,
-          compileFilter: compileFilterToSql,
-        },
+        writeCtx,
         deps.plugins,
       );
 

@@ -10,7 +10,6 @@ node_modules
 **/*.spec.ts
 .env
 .env.*
-!.env.example
 docs
 *.md
 *.pdf

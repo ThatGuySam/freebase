@@ -20,7 +20,7 @@ alwaysApply: true
 - Email: SMTP or provider settings (password reset)
 - CORS allowed origins
 
-Exact variable names are decided when each feature is built; document every one.
+Locked V1 variable names and defaults live in `.env.example`, `docs/specs/rest-api-and-foundation.md`, and `docs/specs/access-and-platform.md`. Document every new variable there when added.
 
 ## Rules
 

@@ -9,6 +9,7 @@ export interface OpenApiGeneratorOptions {
   title?: string;
   version?: string;
   description?: string;
+  enableSystemTables?: boolean;
 }
 
 /**
@@ -19,15 +20,26 @@ export function generateOpenApiDocument(
   options?: OpenApiGeneratorOptions,
 ): Record<string, unknown> {
   const schemas: Record<string, unknown> = buildPlatformComponentSchemas();
-  const paths: Record<string, unknown> = buildPlatformPaths();
+  const platformPaths = buildPlatformPaths();
+  const paths: Record<string, unknown> = {};
+  const includeSystemTables = options?.enableSystemTables !== false;
 
   const exposedTables = Array.from(schemaRegistry.tables.values())
-    .filter((table) => !table.isInternal && !INTERNAL_SYSTEM_TABLES.has(table.name))
+    .filter(
+      (table) =>
+        !table.isInternal &&
+        !INTERNAL_SYSTEM_TABLES.has(table.name) &&
+        (includeSystemTables || !table.isSystem),
+    )
     .sort((a, b) => a.routePath.localeCompare(b.routePath));
 
   const usedNames = new Set<string>(Object.keys(schemas));
 
   for (const table of exposedTables) {
+    if (Object.hasOwn(platformPaths, table.routePath)) {
+      continue;
+    }
+
     const baseName = allocateUniqueBaseName(toPascalCase(table.name), usedNames);
     const rowSchemaName = `${baseName}Row`;
     const writeSchemaName = `${baseName}WriteInput`;
@@ -47,13 +59,18 @@ export function generateOpenApiDocument(
     );
 
     if (table.primaryKey.length === 1) {
-      paths[`${table.routePath}/{id}`] = buildSingleRecordPathItem(
-        table,
-        rowSchemaName,
-        writeSchemaName,
-      );
+      const singleRecordPath = `${table.routePath}/{id}`;
+      if (!Object.hasOwn(platformPaths, singleRecordPath)) {
+        paths[singleRecordPath] = buildSingleRecordPathItem(
+          table,
+          rowSchemaName,
+          writeSchemaName,
+        );
+      }
     }
   }
+
+  Object.assign(paths, platformPaths);
 
   return {
     openapi: '3.1.0',
@@ -77,13 +94,6 @@ export function generateOpenApiDocument(
     security: [{ bearerAuth: [] }, {}],
     paths,
   };
-}
-
-export function toTableSchemaName(
-  tableName: string,
-  suffix: 'Row' | 'WriteInput',
-): string {
-  return `${toPascalCase(tableName)}${suffix}`;
 }
 
 function buildTableRowSchema(table: TableSchema): Record<string, unknown> {
@@ -556,11 +566,20 @@ function buildPlatformPaths(): Record<string, unknown> {
               'application/json': {
                 schema: {
                   type: 'object',
-                  required: ['status'],
+                  required: ['data'],
                   properties: {
-                    status: { type: 'string', enum: ['ok'] },
+                    data: {
+                      type: 'object',
+                      required: ['status', 'database', 'timestamp'],
+                      properties: {
+                        status: { type: 'string', enum: ['ok'] },
+                        database: { type: 'string', enum: ['connected'] },
+                        timestamp: { type: 'string', format: 'date-time' },
+                      },
+                      additionalProperties: false,
+                    },
                   },
-                  additionalProperties: true,
+                  additionalProperties: false,
                 },
               },
             },
@@ -654,6 +673,7 @@ function buildPlatformPaths(): Record<string, unknown> {
                 type: 'object',
                 required: ['email', 'password'],
                 properties: {
+                  provider: { type: 'string' },
                   email: { type: 'string', format: 'email' },
                   password: { type: 'string' },
                 },
@@ -718,7 +738,7 @@ function buildPlatformPaths(): Record<string, unknown> {
         tags: ['Auth'],
         summary: 'Revoke refresh token session',
         requestBody: {
-          required: false,
+          required: true,
           content: {
             'application/json': {
               schema: {
