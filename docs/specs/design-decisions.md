@@ -78,7 +78,7 @@ Full wire details in [`rest-api-and-foundation.md`](rest-api-and-foundation.md) 
 
 - **CRUD:** Every table gets list, read, create, update, and delete by ID or `filter` (including two-key join tables); views stay read-only; unknown fields rejected (`400`); writes return the saved row.
 - **Relations:** Parent, child, and join-table links fetched in one SQL query with per-link sort, filter, and limit.
-- **Filtering & sorting:** Full-word operators (`_equals`, `_not_equals`, `_greater_than`, `_contains_insensitive`, `_in`, …), nested filters across links, field selection, multi-column sort.
+- **Filtering & sorting:** Full-word camelCase operators (`_equals`, `_notEquals`, `_greaterThan`, `_containsInsensitive`, `_in`, …), nested filters across links, field selection, multi-column sort.
 - **Paging & summaries:** `offset` + `limit`, signed `after=` bookmarks, optional `meta=total_count`, and `count` / `sum` / `avg` / `min` / `max` with `groupBy`.
 - **Limits:** Caps on page size (`100` default, `1000` max), nesting depth (`5`), fields per call (`100`), filter depth, and `_in` list size.
 - **Batching, docs & reload:** `POST /system/batch` (`$ref` step outputs and filter deletes), caller-scoped `GET /system/openapi.json` (filtered to the caller's permissions), and `POST /system/schema/refresh`.

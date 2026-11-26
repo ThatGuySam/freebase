@@ -960,7 +960,7 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
         .query({
           filter: JSON.stringify({
             article_comments: {
-              body: { _contains_insensitive: 'top-secret-private-comment' },
+              body: { _containsInsensitive: 'top-secret-private-comment' },
             },
           }),
         })
@@ -975,7 +975,7 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
         .query({
           filter: JSON.stringify({
             article_comments: {
-              body: { _contains_insensitive: 'Visible public applause' },
+              body: { _containsInsensitive: 'Visible public applause' },
             },
           }),
         })

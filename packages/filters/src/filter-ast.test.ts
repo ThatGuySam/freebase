@@ -11,12 +11,9 @@ describe('parseFilterInput', () => {
     const ast = parseFilterInput({
       _and: [
         { status: { _equals: 'published' } },
-        { author: { name: { _contains_insensitive: 'ada' } } },
+        { author: { name: { _containsInsensitive: 'ada' } } },
         {
-          _or: [
-            { views: { _greater_than_or_equals: 100 } },
-            { pinned: { _equals: true } },
-          ],
+          _or: [{ views: { _greaterThanOrEquals: 100 } }, { pinned: { _equals: true } }],
         },
       ],
     });
@@ -37,7 +34,7 @@ describe('parseFilterInput', () => {
           filter: {
             kind: 'comparison',
             field: 'name',
-            operator: '_contains_insensitive',
+            operator: '_containsInsensitive',
             value: 'ada',
           },
         },
@@ -48,7 +45,7 @@ describe('parseFilterInput', () => {
             {
               kind: 'comparison',
               field: 'views',
-              operator: '_greater_than_or_equals',
+              operator: '_greaterThanOrEquals',
               value: 100,
             },
             { kind: 'comparison', field: 'pinned', operator: '_equals', value: true },
@@ -58,7 +55,7 @@ describe('parseFilterInput', () => {
     });
   });
 
-  it('rejects unknown operators, old abbreviated operators, and excessive nesting depth', () => {
+  it('rejects unknown operators, old abbreviated operators, snake_case operators, and excessive nesting depth', () => {
     expect(() => parseFilterInput({ title: { _bogus: 'x' } })).toThrow(FilterParseError);
     for (const legacyOp of [
       '_eq',
@@ -72,6 +69,18 @@ describe('parseFilterInput', () => {
       '_nnull',
       '_ncontains',
       '_icontains',
+      '_not_equals',
+      '_less_than',
+      '_less_than_or_equals',
+      '_greater_than',
+      '_greater_than_or_equals',
+      '_not_in',
+      '_is_null',
+      '_is_not_null',
+      '_not_contains',
+      '_contains_insensitive',
+      '_starts_with',
+      '_ends_with',
     ]) {
       expect(() => parseFilterInput({ title: { [legacyOp]: 'x' } })).toThrow(
         FilterParseError,
@@ -130,16 +139,16 @@ describe('parseFilterInput', () => {
     );
   });
 
-  it('caps _in and _not_in operand arrays at 5000 items', () => {
+  it('caps _in and _notIn operand arrays at 5000 items', () => {
     const allowedList = Array.from({ length: 5000 }, (_, i) => i);
     expect(parseFilterInput({ id: { _in: allowedList } })).not.toBeNull();
 
     const oversizedList = Array.from({ length: 5001 }, (_, i) => i);
     expect(() => parseFilterInput({ id: { _in: oversizedList } })).toThrow(
-      '_in/_not_in array exceeds maximum length of 5000',
+      '_in/_notIn array exceeds maximum length of 5000',
     );
-    expect(() => parseFilterInput({ id: { _not_in: oversizedList } })).toThrow(
-      '_in/_not_in array exceeds maximum length of 5000',
+    expect(() => parseFilterInput({ id: { _notIn: oversizedList } })).toThrow(
+      '_in/_notIn array exceeds maximum length of 5000',
     );
   });
 });

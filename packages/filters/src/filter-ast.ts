@@ -5,38 +5,38 @@
 
 export const COMPARISON_OPERATORS = new Set([
   '_equals',
-  '_not_equals',
-  '_less_than',
-  '_less_than_or_equals',
-  '_greater_than',
-  '_greater_than_or_equals',
+  '_notEquals',
+  '_lessThan',
+  '_lessThanOrEquals',
+  '_greaterThan',
+  '_greaterThanOrEquals',
   '_in',
-  '_not_in',
-  '_is_null',
-  '_is_not_null',
+  '_notIn',
+  '_isNull',
+  '_isNotNull',
   '_contains',
-  '_not_contains',
-  '_contains_insensitive',
-  '_starts_with',
-  '_ends_with',
+  '_notContains',
+  '_containsInsensitive',
+  '_startsWith',
+  '_endsWith',
 ] as const);
 
 export type ComparisonOperator =
   | '_equals'
-  | '_not_equals'
-  | '_less_than'
-  | '_less_than_or_equals'
-  | '_greater_than'
-  | '_greater_than_or_equals'
+  | '_notEquals'
+  | '_lessThan'
+  | '_lessThanOrEquals'
+  | '_greaterThan'
+  | '_greaterThanOrEquals'
   | '_in'
-  | '_not_in'
-  | '_is_null'
-  | '_is_not_null'
+  | '_notIn'
+  | '_isNull'
+  | '_isNotNull'
   | '_contains'
-  | '_not_contains'
-  | '_contains_insensitive'
-  | '_starts_with'
-  | '_ends_with';
+  | '_notContains'
+  | '_containsInsensitive'
+  | '_startsWith'
+  | '_endsWith';
 
 export interface FilterVariableContext {
   currentUserId: string | null;
@@ -317,20 +317,20 @@ function validateOperatorOperand(
   value: unknown,
   path: string,
 ): void {
-  if (operator === '_in' || operator === '_not_in') {
+  if (operator === '_in' || operator === '_notIn') {
     if (!Array.isArray(value)) {
       throw new FilterParseError(`${operator} requires an array value`, path);
     }
     if (value.length > MAX_IN_ARRAY_LENGTH) {
       throw new FilterParseError(
-        `_in/_not_in array exceeds maximum length of ${MAX_IN_ARRAY_LENGTH}`,
+        `_in/_notIn array exceeds maximum length of ${MAX_IN_ARRAY_LENGTH}`,
         path,
       );
     }
     return;
   }
 
-  if (operator === '_is_null' || operator === '_is_not_null') {
+  if (operator === '_isNull' || operator === '_isNotNull') {
     if (typeof value !== 'boolean') {
       throw new FilterParseError(`${operator} requires a boolean value`, path);
     }
@@ -339,10 +339,10 @@ function validateOperatorOperand(
 
   if (
     operator === '_contains' ||
-    operator === '_not_contains' ||
-    operator === '_contains_insensitive' ||
-    operator === '_starts_with' ||
-    operator === '_ends_with'
+    operator === '_notContains' ||
+    operator === '_containsInsensitive' ||
+    operator === '_startsWith' ||
+    operator === '_endsWith'
   ) {
     if (typeof value !== 'string') {
       throw new FilterParseError(`${operator} requires a string value`, path);

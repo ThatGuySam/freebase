@@ -428,7 +428,7 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
         .get('/system/users')
         .query({
           filter: JSON.stringify({
-            password_hash: { _starts_with: 'scrypt$' },
+            password_hash: { _startsWith: 'scrypt$' },
           }),
         })
         .set('Authorization', `Bearer ${adminAccessToken}`);
@@ -1237,12 +1237,12 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
       });
     });
 
-    it('masks internal_budget in client filter so _greater_than 500000 never matches Admin published project', async () => {
+    it('masks internal_budget in client filter so _greaterThan 500000 never matches Admin published project', async () => {
       const highBudgetFilterRes = await request(server.app)
         .get('/projects')
         .query({
           filter: JSON.stringify({
-            internal_budget: { _greater_than: 500000 },
+            internal_budget: { _greaterThan: 500000 },
           }),
         })
         .set('Authorization', `Bearer ${bobAccessToken}`);
@@ -1255,7 +1255,7 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
         .get('/projects')
         .query({
           filter: JSON.stringify({
-            internal_budget: { _greater_than: 20000 },
+            internal_budget: { _greaterThan: 20000 },
           }),
         })
         .set('Authorization', `Bearer ${bobAccessToken}`);
@@ -1556,7 +1556,7 @@ describe('Security & Cleanup Hardening End-to-End Integration', () => {
               action: 'create',
               fields: ['event_type', 'payload'],
               checkFilter: {
-                payload: { _not_contains: 'forbidden_secret' },
+                payload: { _notContains: 'forbidden_secret' },
               },
             },
           ],

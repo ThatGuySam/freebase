@@ -2107,13 +2107,13 @@ function assertFilterAstDepth(
       break;
     case 'comparison':
       if (
-        (node.operator === '_in' || node.operator === '_not_in') &&
+        (node.operator === '_in' || node.operator === '_notIn') &&
         Array.isArray(node.value) &&
         node.value.length > MAX_IN_ARRAY_LENGTH
       ) {
         throw new AppError(
           'LIMIT_EXCEEDED',
-          `_in/_not_in array exceeds maximum length of ${MAX_IN_ARRAY_LENGTH}`,
+          `_in/_notIn array exceeds maximum length of ${MAX_IN_ARRAY_LENGTH}`,
           { maxInLength: MAX_IN_ARRAY_LENGTH },
         );
       }

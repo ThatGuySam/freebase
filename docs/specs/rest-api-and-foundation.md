@@ -103,7 +103,7 @@ Point at any Postgres 14+ database and it learns the tables, views, keys, and li
 Query params:
 
 - `fields` — columns and linked paths, e.g. `id,title,author.name,comments.body` or `*` (all allowed columns on the current table).
-- `filter` — JSON filter, e.g. `{"_and":[{"published":{"_equals":true}},{"author":{"name":{"_contains_insensitive":"ada"}}}]}`.
+- `filter` — JSON filter, e.g. `{"_and":[{"published":{"_equals":true}},{"author":{"name":{"_containsInsensitive":"ada"}}}]}`.
 - `sort` — comma-separated columns, `-` for descending, e.g. `-created_at,id`.
 - `limit` — rows per page (`0..MAX_PAGE_LIMIT`, default `DEFAULT_PAGE_LIMIT`).
 - `offset` — rows to skip (can't combine with `after`).

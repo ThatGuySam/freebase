@@ -8,7 +8,7 @@ No setup on your database. No code generation. Permissions and settings live as 
 
 - **Read and write any table right away:** Instant CRUD over HTTP. Views stay read-only.
 - **Fetch related data in one trip:** Parent, child, and join-table records in one request and one SQL query.
-- **Filter, sort, and summarize:** One plain JSON filter format (`_and`, `_or`, `_equals`, `_contains_insensitive`, …) across columns, linked tables, and server values (`$CURRENT_USER`, `$NOW`). Built-in `count`, `sum`, `avg`, `min`, `max`, and `groupBy`.
+- **Filter, sort, and summarize:** One plain JSON filter format (`_and`, `_or`, `_equals`, `_containsInsensitive`, …) across columns, linked tables, and server values (`$CURRENT_USER`, `$NOW`). Built-in `count`, `sum`, `avg`, `min`, `max`, and `groupBy`.
 - **Page any table size:** `limit`/`offset` for small lists; signed `after` bookmarks for fast, tamper-proof deep pages.
 - **Save multi-step work safely:** `POST /system/batch` runs creates, updates, and deletes all-or-nothing, passing IDs forward between steps.
 - **Lock down rows and fields:** Allow-only rules per table, action, row, and field. Stored in `system_` tables, checked live on every request.

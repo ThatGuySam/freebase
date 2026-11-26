@@ -309,9 +309,9 @@ async function compileComparisonNode(
     if (rawValue === '$CURRENT_USER') {
       if (
         node.operator !== '_in' &&
-        node.operator !== '_not_in' &&
-        node.operator !== '_is_null' &&
-        node.operator !== '_is_not_null'
+        node.operator !== '_notIn' &&
+        node.operator !== '_isNull' &&
+        node.operator !== '_isNotNull'
       ) {
         return toSafeExpression(sql<SqlBool>`false`);
       }
@@ -382,11 +382,11 @@ function buildComparisonSql(
       return sql<SqlBool>`${colRef} = ${value}`;
     }
 
-    case '_not_equals': {
+    case '_notEquals': {
       if (value === undefined) {
         throw new AppError(
           'INVALID_FILTER',
-          `Filter operator "_not_equals" on "${column.name}" requires a defined value`,
+          `Filter operator "_notEquals" on "${column.name}" requires a defined value`,
           { table: tableName, field: column.name, operator },
         );
       }
@@ -400,22 +400,22 @@ function buildComparisonSql(
       return sql<SqlBool>`${colRef} <> ${value}`;
     }
 
-    case '_less_than': {
+    case '_lessThan': {
       assertNonNullScalarComparable(value, operator, column.name, tableName);
       return sql<SqlBool>`${colRef} < ${value}`;
     }
 
-    case '_less_than_or_equals': {
+    case '_lessThanOrEquals': {
       assertNonNullScalarComparable(value, operator, column.name, tableName);
       return sql<SqlBool>`${colRef} <= ${value}`;
     }
 
-    case '_greater_than': {
+    case '_greaterThan': {
       assertNonNullScalarComparable(value, operator, column.name, tableName);
       return sql<SqlBool>`${colRef} > ${value}`;
     }
 
-    case '_greater_than_or_equals': {
+    case '_greaterThanOrEquals': {
       assertNonNullScalarComparable(value, operator, column.name, tableName);
       return sql<SqlBool>`${colRef} >= ${value}`;
     }
@@ -451,11 +451,11 @@ function buildComparisonSql(
       return hasNull ? sql<SqlBool>`(${inClause} OR ${colRef} IS NULL)` : inClause;
     }
 
-    case '_not_in': {
+    case '_notIn': {
       if (!Array.isArray(value)) {
         throw new AppError(
           'INVALID_FILTER',
-          `Filter operator "_not_in" on "${column.name}" requires an array`,
+          `Filter operator "_notIn" on "${column.name}" requires an array`,
           { table: tableName, field: column.name, operator },
         );
       }
@@ -487,11 +487,11 @@ function buildComparisonSql(
         : notInClause;
     }
 
-    case '_is_null': {
+    case '_isNull': {
       if (typeof value !== 'boolean') {
         throw new AppError(
           'INVALID_FILTER',
-          `Filter operator "_is_null" on "${column.name}" requires a boolean`,
+          `Filter operator "_isNull" on "${column.name}" requires a boolean`,
           { table: tableName, field: column.name, operator },
         );
       }
@@ -500,11 +500,11 @@ function buildComparisonSql(
         : sql<SqlBool>`${colRef} IS NOT NULL`;
     }
 
-    case '_is_not_null': {
+    case '_isNotNull': {
       if (typeof value !== 'boolean') {
         throw new AppError(
           'INVALID_FILTER',
-          `Filter operator "_is_not_null" on "${column.name}" requires a boolean`,
+          `Filter operator "_isNotNull" on "${column.name}" requires a boolean`,
           { table: tableName, field: column.name, operator },
         );
       }
@@ -519,25 +519,25 @@ function buildComparisonSql(
       return sql<SqlBool>`(${colRef})::text LIKE ${pattern} ESCAPE '\\'`;
     }
 
-    case '_not_contains': {
+    case '_notContains': {
       assertStringOperand(value, operator, column.name, tableName);
       const pattern = `%${escapeLikePattern(value)}%`;
       return sql<SqlBool>`(${colRef})::text NOT LIKE ${pattern} ESCAPE '\\'`;
     }
 
-    case '_contains_insensitive': {
+    case '_containsInsensitive': {
       assertStringOperand(value, operator, column.name, tableName);
       const pattern = `%${escapeLikePattern(value)}%`;
       return sql<SqlBool>`(${colRef})::text ILIKE ${pattern} ESCAPE '\\'`;
     }
 
-    case '_starts_with': {
+    case '_startsWith': {
       assertStringOperand(value, operator, column.name, tableName);
       const pattern = `${escapeLikePattern(value)}%`;
       return sql<SqlBool>`(${colRef})::text LIKE ${pattern} ESCAPE '\\'`;
     }
 
-    case '_ends_with': {
+    case '_endsWith': {
       assertStringOperand(value, operator, column.name, tableName);
       const pattern = `%${escapeLikePattern(value)}`;
       return sql<SqlBool>`(${colRef})::text LIKE ${pattern} ESCAPE '\\'`;

@@ -18,7 +18,7 @@
 
 ### Filter Operator Naming
 
-- Switched all filter operators to clear, full-word names (`_equals`, `_not_equals`, `_less_than`, `_less_than_or_equals`, `_greater_than`, `_greater_than_or_equals`, `_in`, `_not_in`, `_is_null`, `_is_not_null`, `_contains`, `_not_contains`, `_contains_insensitive`, `_starts_with`, `_ends_with`) across the filter parser, server, live OpenAPI docs, policies, and specs.
+- Switched all filter operators to clear, full-word camelCase names (`_equals`, `_notEquals`, `_lessThan`, `_lessThanOrEquals`, `_greaterThan`, `_greaterThanOrEquals`, `_in`, `_notIn`, `_isNull`, `_isNotNull`, `_contains`, `_notContains`, `_containsInsensitive`, `_startsWith`, `_endsWith`) across the filter parser, server, live OpenAPI docs, policies, and specs.
 
 ### Security & Production Hardening
 

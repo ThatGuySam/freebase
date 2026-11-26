@@ -55,7 +55,7 @@
 > goal: Filter, sort, pull related records in one query, page deep tables fast, and compute summaries.
 
 - [x] Write filtering, relation, and paging spec (`docs/specs/rest-api-and-foundation.md`)
-- [x] Compile JSON filters (`_and`, `_or`, `_not`, `_equals`, `_in`, `_contains_insensitive`, …) and server values (`$CURRENT_USER`, `$NOW`) as safe SQL parameters
+- [x] Compile JSON filters (`_and`, `_or`, `_not`, `_equals`, `_in`, `_containsInsensitive`, …) and server values (`$CURRENT_USER`, `$NOW`) as safe SQL parameters
 - [x] Filter across linked tables (`posts` by `author.name`)
 - [x] Discover parent, child, and join-table links and fetch nested records in one SQL query with per-link sort/limit and 60+ column wide-table support
 - [x] Support field picking (`fields=`) and multi-column sorting (`sort=`)

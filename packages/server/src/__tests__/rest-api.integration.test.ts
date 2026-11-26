@@ -831,7 +831,7 @@ describe('REST API, Query Engine, Cursors, Aggregates & Batch Integration Suite'
       await seedRelationalDataset();
     });
 
-    it('evaluates scalar and logical operators (_and, _or, _not, _equals, _not_equals, _greater_than, _less_than_or_equals, _in, _not_in, _is_null, _is_not_null, _contains_insensitive, _starts_with, _ends_with)', async () => {
+    it('evaluates scalar and logical operators (_and, _or, _not, _equals, _notEquals, _greaterThan, _lessThanOrEquals, _in, _notIn, _isNull, _isNotNull, _containsInsensitive, _startsWith, _endsWith)', async () => {
       const queryPosts = async (filter: Record<string, unknown>) => {
         const res = await request(server.app).get(
           `/posts?filter=${encodeURIComponent(JSON.stringify(filter))}&sort=id`,
@@ -840,70 +840,67 @@ describe('REST API, Query Engine, Cursors, Aggregates & Batch Integration Suite'
         return (res.body as ListResponse).data;
       };
 
-      // _equals & _not_equals (including nullable column inclusion on _not_equals)
+      // _equals & _notEquals (including nullable column inclusion on _notEquals)
       const equalsRows = await queryPosts({ status: { _equals: 'published' } });
       expect(equalsRows.map((r) => r.id)).toEqual(['2003', '9007199254740993']);
 
-      const notEqualsScoreRows = await queryPosts({ score: { _not_equals: 95 } });
+      const notEqualsScoreRows = await queryPosts({ score: { _notEquals: 95 } });
       expect(notEqualsScoreRows.map((r) => r.id)).toEqual([
         '2003',
         '2004',
         '9007199254740995',
       ]);
 
-      // _greater_than & _less_than_or_equals
+      // _greaterThan & _lessThanOrEquals
       const rangeRows = await queryPosts({
-        _and: [
-          { views: { _greater_than: 10 } },
-          { views: { _less_than_or_equals: 120 } },
-        ],
+        _and: [{ views: { _greaterThan: 10 } }, { views: { _lessThanOrEquals: 120 } }],
       });
       expect(rangeRows.map((r) => r.id)).toEqual([
         '9007199254740993',
         '9007199254740995',
       ]);
 
-      // _in & _not_in
+      // _in & _notIn
       const inRows = await queryPosts({ views: { _in: [5, 300] } });
       expect(inRows.map((r) => r.id)).toEqual(['2003', '2004']);
 
-      const notInRows = await queryPosts({ views: { _not_in: [5, 300] } });
+      const notInRows = await queryPosts({ views: { _notIn: [5, 300] } });
       expect(notInRows.map((r) => r.id)).toEqual([
         '9007199254740993',
         '9007199254740995',
       ]);
 
-      // _is_null (true and false) & _is_not_null
-      const nullScoreRows = await queryPosts({ score: { _is_null: true } });
+      // _isNull (true and false) & _isNotNull
+      const nullScoreRows = await queryPosts({ score: { _isNull: true } });
       expect(nullScoreRows.map((r) => r.id)).toEqual(['9007199254740995']);
 
-      const nonNullScoreRows = await queryPosts({ score: { _is_null: false } });
+      const nonNullScoreRows = await queryPosts({ score: { _isNull: false } });
       expect(nonNullScoreRows.map((r) => r.id)).toEqual([
         '2003',
         '2004',
         '9007199254740993',
       ]);
 
-      const isNotNullScoreRows = await queryPosts({ score: { _is_not_null: true } });
+      const isNotNullScoreRows = await queryPosts({ score: { _isNotNull: true } });
       expect(isNotNullScoreRows.map((r) => r.id)).toEqual([
         '2003',
         '2004',
         '9007199254740993',
       ]);
 
-      // _contains_insensitive, _starts_with, _ends_with
+      // _containsInsensitive, _startsWith, _endsWith
       const containsInsensitiveRows = await queryPosts({
-        title: { _contains_insensitive: 'ENGINES' },
+        title: { _containsInsensitive: 'ENGINES' },
       });
       expect(containsInsensitiveRows.map((r) => r.id)).toEqual(['9007199254740993']);
 
       const startsWithRows = await queryPosts({
-        title: { _starts_with: 'Linux' },
+        title: { _startsWith: 'Linux' },
       });
       expect(startsWithRows.map((r) => r.id)).toEqual(['2003']);
 
       const endsWithRows = await queryPosts({
-        title: { _ends_with: 'Cursors' },
+        title: { _endsWith: 'Cursors' },
       });
       expect(endsWithRows.map((r) => r.id)).toEqual(['9007199254740995']);
 
@@ -911,10 +908,10 @@ describe('REST API, Query Engine, Cursors, Aggregates & Batch Integration Suite'
       const complexLogical = await queryPosts({
         _and: [
           {
-            _or: [{ views: { _greater_than: 200 } }, { status: { _equals: 'draft' } }],
+            _or: [{ views: { _greaterThan: 200 } }, { status: { _equals: 'draft' } }],
           },
           {
-            _not: { title: { _contains_insensitive: 'orphan' } },
+            _not: { title: { _containsInsensitive: 'orphan' } },
           },
         ],
       });
@@ -1113,7 +1110,7 @@ describe('REST API, Query Engine, Cursors, Aggregates & Batch Integration Suite'
 
       // Obtain an authentic server-signed cursor right at row 4,900
       const seedCursorRes = await request(server.app).get(
-        `/bulk_cursor_items?filter=${encodeURIComponent(JSON.stringify({ id: { _greater_than_or_equals: '4900' } }))}&sort=sort_num,id&limit=1&meta=cursor`,
+        `/bulk_cursor_items?filter=${encodeURIComponent(JSON.stringify({ id: { _greaterThanOrEquals: '4900' } }))}&sort=sort_num,id&limit=1&meta=cursor`,
       );
       expect(seedCursorRes.status).toBe(200);
       const deepCursor = (seedCursorRes.body as ListResponse).meta?.next_cursor;

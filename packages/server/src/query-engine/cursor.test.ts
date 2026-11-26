@@ -846,9 +846,9 @@ describe('Filter Compiler & Query Executor', () => {
     const clientAst = defined(
       parseFilterInput({
         _and: [
-          { title: { _contains_insensitive: '100%_real\\test' } },
-          { score: { _not_equals: 5 } },
-          { author: { name: { _starts_with: 'Ada' } } },
+          { title: { _containsInsensitive: '100%_real\\test' } },
+          { score: { _notEquals: 5 } },
+          { author: { name: { _startsWith: 'Ada' } } },
           { tags: { label: { _in: ['ts', 'sql'] } } },
         ],
       }),
@@ -1008,7 +1008,7 @@ describe('Filter Compiler & Query Executor', () => {
     ]);
   });
 
-  it('handles empty _in/_not_in, null operators, $NOW, O2M subqueries, final-page null cursor, and request limits', async () => {
+  it('handles empty _in/_notIn, null operators, $NOW, O2M subqueries, final-page null cursor, and request limits', async () => {
     const compileDb = createCompileOnlyDb();
     const { registry, usersTable, postsTable } = buildBlogRegistry();
     const accessGate = createAccessGate({ bootstrapOpenAccess: true });
@@ -1018,12 +1018,12 @@ describe('Filter Compiler & Query Executor', () => {
       parseFilterInput({
         _and: [
           { score: { _in: [] } },
-          { title: { _not_in: [] } },
+          { title: { _notIn: [] } },
           { author_id: { _equals: null } },
-          { name: { _not_equals: null } },
-          { score: { _is_null: false } },
-          { name: { _is_not_null: false } },
-          { created_at: { _less_than_or_equals: '$NOW' } },
+          { name: { _notEquals: null } },
+          { score: { _isNull: false } },
+          { name: { _isNotNull: false } },
+          { created_at: { _lessThanOrEquals: '$NOW' } },
         ],
       }),
     );
@@ -1068,7 +1068,7 @@ describe('Filter Compiler & Query Executor', () => {
         posts: {
           _sort: '-created_at',
           _limit: 5,
-          _filter: { score: { _greater_than_or_equals: 10 } },
+          _filter: { score: { _greaterThanOrEquals: 10 } },
         },
       },
       limit: 5,
@@ -1126,11 +1126,11 @@ describe('Filter Compiler & Query Executor', () => {
 
     for (const op of [
       '_equals',
-      '_not_equals',
-      '_less_than',
-      '_less_than_or_equals',
-      '_greater_than',
-      '_greater_than_or_equals',
+      '_notEquals',
+      '_lessThan',
+      '_lessThanOrEquals',
+      '_greaterThan',
+      '_greaterThanOrEquals',
     ] as const) {
       const ast = defined(parseFilterInput({ owner_id: { [op]: '$CURRENT_USER' } }));
       const expr = await compileFilterToSql(ast, postsTable, {
@@ -1245,7 +1245,7 @@ describe('Filter Compiler & Query Executor', () => {
                 table: 'post_tags',
                 action: 'read',
                 fields: '*',
-                rowFilter: { tag_id: { _greater_than_or_equals: 10 } },
+                rowFilter: { tag_id: { _greaterThanOrEquals: 10 } },
               },
             ];
           }
