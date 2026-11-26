@@ -1,0 +1,445 @@
+import { createHash, randomBytes } from 'node:crypto';
+import { sql } from 'kysely';
+import type { ServerConfig } from '../config/server-config.js';
+import type { DatabaseClient } from '../db/database-types.js';
+import { createMailer, type Mailer } from '../email/mailer.js';
+import { AppError } from '../errors/app-error.js';
+import { signAccessToken } from './jwt.js';
+import { hashPassword, verifyPassword } from './password-hash.js';
+
+const TOKEN_RANDOM_BYTES = 32;
+const MIN_PASSWORD_LENGTH = 8;
+
+export interface VerifiedUser {
+  id: string;
+  email: string | null;
+  kind: 'human' | 'ai';
+  is_admin: boolean;
+}
+
+export interface SignInProvider {
+  readonly name: string;
+  authenticate(credentials: Record<string, unknown>): Promise<VerifiedUser>;
+}
+
+export interface LoginResult {
+  access_token: string;
+  refresh_token: string;
+  expires_in: number;
+  user: VerifiedUser;
+}
+
+export interface RefreshResult {
+  access_token: string;
+  refresh_token: string;
+  expires_in: number;
+}
+
+export interface AuthServiceOptions {
+  dbClient: DatabaseClient;
+  config: ServerConfig;
+  mailer?: Mailer;
+}
+
+export interface AuthService {
+  registerProvider(provider: SignInProvider): void;
+  login(
+    providerName?: string,
+    credentials?: Record<string, unknown>,
+  ): Promise<LoginResult>;
+  refresh(refreshToken: string): Promise<RefreshResult>;
+  logout(refreshToken: string): Promise<{ success: true }>;
+  requestPasswordReset(email: string): Promise<{ success: true }>;
+  confirmPasswordReset(
+    token: string,
+    newPassword: string,
+  ): Promise<{ success: true }>;
+}
+
+interface PasswordLookupRow {
+  id: string;
+  email: string | null;
+  password_hash: string | null;
+  kind: 'human' | 'ai';
+  is_admin: boolean;
+  status: 'active' | 'suspended';
+}
+
+function sha256Hex(raw: string): string {
+  return createHash('sha256').update(raw, 'utf8').digest('hex');
+}
+
+function generateRandomToken(): string {
+  return randomBytes(TOKEN_RANDOM_BYTES).toString('base64url');
+}
+
+let cachedDummyHashPromise: Promise<string> | null = null;
+
+function getDummyPasswordHash(): Promise<string> {
+  if (!cachedDummyHashPromise) {
+    cachedDummyHashPromise = hashPassword('dummy-timing-guard-password-v1');
+  }
+  return cachedDummyHashPromise;
+}
+
+export class PasswordSignInProvider implements SignInProvider {
+  public readonly name = 'password';
+
+  private readonly dbClient: DatabaseClient;
+  private readonly schemaName: string;
+
+  constructor(dbClient: DatabaseClient, schemaName = 'public') {
+    this.dbClient = dbClient;
+    this.schemaName = schemaName;
+  }
+
+  public async authenticate(
+    credentials: Record<string, unknown>,
+  ): Promise<VerifiedUser> {
+    const rawEmail = credentials.email;
+    const rawPassword = credentials.password;
+
+    if (
+      typeof rawEmail !== 'string' ||
+      rawEmail.trim().length === 0 ||
+      typeof rawPassword !== 'string' ||
+      rawPassword.length === 0
+    ) {
+      throw new AppError('BAD_REQUEST', 'Email and password are required');
+    }
+
+    const normalizedEmail = rawEmail.trim().toLowerCase();
+
+    const lookup = await this.dbClient.withTimeout(async (trx) => {
+      return sql<PasswordLookupRow>`
+        SELECT id, email, password_hash, kind, is_admin, status
+        FROM ${sql.id(this.schemaName, 'system_users')}
+        WHERE LOWER(email) = LOWER(${normalizedEmail})
+        LIMIT 1
+      `.execute(trx);
+    });
+
+    const user = lookup.rows[0];
+    if (
+      !user ||
+      user.status !== 'active' ||
+      user.kind !== 'human' ||
+      !user.password_hash
+    ) {
+      const dummyHash = await getDummyPasswordHash();
+      await verifyPassword(rawPassword, dummyHash);
+      throw new AppError('UNAUTHORIZED', 'Invalid email or password');
+    }
+
+    const matches = await verifyPassword(rawPassword, user.password_hash);
+    if (!matches) {
+      throw new AppError('UNAUTHORIZED', 'Invalid email or password');
+    }
+
+    return {
+      id: user.id,
+      email: user.email,
+      kind: user.kind,
+      is_admin: Boolean(user.is_admin),
+    };
+  }
+}
+
+export function createPasswordSignInProvider(
+  dbClient: DatabaseClient,
+  schemaName = 'public',
+): SignInProvider {
+  return new PasswordSignInProvider(dbClient, schemaName);
+}
+
+export function createAuthService(options: AuthServiceOptions): AuthService;
+export function createAuthService(
+  dbClient: DatabaseClient,
+  config: ServerConfig,
+  mailer?: Mailer,
+): AuthService;
+export function createAuthService(
+  dbClientOrOptions: DatabaseClient | AuthServiceOptions,
+  maybeConfig?: ServerConfig,
+  maybeMailer?: Mailer,
+): AuthService {
+  const { dbClient, config, mailer } = isAuthServiceOptions(dbClientOrOptions)
+    ? {
+        dbClient: dbClientOrOptions.dbClient,
+        config: dbClientOrOptions.config,
+        mailer: dbClientOrOptions.mailer ?? createMailer(dbClientOrOptions.config),
+      }
+    : {
+        dbClient: dbClientOrOptions,
+        config: maybeConfig as ServerConfig,
+        mailer: maybeMailer ?? createMailer(maybeConfig as ServerConfig),
+      };
+
+  const schema = config.databaseSchema;
+  const providers = new Map<string, SignInProvider>();
+
+  const defaultPasswordProvider = new PasswordSignInProvider(dbClient, schema);
+  providers.set(defaultPasswordProvider.name, defaultPasswordProvider);
+
+  return {
+    registerProvider(provider: SignInProvider): void {
+      providers.set(provider.name, provider);
+    },
+
+    async login(
+      providerName = 'password',
+      credentials: Record<string, unknown> = {},
+    ): Promise<LoginResult> {
+      const provider = providers.get(providerName);
+      if (!provider) {
+        throw new AppError(
+          'BAD_REQUEST',
+          `Unsupported sign-in provider "${providerName}"`,
+        );
+      }
+
+      const verifiedUser = await provider.authenticate(credentials);
+
+      const accessToken = signAccessToken(
+        verifiedUser.id,
+        config.jwtSecret,
+        config.accessTokenTtlSeconds,
+      );
+      const refreshToken = generateRandomToken();
+      const refreshTokenHash = sha256Hex(refreshToken);
+      const expiresAt = new Date(
+        Date.now() + config.refreshTokenTtlSeconds * 1000,
+      ).toISOString();
+
+      await dbClient.withTimeout(async (trx) => {
+        await sql`
+          INSERT INTO ${sql.id(schema, 'system_sessions')} (
+            user_id,
+            refresh_token_hash,
+            expires_at
+          )
+          VALUES (
+            ${verifiedUser.id}::uuid,
+            ${refreshTokenHash},
+            ${expiresAt}::timestamptz
+          )
+        `.execute(trx);
+      });
+
+      return {
+        access_token: accessToken,
+        refresh_token: refreshToken,
+        expires_in: config.accessTokenTtlSeconds,
+        user: {
+          id: verifiedUser.id,
+          email: verifiedUser.email,
+          kind: verifiedUser.kind,
+          is_admin: verifiedUser.is_admin,
+        },
+      };
+    },
+
+    async refresh(refreshToken: string): Promise<RefreshResult> {
+      if (typeof refreshToken !== 'string' || refreshToken.trim().length === 0) {
+        throw new AppError('UNAUTHORIZED', 'Invalid or expired refresh token');
+      }
+
+      const incomingHash = sha256Hex(refreshToken);
+      const nextRefreshToken = generateRandomToken();
+      const nextRefreshTokenHash = sha256Hex(nextRefreshToken);
+      const nextExpiresAt = new Date(
+        Date.now() + config.refreshTokenTtlSeconds * 1000,
+      ).toISOString();
+
+      const userId = await dbClient.withTimeout(async (trx) => {
+        const rotated = await sql<{ user_id: string }>`
+          DELETE FROM ${sql.id(schema, 'system_sessions')} s
+          USING ${sql.id(schema, 'system_users')} u
+          WHERE s.refresh_token_hash = ${incomingHash}
+            AND s.expires_at > now()
+            AND u.id = s.user_id
+            AND u.status = 'active'
+          RETURNING s.user_id
+        `.execute(trx);
+
+        const matched = rotated.rows[0];
+        if (!matched) {
+          await sql`
+            DELETE FROM ${sql.id(schema, 'system_sessions')}
+            WHERE refresh_token_hash = ${incomingHash}
+          `.execute(trx);
+          throw new AppError('UNAUTHORIZED', 'Invalid or expired refresh token');
+        }
+
+        await sql`
+          INSERT INTO ${sql.id(schema, 'system_sessions')} (
+            user_id,
+            refresh_token_hash,
+            expires_at
+          )
+          VALUES (
+            ${matched.user_id}::uuid,
+            ${nextRefreshTokenHash},
+            ${nextExpiresAt}::timestamptz
+          )
+        `.execute(trx);
+
+        return matched.user_id;
+      });
+
+      const accessToken = signAccessToken(
+        userId,
+        config.jwtSecret,
+        config.accessTokenTtlSeconds,
+      );
+
+      return {
+        access_token: accessToken,
+        refresh_token: nextRefreshToken,
+        expires_in: config.accessTokenTtlSeconds,
+      };
+    },
+
+    async logout(refreshToken: string): Promise<{ success: true }> {
+      if (typeof refreshToken === 'string' && refreshToken.trim().length > 0) {
+        const tokenHash = sha256Hex(refreshToken);
+        await dbClient.withTimeout(async (trx) => {
+          await sql`
+            DELETE FROM ${sql.id(schema, 'system_sessions')}
+            WHERE refresh_token_hash = ${tokenHash}
+          `.execute(trx);
+        });
+      }
+
+      return { success: true };
+    },
+
+    async requestPasswordReset(email: string): Promise<{ success: true }> {
+      if (typeof email !== 'string' || email.trim().length === 0) {
+        throw new AppError('BAD_REQUEST', 'Email is required');
+      }
+
+      const normalizedEmail = email.trim().toLowerCase();
+
+      const lookup = await dbClient.withTimeout(async (trx) => {
+        return sql<{ id: string; email: string }>`
+          SELECT id, email
+          FROM ${sql.id(schema, 'system_users')}
+          WHERE LOWER(email) = LOWER(${normalizedEmail})
+            AND status = 'active'
+            AND kind = 'human'
+            AND email IS NOT NULL
+          LIMIT 1
+        `.execute(trx);
+      });
+
+      const user = lookup.rows[0];
+      if (!user) {
+        return { success: true };
+      }
+
+      const rawToken = generateRandomToken();
+      const tokenHash = sha256Hex(rawToken);
+      const expiresAt = new Date(
+        Date.now() + config.passwordResetTtlSeconds * 1000,
+      ).toISOString();
+
+      await dbClient.withTimeout(async (trx) => {
+        await sql`
+          INSERT INTO ${sql.id(schema, 'system_password_resets')} (
+            user_id,
+            token_hash,
+            expires_at
+          )
+          VALUES (
+            ${user.id}::uuid,
+            ${tokenHash},
+            ${expiresAt}::timestamptz
+          )
+        `.execute(trx);
+      });
+
+      const separator = config.passwordResetUrlBase.includes('?') ? '&' : '?';
+      const resetLink = `${config.passwordResetUrlBase}${separator}token=${encodeURIComponent(rawToken)}`;
+      const ttlMinutes = Math.max(
+        1,
+        Math.round(config.passwordResetTtlSeconds / 60),
+      );
+
+      await mailer.send({
+        to: user.email,
+        subject: 'Reset your password',
+        text: `Use the following link to reset your password:\n\n${resetLink}\n\nThis link expires in ${ttlMinutes} minutes.`,
+      });
+
+      return { success: true };
+    },
+
+    async confirmPasswordReset(
+      token: string,
+      newPassword: string,
+    ): Promise<{ success: true }> {
+      if (typeof token !== 'string' || token.trim().length === 0) {
+        throw new AppError(
+          'BAD_REQUEST',
+          'Invalid or expired password reset token',
+        );
+      }
+
+      if (
+        typeof newPassword !== 'string' ||
+        newPassword.length < MIN_PASSWORD_LENGTH
+      ) {
+        throw new AppError(
+          'VALIDATION_ERROR',
+          `Password must be at least ${MIN_PASSWORD_LENGTH} characters long`,
+        );
+      }
+
+      const tokenHash = sha256Hex(token);
+      const newPasswordHash = await hashPassword(newPassword);
+
+      await dbClient.withTimeout(async (trx) => {
+        const claimed = await sql<{ user_id: string }>`
+          UPDATE ${sql.id(schema, 'system_password_resets')} pr
+          SET used_at = now()
+          FROM ${sql.id(schema, 'system_users')} u
+          WHERE pr.token_hash = ${tokenHash}
+            AND pr.used_at IS NULL
+            AND pr.expires_at > now()
+            AND u.id = pr.user_id
+            AND u.status = 'active'
+          RETURNING pr.user_id
+        `.execute(trx);
+
+        const resetRow = claimed.rows[0];
+        if (!resetRow) {
+          throw new AppError(
+            'BAD_REQUEST',
+            'Invalid or expired password reset token',
+          );
+        }
+
+        await sql`
+          UPDATE ${sql.id(schema, 'system_users')}
+          SET password_hash = ${newPasswordHash},
+              updated_at = now()
+          WHERE id = ${resetRow.user_id}::uuid
+        `.execute(trx);
+
+        await sql`
+          DELETE FROM ${sql.id(schema, 'system_sessions')}
+          WHERE user_id = ${resetRow.user_id}::uuid
+        `.execute(trx);
+      });
+
+      return { success: true };
+    },
+  };
+}
+
+function isAuthServiceOptions(
+  value: DatabaseClient | AuthServiceOptions,
+): value is AuthServiceOptions {
+  return 'dbClient' in value && 'config' in value;
+}

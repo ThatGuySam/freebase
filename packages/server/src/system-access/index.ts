@@ -1,0 +1,36 @@
+export {
+  bootstrapSystemTables,
+  SYSTEM_TABLE_NAMES,
+  type PolicyRuleDefinition,
+  type SystemPolicyRow,
+  type SystemRoleRow,
+  type SystemTableName,
+  type SystemUserRow,
+} from './system-tables.js';
+
+export { hashPassword, verifyPassword } from './password-hash.js';
+
+export {
+  signAccessToken,
+  verifyAccessToken,
+  type VerifiedAccessToken,
+} from './jwt.js';
+
+export {
+  createDatabasePolicyProvider,
+  createJwtAuthResolver,
+  type DatabasePolicyProvider,
+  type DatabasePolicyProviderOptions,
+} from './db-policy-provider.js';
+
+export {
+  createAuthService,
+  createPasswordSignInProvider,
+  PasswordSignInProvider,
+  type AuthService,
+  type AuthServiceOptions,
+  type LoginResult,
+  type RefreshResult,
+  type SignInProvider,
+  type VerifiedUser,
+} from './auth-service.js';

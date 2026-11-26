@@ -1,0 +1,339 @@
+import type { Request } from 'express';
+import { sql } from 'kysely';
+import {
+  INTERNAL_SYSTEM_TABLES,
+  type PolicyProvider,
+  type PolicyRule,
+  type SystemAction,
+  type TableAction,
+} from '../access/access-gate.js';
+import {
+  createAnonymousActor,
+  type AuthResolver,
+  type RequestActor,
+} from '../auth/request-actor.js';
+import type { ServerConfig } from '../config/server-config.js';
+import type { DatabaseClient } from '../db/database-types.js';
+import { AppError } from '../errors/app-error.js';
+import { verifyAccessToken } from './jwt.js';
+
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const BEARER_HEADER_PATTERN = /^Bearer\s+(\S+)$/i;
+const DEFAULT_JWT_SECRET = 'dev-jwt-secret-change-in-production';
+
+export interface DatabasePolicyProviderOptions {
+  schemaName?: string;
+  databaseSchema?: string;
+  jwtSecret?: string;
+}
+
+export interface DatabasePolicyProvider extends PolicyProvider, AuthResolver {}
+
+interface ActorLookupRow {
+  id: string;
+  is_admin: boolean;
+  status: string;
+  role_ids: string[];
+}
+
+interface PolicyRulesRow {
+  id: string;
+  rules: unknown;
+}
+
+function isUuid(value: string): boolean {
+  return UUID_PATTERN.test(value);
+}
+
+function extractAuthorizationHeader(req: Request): string | undefined {
+  const raw = req.headers?.authorization;
+  if (typeof raw === 'string') {
+    return raw;
+  }
+  if (Array.isArray(raw) && typeof raw[0] === 'string') {
+    return raw[0];
+  }
+  return undefined;
+}
+
+function parsePolicyRulesJson(raw: unknown): unknown[] {
+  if (Array.isArray(raw)) {
+    return raw;
+  }
+  if (typeof raw === 'string') {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+function toMatchingPolicyRule(
+  rawRule: unknown,
+  targetTable: string,
+  targetAction: TableAction,
+): PolicyRule | null {
+  if (typeof rawRule !== 'object' || rawRule === null || Array.isArray(rawRule)) {
+    return null;
+  }
+
+  const candidate = rawRule as Record<string, unknown>;
+  const ruleTable = candidate.table;
+  const ruleAction = candidate.action;
+
+  if (
+    typeof ruleTable !== 'string' ||
+    (ruleTable !== targetTable && ruleTable !== '*')
+  ) {
+    return null;
+  }
+
+  if (
+    typeof ruleAction !== 'string' ||
+    (ruleAction !== targetAction && ruleAction !== '*')
+  ) {
+    return null;
+  }
+
+  let fields: '*' | string[];
+  if (candidate.fields === '*') {
+    fields = '*';
+  } else if (Array.isArray(candidate.fields)) {
+    fields = candidate.fields.filter(
+      (item): item is string => typeof item === 'string' && item.length > 0,
+    );
+  } else {
+    return null;
+  }
+
+  const rowFilter = isRuleFilterValue(candidate.rowFilter)
+    ? candidate.rowFilter
+    : undefined;
+  const checkFilter = isRuleFilterValue(candidate.checkFilter)
+    ? candidate.checkFilter
+    : undefined;
+
+  return {
+    table: targetTable,
+    action: targetAction,
+    fields,
+    ...(rowFilter !== undefined ? { rowFilter } : {}),
+    ...(checkFilter !== undefined ? { checkFilter } : {}),
+  };
+}
+
+function isRuleFilterValue(
+  value: unknown,
+): value is Record<string, unknown> | null {
+  if (value === null) {
+    return true;
+  }
+  return typeof value === 'object' && !Array.isArray(value);
+}
+
+export function createJwtAuthResolver(
+  dbClient: DatabaseClient,
+  config: Pick<ServerConfig, 'databaseSchema' | 'jwtSecret'>,
+): AuthResolver {
+  const schema = config.databaseSchema;
+  const jwtSecret = config.jwtSecret;
+
+  return {
+    async resolveActor(req: Request): Promise<RequestActor> {
+      const authHeader = extractAuthorizationHeader(req);
+      if (!authHeader || authHeader.trim().length === 0) {
+        return createAnonymousActor();
+      }
+
+      const match = BEARER_HEADER_PATTERN.exec(authHeader.trim());
+      const token = match?.[1];
+      if (!token) {
+        throw new AppError('UNAUTHORIZED', 'Invalid or expired access token');
+      }
+
+      // Signature and expiry verified strictly in memory with zero DB lookup.
+      const verified = verifyAccessToken(token, jwtSecret);
+      if (!isUuid(verified.userId)) {
+        throw new AppError('UNAUTHORIZED', 'Invalid or expired access token');
+      }
+
+      const result = await dbClient.withTimeout(async (trx) => {
+        return sql<ActorLookupRow>`
+          SELECT
+            u.id,
+            u.is_admin,
+            u.status,
+            COALESCE(
+              array_agg(ur.role_id::text) FILTER (WHERE ur.role_id IS NOT NULL),
+              ARRAY[]::text[]
+            ) AS role_ids
+          FROM ${sql.id(schema, 'system_users')} u
+          LEFT JOIN ${sql.id(schema, 'system_user_roles')} ur
+            ON ur.user_id = u.id
+          WHERE u.id = ${verified.userId}::uuid
+          GROUP BY u.id
+        `.execute(trx);
+      });
+
+      const user = result.rows[0];
+      if (!user || user.status !== 'active') {
+        throw new AppError('UNAUTHORIZED', 'Invalid or expired access token');
+      }
+
+      return {
+        userId: user.id,
+        isAdmin: Boolean(user.is_admin),
+        roleIds: Array.isArray(user.role_ids) ? user.role_ids : [],
+      };
+    },
+  };
+}
+
+export function createDatabasePolicyProvider(
+  dbClient: DatabaseClient,
+  schemaOrOptions: string | DatabasePolicyProviderOptions = 'public',
+): DatabasePolicyProvider {
+  const schema =
+    typeof schemaOrOptions === 'string'
+      ? schemaOrOptions
+      : (schemaOrOptions.schemaName ?? schemaOrOptions.databaseSchema ?? 'public');
+  const jwtSecret =
+    typeof schemaOrOptions === 'string'
+      ? (process.env.JWT_SECRET ?? DEFAULT_JWT_SECRET)
+      : (schemaOrOptions.jwtSecret ?? process.env.JWT_SECRET ?? DEFAULT_JWT_SECRET);
+
+  const authResolver = createJwtAuthResolver(dbClient, {
+    databaseSchema: schema,
+    jwtSecret,
+  });
+
+  return {
+    resolveActor(req: Request) {
+      return authResolver.resolveActor(req);
+    },
+
+    async getRulesForActor(
+      actor: RequestActor,
+      table: string,
+      action: TableAction,
+    ): Promise<PolicyRule[]> {
+      if (INTERNAL_SYSTEM_TABLES.has(table)) {
+        return [];
+      }
+
+      let rows: PolicyRulesRow[];
+
+      if (!actor.userId) {
+        const publicPolicies = await dbClient.withTimeout(async (trx) => {
+          return sql<PolicyRulesRow>`
+            SELECT DISTINCT p.id, p.rules
+            FROM ${sql.id(schema, 'system_roles')} r
+            INNER JOIN ${sql.id(schema, 'system_role_policies')} rp
+              ON rp.role_id = r.id
+            INNER JOIN ${sql.id(schema, 'system_policies')} p
+              ON p.id = rp.policy_id
+            WHERE r.name = 'public'
+          `.execute(trx);
+        });
+        rows = publicPolicies.rows;
+      } else {
+        if (!isUuid(actor.userId)) {
+          return [];
+        }
+
+        const userPolicies = await dbClient.withTimeout(async (trx) => {
+          return sql<PolicyRulesRow>`
+            SELECT DISTINCT p.id, p.rules
+            FROM ${sql.id(schema, 'system_users')} u
+            INNER JOIN (
+              SELECT ur.user_id, rp.policy_id
+              FROM ${sql.id(schema, 'system_user_roles')} ur
+              INNER JOIN ${sql.id(schema, 'system_role_policies')} rp
+                ON rp.role_id = ur.role_id
+              UNION
+              SELECT up.user_id, up.policy_id
+              FROM ${sql.id(schema, 'system_user_policies')} up
+              UNION
+              SELECT ${actor.userId}::uuid AS user_id, rp.policy_id
+              FROM ${sql.id(schema, 'system_roles')} r
+              INNER JOIN ${sql.id(schema, 'system_role_policies')} rp
+                ON rp.role_id = r.id
+              WHERE r.name = 'public'
+            ) grants ON grants.user_id = u.id
+            INNER JOIN ${sql.id(schema, 'system_policies')} p
+              ON p.id = grants.policy_id
+            WHERE u.id = ${actor.userId}::uuid
+              AND u.status = 'active'
+          `.execute(trx);
+        });
+        rows = userPolicies.rows;
+      }
+
+      const matchedRules: PolicyRule[] = [];
+      for (const row of rows) {
+        const rawEntries = parsePolicyRulesJson(row.rules);
+        for (const entry of rawEntries) {
+          const mapped = toMatchingPolicyRule(entry, table, action);
+          if (mapped) {
+            matchedRules.push(mapped);
+          }
+        }
+      }
+
+      return matchedRules;
+    },
+
+    async canPerformSystemAction(
+      actor: RequestActor,
+      action: SystemAction,
+    ): Promise<boolean> {
+      if (action === 'health' || action === 'openapi') {
+        return true;
+      }
+
+      if (actor.isAdmin) {
+        return true;
+      }
+
+      if (action === 'schema:refresh') {
+        return false;
+      }
+
+      if (action === 'batch') {
+        if (actor.userId) {
+          if (!isUuid(actor.userId)) {
+            return false;
+          }
+          const activeCheck = await dbClient.withTimeout(async (trx) => {
+            return sql<{ id: string }>`
+              SELECT id
+              FROM ${sql.id(schema, 'system_users')}
+              WHERE id = ${actor.userId}::uuid
+                AND status = 'active'
+              LIMIT 1
+            `.execute(trx);
+          });
+          return activeCheck.rows.length > 0;
+        }
+
+        const publicRoleCheck = await dbClient.withTimeout(async (trx) => {
+          return sql<{ id: string }>`
+            SELECT r.id
+            FROM ${sql.id(schema, 'system_roles')} r
+            INNER JOIN ${sql.id(schema, 'system_role_policies')} rp
+              ON rp.role_id = r.id
+            WHERE r.name = 'public'
+            LIMIT 1
+          `.execute(trx);
+        });
+        return publicRoleCheck.rows.length > 0;
+      }
+
+      return false;
+    },
+  };
+}
