@@ -5,19 +5,9 @@
 # V1: Production-ready
 > The bare minimum to release publicly and run for real. Spec: `docs/specs/design-decisions.md` § V1: Production-ready
 
-### Project
-> spec § Vision, § V1 → Project
-- [ ] Pick a project name
-- [ ] Pick an open-source license and add `LICENSE`
-- Repo scaffold: TypeScript, Node server + React admin, modular & extensible
-  - [ ] Propose repo layout (server, admin UI, CLI, MCP) in `docs/specs/`
-  - [ ] Scaffold pnpm workspace, strict TypeScript, lint, test runner
-- [ ] Resolve spec conflict: magic links are listed as v1 under § Login but as a future milestone under § Future Milestones → Access
-- [ ] Now run /cursor/rules/cleanup
-
 ### Foundation
-> spec § Architecture, § V1 → Foundation, § Proven so far
-- [ ] write/update the relevant spec
+> spec § Architecture, § V1 → Foundation, § Proven so far · `docs/specs/rest-api-and-foundation.md`
+- [x] write/update the relevant spec
 - Every request goes through the same access check before it reaches the query or write engine
   - [ ] Server layers: HTTP → auth → access check → query/write engine → Postgres
   - [ ] Plug-in points for realtime, workflows and file storage later
@@ -36,8 +26,8 @@
 - [ ] Now run /cursor/rules/cleanup
 
 ### Database Connection
-> spec § Features → Database connection
-- [ ] write/update the relevant spec
+> spec § Features → Database connection · `docs/specs/rest-api-and-foundation.md`
+- [x] write/update the relevant spec
 - Point it at an existing Postgres 14+; nothing to set up on the database itself
   - [ ] `pg` (node-postgres) driver + Kysely
   - [ ] One `DATABASE_URL`; SSL on/off plus optional CA certificate
@@ -57,8 +47,8 @@
 - [ ] Now run /cursor/rules/cleanup
 
 ### Instant REST API — CRUD
-> spec § Features → Instant REST API, § Writes
-- [ ] write/update the relevant spec
+> spec § Features → Instant REST API, § Writes · `docs/specs/rest-api-and-foundation.md`
+- [x] write/update the relevant spec
 - Every table gets read and write endpoints automatically
   - [ ] Routing: user tables at root (`posts` → `/posts`); `system_` tables under `/system` (`system_user_roles` → `/system/user_roles`); underscores kept
   - [ ] SQL built on the fly by Kysely from the stored table structure
@@ -71,8 +61,8 @@
 - [ ] Now run /cursor/rules/cleanup
 
 ### Instant REST API — Querying
-> spec § Filters, § Relations, § Pagination
-- [ ] write/update the relevant spec
+> spec § Filters, § Relations, § Pagination · `docs/specs/rest-api-and-foundation.md`
+- [x] write/update the relevant spec
 - Filters: one JSON format everywhere
   - [ ] Filter module (`_and`, `_or`, `_eq`, …) on every list request
   - [ ] Same module reused by permission rules, AI tools and the grid filter panel
@@ -99,8 +89,8 @@
 - [ ] Now run /cursor/rules/cleanup
 
 ### Instant REST API — Batch Writes & OpenAPI
-> spec § Writes, § V1 → Instant REST API
-- [ ] write/update the relevant spec
+> spec § Writes, § V1 → Instant REST API · `docs/specs/rest-api-and-foundation.md`
+- [x] write/update the relevant spec
 - Batch writes: several writes, all-or-nothing
   - [ ] `POST /system/batch` in one transaction
   - [ ] Later steps can use IDs created earlier in the same batch
@@ -110,8 +100,8 @@
 - [ ] Now run /cursor/rules/cleanup
 
 ### Access — Users, Roles & Policies
-> spec § Users, roles and policies
-- [ ] write/update the relevant spec
+> spec § Users, roles and policies · `docs/specs/access-and-platform.md`
+- [x] write/update the relevant spec
 - Allow-only permissions, stored as data, enforced by the server
   - [ ] `system_users`, `system_roles`, `system_policies` (+ join tables, picked when built)
   - [ ] Policy = rules per table and action; role = group of policies; users get several roles plus direct policies
@@ -127,8 +117,8 @@
 - [ ] Now run /cursor/rules/cleanup
 
 ### Access — Login
-> spec § Login
-- [ ] write/update the relevant spec (incl. exact token lifetimes — open)
+> spec § Login · `docs/specs/access-and-platform.md`
+- [x] write/update the relevant spec (incl. exact token lifetimes — open)
 - Pluggable sign-in: every method returns the same verified user
   - [ ] Sign-in provider interface; evaluate Better Auth behind it
   - [ ] Email + password
@@ -140,8 +130,8 @@
 - [ ] Now run /cursor/rules/cleanup
 
 ### Platform
-> spec § V1 → Platform
-- [ ] write/update the relevant spec
+> spec § V1 → Platform · `docs/specs/access-and-platform.md`
+- [x] write/update the relevant spec
 - Email sending (needed for password reset)
   - [ ] SMTP or an email provider, configured through env
 - CORS: browser apps on other domains can call the API
@@ -149,8 +139,8 @@
 - [ ] Now run /cursor/rules/cleanup
 
 ### Deployment
-> spec § V1 → Platform → Deployment
-- [ ] write/update the relevant spec
+> spec § V1 → Platform → Deployment · `docs/specs/access-and-platform.md`
+- [x] write/update the relevant spec
 - Dockerized deployment, config through environment variables
   - [ ] Dockerfile + published image
   - [ ] Docker `HEALTHCHECK` wired to the health endpoint

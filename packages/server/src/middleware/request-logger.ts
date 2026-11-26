@@ -1,0 +1,52 @@
+import crypto from 'node:crypto';
+import type { RequestHandler } from 'express';
+
+export function createRequestLogger(options: RequestLoggerOptions): RequestHandler {
+  return (req, res, next) => {
+    const requestId =
+      (typeof req.headers['x-request-id'] === 'string' &&
+        req.headers['x-request-id'].trim()) ||
+      crypto.randomUUID();
+    req.requestId = requestId;
+    res.setHeader('x-request-id', requestId);
+
+    const startedAt = process.hrtime.bigint();
+
+    res.on('finish', () => {
+      const durationMs =
+        Number(process.hrtime.bigint() - startedAt) / 1_000_000;
+      const entry: RequestLogEntry = {
+        requestId,
+        method: req.method,
+        route: req.originalUrl.split('?')[0] ?? req.path,
+        status: res.statusCode,
+        durationMs: Math.round(durationMs * 100) / 100,
+        userId: req.actor?.userId ?? null,
+        timestamp: new Date().toISOString(),
+      };
+
+      if (options.onLog) {
+        options.onLog(entry);
+      } else if (options.enabled) {
+        process.stdout.write(`${JSON.stringify(entry)}\n`);
+      }
+    });
+
+    next();
+  };
+}
+
+export interface RequestLogEntry {
+  requestId: string;
+  method: string;
+  route: string;
+  status: number;
+  durationMs: number;
+  userId: string | null;
+  timestamp: string;
+}
+
+export interface RequestLoggerOptions {
+  enabled: boolean;
+  onLog?: (entry: RequestLogEntry) => void;
+}

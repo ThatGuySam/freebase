@@ -21,9 +21,11 @@
     "cors": "^2.8.5",
     "express": "^5.0.1",
     "kysely": "^0.27.6",
+    "nodemailer": "^6.10.0",
     "pg": "^8.13.3"
   },
   "devDependencies": {
-    "@baas/test-harness": "workspace:*"
+    "@baas/test-harness": "workspace:*",
+    "@types/nodemailer": "^6.4.17"
   }
 }
