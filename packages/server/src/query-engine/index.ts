@@ -23,6 +23,7 @@ export {
   executeGetByIdQuery,
   executeListQuery,
   formatColumnForJsonb,
+  isValidPrimaryKeyValue,
   type AggregateQueryParams,
   type AggregateQueryResult,
   type AggregateSpec,

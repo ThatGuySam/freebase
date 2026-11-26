@@ -70,4 +70,44 @@ describe('parseFilterInput', () => {
       children: [first, second],
     });
   });
+
+  it('caps logical/_not AST depth at 32 to prevent stack-overflow DoS', () => {
+    const buildNestedNot = (depth: number): Record<string, unknown> => {
+      let current: Record<string, unknown> = { status: { _eq: 'active' } };
+      for (let i = 0; i < depth; i += 1) {
+        current = { _not: current };
+      }
+      return current;
+    };
+
+    expect(parseFilterInput(buildNestedNot(32))).not.toBeNull();
+    expect(() => parseFilterInput(buildNestedNot(33))).toThrow(
+      'Filter expression exceeds maximum logical depth of 32',
+    );
+
+    const buildNestedAnd = (depth: number): Record<string, unknown> => {
+      let current: Record<string, unknown> = { status: { _eq: 'active' } };
+      for (let i = 0; i < depth; i += 1) {
+        current = { _and: [current] };
+      }
+      return current;
+    };
+
+    expect(() => parseFilterInput(buildNestedAnd(33))).toThrow(
+      'Filter expression exceeds maximum logical depth of 32',
+    );
+  });
+
+  it('caps _in and _nin operand arrays at 5000 items', () => {
+    const allowedList = Array.from({ length: 5000 }, (_, i) => i);
+    expect(parseFilterInput({ id: { _in: allowedList } })).not.toBeNull();
+
+    const oversizedList = Array.from({ length: 5001 }, (_, i) => i);
+    expect(() => parseFilterInput({ id: { _in: oversizedList } })).toThrow(
+      '_in/_nin array exceeds maximum length of 5000',
+    );
+    expect(() => parseFilterInput({ id: { _nin: oversizedList } })).toThrow(
+      '_in/_nin array exceeds maximum length of 5000',
+    );
+  });
 });

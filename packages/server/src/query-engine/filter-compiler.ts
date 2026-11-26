@@ -12,7 +12,7 @@ import {
   type RawBuilder,
   type SqlBool,
 } from 'kysely';
-import type { AccessDecision } from '../access/access-gate.js';
+import { isWriteOnlyColumn, type AccessDecision } from '../access/access-gate.js';
 import type {
   CompileFilterContext,
   FilterSqlCompiler,
@@ -162,6 +162,17 @@ async function compileComparisonNode(
     );
   }
 
+  if (isWriteOnlyColumn(table.name, column.name)) {
+    if (context.enforceFieldVisibility) {
+      throw new AppError(
+        'UNKNOWN_FIELD',
+        `Unknown field "${node.field}" on table "${table.name}"`,
+        { table: table.name, field: node.field },
+      );
+    }
+    return toSafeExpression(sql<SqlBool>`false`);
+  }
+
   if (context.enforceFieldVisibility) {
     const decision = await getCachedReadDecision(context, table.name, state);
     if (
@@ -176,8 +187,24 @@ async function compileComparisonNode(
     }
   }
 
+  let rawValue = node.value;
+  if (context.actor.userId === null) {
+    if (rawValue === '$CURRENT_USER') {
+      if (
+        node.operator !== '_in' &&
+        node.operator !== '_nin' &&
+        node.operator !== '_null' &&
+        node.operator !== '_nnull'
+      ) {
+        return toSafeExpression(sql<SqlBool>`false`);
+      }
+    } else if (Array.isArray(rawValue)) {
+      rawValue = rawValue.filter((item) => item !== '$CURRENT_USER');
+    }
+  }
+
   const colRef = sql.id(context.alias, column.name);
-  const resolvedValue = resolveFilterValue(node.value, {
+  const resolvedValue = resolveFilterValue(rawValue, {
     currentUserId: context.actor.userId,
     now: state.now,
   });
@@ -421,6 +448,34 @@ async function compileRelationNode(
     return toSafeExpression(sql<SqlBool>`false`);
   }
 
+  let junctionTable: TableSchema | undefined;
+  let junctionDecision: AccessDecision | undefined;
+  if (relation.kind === 'many-to-many') {
+    junctionTable = context.schemaRegistry.tables.get(relation.junctionTable);
+    if (!junctionTable) {
+      if (context.enforceFieldVisibility) {
+        throw new AppError(
+          'UNKNOWN_FIELD',
+          `Unknown field "${node.relation}" on table "${table.name}"`,
+          { table: table.name, field: node.relation },
+        );
+      }
+      return toSafeExpression(sql<SqlBool>`false`);
+    }
+
+    junctionDecision = await getCachedReadDecision(context, junctionTable.name, state);
+    if (!junctionDecision.allowed) {
+      if (context.enforceFieldVisibility) {
+        throw new AppError(
+          'UNKNOWN_FIELD',
+          `Unknown field "${node.relation}" on table "${table.name}"`,
+          { table: table.name, field: node.relation },
+        );
+      }
+      return toSafeExpression(sql<SqlBool>`false`);
+    }
+  }
+
   state.nextSubqueryId += 1;
   const subId = state.nextSubqueryId;
   const subAlias = `__fsub_${subId}`;
@@ -430,6 +485,7 @@ async function compileRelationNode(
     targetTable,
     {
       ...context,
+      executor: context.executor,
       alias: subAlias,
       depth: nextDepth,
       maxDepth,
@@ -445,6 +501,7 @@ async function compileRelationNode(
       targetTable,
       {
         ...context,
+        executor: context.executor,
         alias: subAlias,
         depth: nextDepth,
         maxDepth,
@@ -470,13 +527,27 @@ async function compileRelationNode(
   }
 
   const juncAlias = `__fjunc_${subId}`;
-  const junctionSchemaName =
-    context.schemaRegistry.tables.get(relation.junctionTable)?.schemaName ??
-    table.schemaName;
-  const junctionTableIdent = sql.id(junctionSchemaName, relation.junctionTable);
+  const junctionTableIdent = sql.id(junctionTable!.schemaName, junctionTable!.name);
 
   const outerJoinPredicate = sql<SqlBool>`${sql.id(juncAlias, relation.junctionSourceColumn)} = ${sql.id(context.alias, relation.sourceColumn)}`;
-  const allPredicates = [outerJoinPredicate, ...extraPredicates];
+  const allPredicates: Expression<SqlBool>[] = [outerJoinPredicate, ...extraPredicates];
+
+  if (junctionDecision?.rowFilter) {
+    const compiledJunctionPolicy = await compileFilterNode(
+      junctionDecision.rowFilter,
+      junctionTable!,
+      {
+        ...context,
+        executor: context.executor,
+        alias: juncAlias,
+        depth: nextDepth,
+        maxDepth,
+        enforceFieldVisibility: false,
+      },
+      state,
+    );
+    allPredicates.push(compiledJunctionPolicy);
+  }
 
   return toSafeExpression(
     sql<SqlBool>`EXISTS (SELECT 1 FROM ${junctionTableIdent} AS ${sql.id(juncAlias)} INNER JOIN ${targetTableIdent} AS ${sql.id(subAlias)} ON ${sql.id(subAlias, relation.targetColumn)} = ${sql.id(juncAlias, relation.junctionTargetColumn)} WHERE ${sql.join(
@@ -499,6 +570,7 @@ function getCachedReadDecision(
     context.actor,
     tableName,
     'read',
+    context.executor,
   );
   state.readDecisionCache.set(tableName, promise);
   return promise;

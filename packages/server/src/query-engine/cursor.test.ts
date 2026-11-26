@@ -37,6 +37,7 @@ import {
   executeAggregateQuery,
   executeGetByIdQuery,
   executeListQuery,
+  isValidPrimaryKeyValue,
   type QueryEngineConfig,
 } from './query-executor.js';
 
@@ -587,6 +588,20 @@ describe('Cursor & Sort Helpers', () => {
     for (const bad of ['', 'no-dot', 'a.b.c', '!.@']) {
       expect(() => decodeCursor(bad, 'posts', sort, TEST_SECRET)).toThrow(AppError);
     }
+
+    // Non-canonical trailing-bit mutation on 43-char base64url HMAC-SHA256 signature
+    const b64urlAlphabet =
+      'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+    const lastCharIdx = b64urlAlphabet.indexOf(sB64![sB64!.length - 1]!);
+    const mutatedLastChar = b64urlAlphabet[lastCharIdx ^ 1]!;
+    const nonCanonicalSig = sB64!.slice(0, -1) + mutatedLastChar;
+    // Confirm Node's Buffer.from(..., 'base64url') decodes to the exact same 32 bytes
+    expect(Buffer.from(nonCanonicalSig, 'base64url')).toEqual(
+      Buffer.from(sB64!, 'base64url'),
+    );
+    expect(() =>
+      decodeCursor(`${pB64}.${nonCanonicalSig}`, 'posts', sort, TEST_SECRET),
+    ).toThrow(/Invalid, tampered, or mismatched pagination cursor/);
   });
 
   it('emits B-tree index-friendly leading hints and binds all cursor values as parameters', () => {
@@ -772,6 +787,9 @@ describe('Filter Compiler & Query Executor', () => {
         }
         if (tableName === 'tags') {
           return [{ table: 'tags', action: 'read', fields: '*' }];
+        }
+        if (tableName === 'post_tags') {
+          return [{ table: 'post_tags', action: 'read', fields: '*' }];
         }
         return [];
       },
@@ -1072,5 +1090,308 @@ describe('Filter Compiler & Query Executor', () => {
         fields: 'id,name,country',
       }),
     ).rejects.toMatchObject({ code: 'LIMIT_EXCEEDED' });
+  });
+
+  it('compiles anonymous $CURRENT_USER to false instead of IS NULL and strips it from _in arrays', async () => {
+    const db = createCompileOnlyDb();
+    const { registry, postsTable } = buildBlogRegistry();
+    const accessGate = createAccessGate({ bootstrapOpenAccess: true });
+    const anonActor: RequestActor = { userId: null, isAdmin: false, roleIds: [] };
+
+    for (const op of ['_eq', '_neq', '_lt', '_lte', '_gt', '_gte'] as const) {
+      const ast = parseFilterInput({ owner_id: { [op]: '$CURRENT_USER' } })!;
+      const expr = await compileFilterToSql(ast, postsTable, {
+        schemaRegistry: registry,
+        accessGate,
+        actor: anonActor,
+        executor: db,
+        alias: 'p',
+      });
+      const compiled = sql`${expr}`.compile(db);
+      expect(compiled.sql).toBe('false');
+      expect(compiled.parameters).toEqual([]);
+    }
+
+    const singleInAst = parseFilterInput({ owner_id: { _in: ['$CURRENT_USER'] } })!;
+    const singleInCompiled = sql`${await compileFilterToSql(singleInAst, postsTable, {
+      schemaRegistry: registry,
+      accessGate,
+      actor: anonActor,
+      executor: db,
+      alias: 'p',
+    })}`.compile(db);
+    expect(singleInCompiled.sql).toBe('false');
+
+    const mixedInAst = parseFilterInput({
+      owner_id: { _in: ['$CURRENT_USER', 'public-id'] },
+    })!;
+    const mixedInCompiled = sql`${await compileFilterToSql(mixedInAst, postsTable, {
+      schemaRegistry: registry,
+      accessGate,
+      actor: anonActor,
+      executor: db,
+      alias: 'p',
+    })}`.compile(db);
+    expect(mixedInCompiled.sql).toBe(`"p"."owner_id" IN ($1)`);
+    expect(mixedInCompiled.parameters).toEqual(['public-id']);
+  });
+
+  it('enforces M2M junction table read permission and rowFilter on reads and filters', async () => {
+    const compileDb = createCompileOnlyDb();
+    const { registry, postsTable } = buildBlogRegistry();
+
+    const denyJunctionGate = createAccessGate({
+      bootstrapOpenAccess: false,
+      policyProvider: {
+        getRulesForActor(_actor, tableName) {
+          if (tableName === 'posts' || tableName === 'tags') {
+            return [{ table: tableName, action: 'read', fields: '*' }];
+          }
+          // `post_tags` intentionally denied!
+          return [];
+        },
+      },
+    });
+
+    const m2mFilterAst = parseFilterInput({ tags: { label: { _eq: 'ts' } } })!;
+
+    // Client filter throws UNKNOWN_FIELD when junction table is denied
+    await expect(
+      compileFilterToSql(m2mFilterAst, postsTable, {
+        schemaRegistry: registry,
+        accessGate: denyJunctionGate,
+        actor: USER_ACTOR,
+        executor: compileDb,
+        alias: 'p',
+        enforceFieldVisibility: true,
+      }),
+    ).rejects.toMatchObject({ code: 'UNKNOWN_FIELD' });
+
+    // Internal policy filter evaluates to false when junction table is denied
+    const internalDenied = sql`${await compileFilterToSql(m2mFilterAst, postsTable, {
+      schemaRegistry: registry,
+      accessGate: denyJunctionGate,
+      actor: USER_ACTOR,
+      executor: compileDb,
+      alias: 'p',
+      enforceFieldVisibility: false,
+    })}`.compile(compileDb);
+    expect(internalDenied.sql).toBe('false');
+
+    // Selecting M2M relation throws UNKNOWN_FIELD when junction table is denied
+    const { db } = createMockDb();
+    await expect(
+      executeListQuery({
+        db,
+        schemaRegistry: registry,
+        accessGate: denyJunctionGate,
+        config: TEST_CONFIG,
+        actor: USER_ACTOR,
+        table: postsTable,
+        fields: 'id,tags.label',
+      }),
+    ).rejects.toMatchObject({ code: 'UNKNOWN_FIELD' });
+
+    // Junction rowFilter is appended to both M2M filter subqueries and M2M selection subqueries
+    const filteredJunctionGate = createAccessGate({
+      bootstrapOpenAccess: false,
+      policyProvider: {
+        getRulesForActor(_actor, tableName) {
+          if (tableName === 'posts' || tableName === 'tags') {
+            return [{ table: tableName, action: 'read', fields: '*' }];
+          }
+          if (tableName === 'post_tags') {
+            return [
+              {
+                table: 'post_tags',
+                action: 'read',
+                fields: '*',
+                rowFilter: { tag_id: { _gte: 10 } },
+              },
+            ];
+          }
+          return [];
+        },
+      },
+    });
+
+    const m2mFilteredSql = sql`${await compileFilterToSql(m2mFilterAst, postsTable, {
+      schemaRegistry: registry,
+      accessGate: filteredJunctionGate,
+      actor: USER_ACTOR,
+      executor: compileDb,
+      alias: 'p',
+      enforceFieldVisibility: true,
+    })}`.compile(compileDb);
+    expect(m2mFilteredSql.sql).toContain(`"__fjunc_1"."tag_id" >= $2`);
+
+    const listMock = createMockDb();
+    await executeListQuery({
+      db: listMock.db,
+      schemaRegistry: registry,
+      accessGate: filteredJunctionGate,
+      config: TEST_CONFIG,
+      actor: USER_ACTOR,
+      table: postsTable,
+      fields: 'id,tags.label',
+      limit: 5,
+    });
+    expect(listMock.queries[0]!.sql).toContain(`"__junc_1"."tag_id" >= $`);
+  });
+
+  it('blocks write-only credentials, masks rule-scoped fields, validates PK syntax & min/max types, and propagates executor', async () => {
+    const { registry, postsTable } = buildBlogRegistry();
+    const systemUsersTable = makeTable('system_users', [
+      makeCol('id', {
+        dataType: 'uuid',
+        udtName: 'uuid',
+        jsonType: 'string',
+        isPrimaryKey: true,
+      }),
+      makeCol('email'),
+      makeCol('password_hash'),
+      makeCol('meta', { dataType: 'jsonb', udtName: 'jsonb', jsonType: 'object' }),
+    ]);
+    registry.tables.set('system_users', systemUsersTable);
+
+    const seenExecutors: unknown[] = [];
+    const ruleMaskGate = createAccessGate({
+      bootstrapOpenAccess: false,
+      policyProvider: {
+        getRulesForActor(_actor, tableName, _action, executor) {
+          seenExecutors.push(executor);
+          if (tableName === 'posts') {
+            return [
+              {
+                table: 'posts',
+                action: 'read',
+                fields: ['id', 'title'],
+                rowFilter: { name: { _eq: 'published' } },
+              },
+              {
+                table: 'posts',
+                action: 'read',
+                fields: ['id', 'title', 'owner_id'],
+                rowFilter: { author_id: { _eq: '$CURRENT_USER' } },
+              },
+            ];
+          }
+          return [];
+        },
+      },
+    });
+
+    const maskMock = createMockDb();
+    await executeListQuery({
+      db: maskMock.db,
+      schemaRegistry: registry,
+      accessGate: ruleMaskGate,
+      config: TEST_CONFIG,
+      actor: USER_ACTOR,
+      table: postsTable,
+      fields: '*',
+      limit: 5,
+    });
+
+    expect(seenExecutors.length).toBeGreaterThan(0);
+    expect(seenExecutors.every((ex) => ex === maskMock.db)).toBe(true);
+    expect(maskMock.queries[0]!.sql).toContain(`CASE WHEN "__root"."author_id" = `);
+    expect(maskMock.queries[0]!.sql).toContain(`THEN "__root"."owner_id" ELSE NULL END`);
+
+    // Write-only `password_hash` excluded from `*` even for ADMIN_ACTOR and rejected on explicit reference
+    const openGate = createAccessGate({ bootstrapOpenAccess: true });
+    const adminMock = createMockDb();
+    await executeListQuery({
+      db: adminMock.db,
+      schemaRegistry: registry,
+      accessGate: openGate,
+      config: TEST_CONFIG,
+      actor: ADMIN_ACTOR,
+      table: systemUsersTable,
+      fields: '*',
+      limit: 5,
+    });
+    expect(adminMock.queries[0]!.sql).not.toContain('password_hash');
+
+    await expect(
+      executeListQuery({
+        db: adminMock.db,
+        schemaRegistry: registry,
+        accessGate: openGate,
+        config: TEST_CONFIG,
+        actor: ADMIN_ACTOR,
+        table: systemUsersTable,
+        fields: 'id,password_hash',
+      }),
+    ).rejects.toMatchObject({ code: 'UNKNOWN_FIELD' });
+
+    await expect(
+      executeListQuery({
+        db: adminMock.db,
+        schemaRegistry: registry,
+        accessGate: openGate,
+        config: TEST_CONFIG,
+        actor: ADMIN_ACTOR,
+        table: systemUsersTable,
+        sort: 'password_hash',
+      }),
+    ).rejects.toMatchObject({ code: 'UNKNOWN_FIELD' });
+
+    // PK syntax validation before SQL
+    expect(
+      isValidPrimaryKeyValue(
+        '550e8400-e29b-41d4-a716-446655440000',
+        systemUsersTable.columns.get('id')!,
+      ),
+    ).toBe(true);
+    expect(
+      isValidPrimaryKeyValue('not-a-uuid', systemUsersTable.columns.get('id')!),
+    ).toBe(false);
+    expect(isValidPrimaryKeyValue('abc', postsTable.columns.get('id')!)).toBe(false);
+
+    const pkMock = createMockDb();
+    await expect(
+      executeGetByIdQuery({
+        db: pkMock.db,
+        schemaRegistry: registry,
+        accessGate: openGate,
+        config: TEST_CONFIG,
+        actor: ADMIN_ACTOR,
+        table: systemUsersTable,
+        id: 'not-a-uuid',
+      }),
+    ).rejects.toMatchObject({ code: 'NOT_FOUND', status: 404 });
+    expect(pkMock.queries).toHaveLength(0);
+
+    // min / max aggregate column type validation
+    await expect(
+      executeAggregateQuery({
+        db: pkMock.db,
+        schemaRegistry: registry,
+        accessGate: openGate,
+        config: TEST_CONFIG,
+        actor: ADMIN_ACTOR,
+        table: systemUsersTable,
+        aggregate: { min: ['id'] },
+      }),
+    ).rejects.toMatchObject({
+      code: 'BAD_REQUEST',
+      message: 'Cannot compute min/max on column "id" of type "uuid"',
+    });
+
+    await expect(
+      executeAggregateQuery({
+        db: pkMock.db,
+        schemaRegistry: registry,
+        accessGate: openGate,
+        config: TEST_CONFIG,
+        actor: ADMIN_ACTOR,
+        table: systemUsersTable,
+        aggregate: { max: ['meta'] },
+      }),
+    ).rejects.toMatchObject({
+      code: 'BAD_REQUEST',
+      message: 'Cannot compute min/max on column "meta" of type "jsonb"',
+    });
   });
 });

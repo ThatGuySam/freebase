@@ -1,4 +1,9 @@
-import { FilterParseError, parseFilterInput, type FilterNode } from '@baas/filters';
+import {
+  FilterParseError,
+  combineFiltersWithOr,
+  parseFilterInput,
+  type FilterNode,
+} from '@baas/filters';
 import {
   sql,
   type Expression,
@@ -6,7 +11,12 @@ import {
   type RawBuilder,
   type SqlBool,
 } from 'kysely';
-import type { AccessDecision, AccessGate } from '../access/access-gate.js';
+import {
+  isWriteOnlyColumn,
+  type AccessDecision,
+  type AccessGate,
+  type NormalizedPolicyRule,
+} from '../access/access-gate.js';
 import type { RequestActor } from '../auth/request-actor.js';
 import type { ServerConfig } from '../config/server-config.js';
 import type { KyselyExecutor } from '../db/database-types.js';
@@ -121,6 +131,8 @@ interface ResolvedRelationSelection {
   relation: RelationSchema;
   targetNode: ResolvedSelectionNode;
   deepNode?: ParsedDeepNode;
+  junctionTable?: TableSchema;
+  junctionDecision?: AccessDecision;
 }
 
 interface ResolvedSelectionNode {
@@ -134,6 +146,7 @@ interface SelectionBuildContext {
   schemaRegistry: SchemaRegistry;
   accessGate: AccessGate;
   actor: RequestActor;
+  executor: KyselyExecutor;
   config: QueryEngineConfig;
   totalLeafFields: number;
   readDecisionCache: Map<string, Promise<AccessDecision>>;
@@ -144,6 +157,7 @@ interface SqlGenState {
   schemaRegistry: SchemaRegistry;
   accessGate: AccessGate;
   actor: RequestActor;
+  executor: KyselyExecutor;
   config: QueryEngineConfig;
   now: Date;
 }
@@ -178,6 +192,61 @@ const NON_JSON_NATIVE_UDTS = new Set([
 
 const AGGREGATE_FUNCTIONS = ['count', 'sum', 'avg', 'min', 'max'] as const;
 type AggregateFunctionName = (typeof AGGREGATE_FUNCTIONS)[number];
+
+const NON_MIN_MAX_UDTS = new Set(['bool', 'json', 'jsonb', 'uuid']);
+const MAX_LOGICAL_AST_DEPTH = 32;
+const MAX_IN_ARRAY_LENGTH = 5000;
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const INTEGER_STR_RE = /^-?\d+$/;
+const INT2_MIN = -32768n;
+const INT2_MAX = 32767n;
+const INT4_MIN = -2147483648n;
+const INT4_MAX = 2147483647n;
+const INT8_MIN = -9223372036854775808n;
+const INT8_MAX = 9223372036854775807n;
+
+/**
+ * Validates that a raw `:id` value has valid syntax and range for `pkColumn.udtName`
+ * before binding it in SQL, preventing Postgres `22P02` cast errors on malformed IDs.
+ */
+export function isValidPrimaryKeyValue(
+  rawId: string | number,
+  pkColumn: ColumnSchema,
+): boolean {
+  if (typeof rawId === 'number' && !Number.isFinite(rawId)) {
+    return false;
+  }
+  const str = String(rawId);
+
+  switch (pkColumn.udtName) {
+    case 'uuid':
+      return UUID_RE.test(str);
+    case 'int2': {
+      if (!INTEGER_STR_RE.test(str)) {
+        return false;
+      }
+      const val = BigInt(str);
+      return val >= INT2_MIN && val <= INT2_MAX;
+    }
+    case 'int4': {
+      if (!INTEGER_STR_RE.test(str)) {
+        return false;
+      }
+      const val = BigInt(str);
+      return val >= INT4_MIN && val <= INT4_MAX;
+    }
+    case 'int8': {
+      if (!INTEGER_STR_RE.test(str)) {
+        return false;
+      }
+      const val = BigInt(str);
+      return val >= INT8_MIN && val <= INT8_MAX;
+    }
+    default:
+      return true;
+  }
+}
 
 /**
  * Builds a Postgres `jsonb` object expression from arbitrarily many `[key, valueExpr]` pairs,
@@ -281,6 +350,7 @@ export async function executeListQuery(
       params.actor,
       params.table.name,
       'read',
+      params.db,
     ));
 
   if (!rootDecision.allowed) {
@@ -326,6 +396,7 @@ export async function executeListQuery(
     schemaRegistry: params.schemaRegistry,
     accessGate: params.accessGate,
     actor: params.actor,
+    executor: params.db,
     config: params.config,
     totalLeafFields: 0,
     readDecisionCache: new Map([[params.table.name, Promise.resolve(rootDecision)]]),
@@ -375,6 +446,7 @@ export async function executeListQuery(
       schemaRegistry: params.schemaRegistry,
       accessGate: params.accessGate,
       actor: params.actor,
+      executor: params.db,
       alias: rootAlias,
       depth: 0,
       maxDepth: params.config.maxNestingDepth,
@@ -393,6 +465,7 @@ export async function executeListQuery(
       schemaRegistry: params.schemaRegistry,
       accessGate: params.accessGate,
       actor: params.actor,
+      executor: params.db,
       alias: rootAlias,
       depth: 0,
       maxDepth: params.config.maxNestingDepth,
@@ -412,6 +485,7 @@ export async function executeListQuery(
     schemaRegistry: params.schemaRegistry,
     accessGate: params.accessGate,
     actor: params.actor,
+    executor: params.db,
     config: params.config,
     now,
   };
@@ -542,6 +616,7 @@ export async function executeGetByIdQuery(
       params.actor,
       params.table.name,
       'read',
+      params.db,
     ));
 
   if (!rootDecision.allowed) {
@@ -563,6 +638,11 @@ export async function executeGetByIdQuery(
   }
 
   const pkColumnName = params.table.primaryKey[0]!;
+  const pkColSchema = params.table.columns.get(pkColumnName);
+  if (!pkColSchema || !isValidPrimaryKeyValue(params.id, pkColSchema)) {
+    throw new AppError('NOT_FOUND');
+  }
+
   const rawTree = parseFieldsTree(params.fields, params.config.maxNestingDepth);
   const deepRoot = parseDeepOptions(params.deep, params.config, 0);
 
@@ -570,6 +650,7 @@ export async function executeGetByIdQuery(
     schemaRegistry: params.schemaRegistry,
     accessGate: params.accessGate,
     actor: params.actor,
+    executor: params.db,
     config: params.config,
     totalLeafFields: 0,
     readDecisionCache: new Map([[params.table.name, Promise.resolve(rootDecision)]]),
@@ -594,6 +675,7 @@ export async function executeGetByIdQuery(
       schemaRegistry: params.schemaRegistry,
       accessGate: params.accessGate,
       actor: params.actor,
+      executor: params.db,
       alias: rootAlias,
       depth: 0,
       maxDepth: params.config.maxNestingDepth,
@@ -608,6 +690,7 @@ export async function executeGetByIdQuery(
     schemaRegistry: params.schemaRegistry,
     accessGate: params.accessGate,
     actor: params.actor,
+    executor: params.db,
     config: params.config,
     now,
   };
@@ -658,6 +741,7 @@ export async function executeAggregateQuery(
       params.actor,
       params.table.name,
       'read',
+      params.db,
     ));
 
   if (!rootDecision.allowed) {
@@ -735,6 +819,7 @@ export async function executeAggregateQuery(
       const col = params.table.columns.get(fieldName);
       if (
         !col ||
+        isWriteOnlyColumn(params.table.name, col.name) ||
         (rootDecision.allowedFields !== '*' && !rootDecision.allowedFields.has(col.name))
       ) {
         throw new AppError(
@@ -746,6 +831,8 @@ export async function executeAggregateQuery(
 
       if (fnName === 'sum' || fnName === 'avg') {
         assertNumericColumn(col, fnName, params.table.name);
+      } else if (fnName === 'min' || fnName === 'max') {
+        assertMinMaxColumn(col, fnName, params.table.name);
       }
 
       fnEntries.push([col.name, buildAggregateMetricSql(fnName, rootAlias, col)]);
@@ -775,11 +862,12 @@ export async function executeAggregateQuery(
       const col = params.table.columns.get(groupItem);
       if (
         !col ||
+        isWriteOnlyColumn(params.table.name, col.name) ||
         (rootDecision.allowedFields !== '*' && !rootDecision.allowedFields.has(col.name))
       ) {
         throw new AppError(
           'UNKNOWN_FIELD',
-          `Unknown groupBy field "${groupItem}" on table "${params.table.name}"`,
+          `Unknown field "${groupItem}" on table "${params.table.name}"`,
           { table: params.table.name, field: groupItem },
         );
       }
@@ -839,6 +927,7 @@ export async function executeAggregateQuery(
         params.actor,
         targetTable.name,
         readDecisionCache,
+        params.db,
       );
       if (!targetDecision.allowed) {
         throw new AppError(
@@ -866,6 +955,7 @@ export async function executeAggregateQuery(
               schemaRegistry: params.schemaRegistry,
               accessGate: params.accessGate,
               actor: params.actor,
+              executor: params.db,
               alias: joinAlias,
               depth: hop + 1,
               maxDepth: params.config.maxNestingDepth,
@@ -894,11 +984,13 @@ export async function executeAggregateQuery(
       params.actor,
       currentTable.name,
       readDecisionCache,
+      params.db,
     );
     const leafCol = currentTable.columns.get(leafFieldName);
 
     if (
       !leafCol ||
+      isWriteOnlyColumn(currentTable.name, leafCol.name) ||
       (leafDecision.allowedFields !== '*' &&
         !leafDecision.allowedFields.has(leafCol.name))
     ) {
@@ -920,6 +1012,7 @@ export async function executeAggregateQuery(
       schemaRegistry: params.schemaRegistry,
       accessGate: params.accessGate,
       actor: params.actor,
+      executor: params.db,
       alias: rootAlias,
       depth: 0,
       maxDepth: params.config.maxNestingDepth,
@@ -938,6 +1031,7 @@ export async function executeAggregateQuery(
       schemaRegistry: params.schemaRegistry,
       accessGate: params.accessGate,
       actor: params.actor,
+      executor: params.db,
       alias: rootAlias,
       depth: 0,
       maxDepth: params.config.maxNestingDepth,
@@ -1027,6 +1121,9 @@ async function resolveSelectionNode(
   // Expand wildcard first if requested, preserving schema column order
   if (rawTree.includeWildcard) {
     for (const col of table.columns.values()) {
+      if (isWriteOnlyColumn(table.name, col.name)) {
+        continue;
+      }
       if (decision.allowedFields === '*' || decision.allowedFields.has(col.name)) {
         if (!selectedScalarNames.has(col.name)) {
           selectedScalarNames.add(col.name);
@@ -1054,7 +1151,10 @@ async function resolveSelectionNode(
     // Leaf name e.g. `title` or shorthand relation `author`
     const col = table.columns.get(entryName);
     if (col) {
-      if (decision.allowedFields !== '*' && !decision.allowedFields.has(col.name)) {
+      if (
+        isWriteOnlyColumn(table.name, col.name) ||
+        (decision.allowedFields !== '*' && !decision.allowedFields.has(col.name))
+      ) {
         throw new AppError(
           'UNKNOWN_FIELD',
           `Unknown field "${entryName}" on table "${table.name}"`,
@@ -1125,6 +1225,7 @@ async function resolveSelectionNode(
       ctx.actor,
       targetTable.name,
       ctx.readDecisionCache,
+      ctx.executor,
     );
 
     if (!targetDecision.allowed) {
@@ -1133,6 +1234,33 @@ async function resolveSelectionNode(
         `Unknown field "${relName}" on table "${table.name}"`,
         { table: table.name, field: relName },
       );
+    }
+
+    let junctionTable: TableSchema | undefined;
+    let junctionDecision: AccessDecision | undefined;
+    if (relSchema.kind === 'many-to-many') {
+      junctionTable = ctx.schemaRegistry.tables.get(relSchema.junctionTable);
+      if (!junctionTable) {
+        throw new AppError(
+          'UNKNOWN_FIELD',
+          `Unknown field "${relName}" on table "${table.name}"`,
+          { table: table.name, field: relName },
+        );
+      }
+      junctionDecision = await getOrLoadReadDecision(
+        ctx.accessGate,
+        ctx.actor,
+        junctionTable.name,
+        ctx.readDecisionCache,
+        ctx.executor,
+      );
+      if (!junctionDecision.allowed) {
+        throw new AppError(
+          'UNKNOWN_FIELD',
+          `Unknown field "${relName}" on table "${table.name}"`,
+          { table: table.name, field: relName },
+        );
+      }
     }
 
     const childDeep = deepNode?.children.get(relName);
@@ -1150,6 +1278,8 @@ async function resolveSelectionNode(
       relation: relSchema,
       targetNode,
       deepNode: childDeep,
+      junctionTable,
+      junctionDecision,
     });
   }
 
@@ -1185,6 +1315,10 @@ function toSafeExpression<T>(builder: RawBuilder<T>): Expression<T> {
   return new SafeSqlExpression(builder);
 }
 
+function ruleGrantsColumn(rule: NormalizedPolicyRule, colName: string): boolean {
+  return rule.fields === '*' || rule.fields.has(colName);
+}
+
 async function buildSelectionJsonSql(
   node: ResolvedSelectionNode,
   alias: string,
@@ -1192,9 +1326,72 @@ async function buildSelectionJsonSql(
   state: SqlGenState,
 ): Promise<Expression<Record<string, unknown>>> {
   const entries: Array<[string, Expression<unknown>]> = [];
+  const rules = node.decision.rules;
+  const checkRuleMasking =
+    !state.actor.isAdmin && rules !== undefined && rules.length > 1;
+  const compiledRuleSubsetCache = new Map<string, Expression<SqlBool>>();
 
   for (const col of node.scalarColumns) {
-    entries.push([col.name, formatColumnForJsonb(alias, col)]);
+    const formattedCol = formatColumnForJsonb(alias, col);
+
+    if (!checkRuleMasking) {
+      entries.push([col.name, formattedCol]);
+      continue;
+    }
+
+    const grantingIndices: number[] = [];
+    let hasUnrestrictedGrant = false;
+
+    for (let i = 0; i < rules.length; i += 1) {
+      const rule = rules[i]!;
+      if (ruleGrantsColumn(rule, col.name)) {
+        grantingIndices.push(i);
+        if (rule.rowFilter === null) {
+          hasUnrestrictedGrant = true;
+        }
+      }
+    }
+
+    if (hasUnrestrictedGrant || grantingIndices.length === rules.length) {
+      entries.push([col.name, formattedCol]);
+      continue;
+    }
+
+    if (grantingIndices.length === 0) {
+      entries.push([col.name, sql`NULL`]);
+      continue;
+    }
+
+    const subsetKey = grantingIndices.join(',');
+    let fieldConditionExpr = compiledRuleSubsetCache.get(subsetKey);
+
+    if (!fieldConditionExpr) {
+      const combinedSubsetFilter = combineFiltersWithOr(
+        grantingIndices.map((idx) => rules[idx]!.rowFilter),
+      );
+      if (!combinedSubsetFilter) {
+        entries.push([col.name, formattedCol]);
+        continue;
+      }
+
+      fieldConditionExpr = await compileFilterToSql(combinedSubsetFilter, node.table, {
+        schemaRegistry: state.schemaRegistry,
+        accessGate: state.accessGate,
+        actor: state.actor,
+        executor: state.executor,
+        alias,
+        depth,
+        maxDepth: state.config.maxNestingDepth,
+        enforceFieldVisibility: false,
+        now: state.now,
+      });
+      compiledRuleSubsetCache.set(subsetKey, fieldConditionExpr);
+    }
+
+    entries.push([
+      col.name,
+      sql`CASE WHEN ${fieldConditionExpr} THEN ${formattedCol} ELSE NULL END`,
+    ]);
   }
 
   for (const relSel of node.relations) {
@@ -1239,6 +1436,7 @@ async function buildRelationSubquerySql(
       schemaRegistry: state.schemaRegistry,
       accessGate: state.accessGate,
       actor: state.actor,
+      executor: state.executor,
       alias: relAlias,
       depth,
       maxDepth: state.config.maxNestingDepth,
@@ -1253,6 +1451,7 @@ async function buildRelationSubquerySql(
       schemaRegistry: state.schemaRegistry,
       accessGate: state.accessGate,
       actor: state.actor,
+      executor: state.executor,
       alias: relAlias,
       depth,
       maxDepth: state.config.maxNestingDepth,
@@ -1322,13 +1521,39 @@ async function buildRelationSubquerySql(
       sql` AND `,
     )}${innerOrderBySql}${innerLimitSql}`;
   } else {
+    const junctionTable = relSel.junctionTable;
+    const junctionDecision = relSel.junctionDecision;
+    if (!junctionTable || !junctionDecision?.allowed) {
+      throw new AppError(
+        'UNKNOWN_FIELD',
+        `Unknown field "${relSel.name}" on table "${parentTable.name}"`,
+        { table: parentTable.name, field: relSel.name },
+      );
+    }
+
     const juncAlias = `__junc_${relId}`;
-    const junctionSchema =
-      state.schemaRegistry.tables.get(relSel.relation.junctionTable)?.schemaName ??
-      parentTable.schemaName;
-    const junctionTableIdent = sql.id(junctionSchema, relSel.relation.junctionTable);
+    const junctionTableIdent = sql.id(junctionTable.schemaName, junctionTable.name);
     const outerJoinPred = sql<SqlBool>`${sql.id(juncAlias, relSel.relation.junctionSourceColumn)} = ${sql.id(parentAlias, relSel.relation.sourceColumn)}`;
-    const allPreds = [outerJoinPred, ...filterPredicates];
+    const allPreds: Expression<SqlBool>[] = [outerJoinPred, ...filterPredicates];
+
+    if (junctionDecision.rowFilter) {
+      const junctionPolicySql = await compileFilterToSql(
+        junctionDecision.rowFilter,
+        junctionTable,
+        {
+          schemaRegistry: state.schemaRegistry,
+          accessGate: state.accessGate,
+          actor: state.actor,
+          executor: state.executor,
+          alias: juncAlias,
+          depth,
+          maxDepth: state.config.maxNestingDepth,
+          enforceFieldVisibility: false,
+          now: state.now,
+        },
+      );
+      allPreds.push(junctionPolicySql);
+    }
 
     innerSubquerySql = sql`SELECT ${sql.join(
       innerSelectCols,
@@ -1573,7 +1798,7 @@ function normalizeFilterInput(rawFilter: unknown, maxDepth: number): FilterNode 
   }
 
   if (isFilterNode(rawFilter)) {
-    assertFilterAstDepth(rawFilter, 0, maxDepth);
+    assertFilterAstDepth(rawFilter, 0, maxDepth, 0);
     return rawFilter;
   }
 
@@ -1581,7 +1806,11 @@ function normalizeFilterInput(rawFilter: unknown, maxDepth: number): FilterNode 
     return parseFilterInput(rawFilter, { maxDepth });
   } catch (err) {
     if (err instanceof FilterParseError) {
-      if (err.message.includes('maximum depth')) {
+      if (
+        err.message.includes('maximum depth') ||
+        err.message.includes('maximum logical depth') ||
+        err.message.includes('maximum length')
+      ) {
         throw new AppError('LIMIT_EXCEEDED', err.message, { path: err.path });
       }
       throw new AppError('INVALID_FILTER', err.message, { path: err.path });
@@ -1590,8 +1819,20 @@ function normalizeFilterInput(rawFilter: unknown, maxDepth: number): FilterNode 
   }
 }
 
-function assertFilterAstDepth(node: FilterNode, depth: number, maxDepth: number): void {
-  if (depth > maxDepth) {
+function assertFilterAstDepth(
+  node: FilterNode,
+  relationDepth: number,
+  maxDepth: number,
+  astDepth: number,
+): void {
+  if (astDepth > MAX_LOGICAL_AST_DEPTH) {
+    throw new AppError(
+      'LIMIT_EXCEEDED',
+      `Filter expression exceeds maximum logical depth of ${MAX_LOGICAL_AST_DEPTH}`,
+      { maxLogicalDepth: MAX_LOGICAL_AST_DEPTH },
+    );
+  }
+  if (relationDepth > maxDepth) {
     throw new AppError(
       'LIMIT_EXCEEDED',
       `Filter nesting exceeds maximum depth of ${maxDepth}`,
@@ -1601,16 +1842,27 @@ function assertFilterAstDepth(node: FilterNode, depth: number, maxDepth: number)
   switch (node.kind) {
     case 'logical':
       for (const child of node.children) {
-        assertFilterAstDepth(child, depth, maxDepth);
+        assertFilterAstDepth(child, relationDepth, maxDepth, astDepth + 1);
       }
       break;
     case 'not':
-      assertFilterAstDepth(node.child, depth, maxDepth);
+      assertFilterAstDepth(node.child, relationDepth, maxDepth, astDepth + 1);
       break;
     case 'relation':
-      assertFilterAstDepth(node.filter, depth + 1, maxDepth);
+      assertFilterAstDepth(node.filter, relationDepth + 1, maxDepth, astDepth + 1);
       break;
     case 'comparison':
+      if (
+        (node.operator === '_in' || node.operator === '_nin') &&
+        Array.isArray(node.value) &&
+        node.value.length > MAX_IN_ARRAY_LENGTH
+      ) {
+        throw new AppError(
+          'LIMIT_EXCEEDED',
+          `_in/_nin array exceeds maximum length of ${MAX_IN_ARRAY_LENGTH}`,
+          { maxInLength: MAX_IN_ARRAY_LENGTH },
+        );
+      }
       break;
   }
 }
@@ -1664,6 +1916,7 @@ function validateSortFields(
     const col = table.columns.get(spec.field);
     if (
       !col ||
+      isWriteOnlyColumn(table.name, col.name) ||
       (decision.allowedFields !== '*' && !decision.allowedFields.has(col.name))
     ) {
       throw new AppError(
@@ -1902,17 +2155,32 @@ function assertNumericColumn(
   }
 }
 
+function assertMinMaxColumn(
+  column: ColumnSchema,
+  fnName: 'min' | 'max',
+  tableName: string,
+): void {
+  if (NON_MIN_MAX_UDTS.has(column.udtName)) {
+    throw new AppError(
+      'BAD_REQUEST',
+      `Cannot compute min/max on column "${column.name}" of type "${column.udtName}"`,
+      { table: tableName, field: column.name, aggregate: fnName },
+    );
+  }
+}
+
 function getOrLoadReadDecision(
   accessGate: AccessGate,
   actor: RequestActor,
   tableName: string,
   cache: Map<string, Promise<AccessDecision>>,
+  executor: KyselyExecutor,
 ): Promise<AccessDecision> {
   const existing = cache.get(tableName);
   if (existing) {
     return existing;
   }
-  const promise = accessGate.authorizeTableAction(actor, tableName, 'read');
+  const promise = accessGate.authorizeTableAction(actor, tableName, 'read', executor);
   cache.set(tableName, promise);
   return promise;
 }

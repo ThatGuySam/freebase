@@ -220,7 +220,8 @@ export function decodeCursor(
 
   if (
     providedSig.length !== expectedSig.length ||
-    !timingSafeEqual(providedSig, expectedSig)
+    !timingSafeEqual(providedSig, expectedSig) ||
+    providedSig.toString('base64url') !== sigB64
   ) {
     throw invalidCursorError();
   }

@@ -1,5 +1,6 @@
 import { combineFiltersWithOr, parseFilterInput, type FilterNode } from '@baas/filters';
 import type { RequestActor } from '../auth/request-actor.js';
+import type { KyselyExecutor } from '../db/database-types.js';
 
 export const INTERNAL_SYSTEM_TABLES = new Set([
   'system_sessions',
@@ -7,12 +8,25 @@ export const INTERNAL_SYSTEM_TABLES = new Set([
   'system_password_resets',
 ]);
 
+/**
+ * Columns that are strictly write-only credentials and must NEVER be projected,
+ * filtered, sorted, grouped, aggregated, or returned in HTTP/plugin/OpenAPI outputs.
+ */
+export const WRITE_ONLY_TABLE_COLUMNS: ReadonlyMap<string, ReadonlySet<string>> = new Map(
+  [['system_users', new Set(['password_hash'])]],
+);
+
+export function isWriteOnlyColumn(tableName: string, columnName: string): boolean {
+  return WRITE_ONLY_TABLE_COLUMNS.get(tableName)?.has(columnName) === true;
+}
+
 export function createAccessGate(options: AccessGateOptions): AccessGate {
   return {
     async authorizeTableAction(
       actor: RequestActor,
       tableName: string,
       action: TableAction,
+      executor?: KyselyExecutor,
     ): Promise<AccessDecision> {
       if (INTERNAL_SYSTEM_TABLES.has(tableName)) {
         return DENY_DECISION;
@@ -27,6 +41,7 @@ export function createAccessGate(options: AccessGateOptions): AccessGate {
           actor,
           tableName,
           action,
+          executor,
         );
         return mergePolicyRules(rules);
       }
@@ -41,6 +56,7 @@ export function createAccessGate(options: AccessGateOptions): AccessGate {
     async authorizeSystemAction(
       actor: RequestActor,
       action: SystemAction,
+      executor?: KyselyExecutor,
     ): Promise<boolean> {
       if (action === 'health') {
         return true;
@@ -52,7 +68,7 @@ export function createAccessGate(options: AccessGateOptions): AccessGate {
 
       if (options.policyProvider) {
         if (options.policyProvider.canPerformSystemAction) {
-          return options.policyProvider.canPerformSystemAction(actor, action);
+          return options.policyProvider.canPerformSystemAction(actor, action, executor);
         }
         return action === 'openapi';
       }
@@ -63,52 +79,67 @@ export function createAccessGate(options: AccessGateOptions): AccessGate {
 }
 
 export function mergePolicyRules(rules: PolicyRule[]): AccessDecision {
-  if (rules.length === 0) {
+  const normalizedRules: NormalizedPolicyRule[] = [];
+
+  for (const rule of rules) {
+    let ruleFields: '*' | ReadonlySet<string>;
+    if (rule.fields === '*' || rule.fields.includes('*')) {
+      ruleFields = '*';
+    } else {
+      const cleaned = rule.fields.filter((f) => f.length > 0);
+      if (cleaned.length === 0) {
+        continue;
+      }
+      ruleFields = new Set(cleaned);
+    }
+
+    const parsedRowFilter = parsePolicyRuleFilter(rule.rowFilter);
+    if (parsedRowFilter === INVALID_FILTER_SENTINEL) {
+      continue;
+    }
+
+    const parsedCheckFilter = parsePolicyRuleFilter(rule.checkFilter);
+    if (parsedCheckFilter === INVALID_FILTER_SENTINEL) {
+      continue;
+    }
+
+    normalizedRules.push({
+      fields: ruleFields,
+      rowFilter: parsedRowFilter,
+      checkFilter: parsedCheckFilter,
+    });
+  }
+
+  if (normalizedRules.length === 0) {
     return DENY_DECISION;
   }
 
   let allowAllFields = false;
   const fieldSet = new Set<string>();
-
   let hasUnrestrictedRowRule = false;
   const rowFilters: FilterNode[] = [];
-
   let hasUnrestrictedCheckRule = false;
   const checkFilters: FilterNode[] = [];
 
-  for (const rule of rules) {
-    if (rule.fields === '*' || rule.fields.includes('*')) {
+  for (const nr of normalizedRules) {
+    if (nr.fields === '*') {
       allowAllFields = true;
     } else {
-      for (const field of rule.fields) {
+      for (const field of nr.fields) {
         fieldSet.add(field);
       }
     }
 
-    if (!rule.rowFilter) {
+    if (!nr.rowFilter) {
       hasUnrestrictedRowRule = true;
     } else {
-      const parsed = isFilterNode(rule.rowFilter)
-        ? rule.rowFilter
-        : parseFilterInput(rule.rowFilter);
-      if (!parsed) {
-        hasUnrestrictedRowRule = true;
-      } else {
-        rowFilters.push(parsed);
-      }
+      rowFilters.push(nr.rowFilter);
     }
 
-    if (!rule.checkFilter) {
+    if (!nr.checkFilter) {
       hasUnrestrictedCheckRule = true;
     } else {
-      const parsed = isFilterNode(rule.checkFilter)
-        ? rule.checkFilter
-        : parseFilterInput(rule.checkFilter);
-      if (!parsed) {
-        hasUnrestrictedCheckRule = true;
-      } else {
-        checkFilters.push(parsed);
-      }
+      checkFilters.push(nr.checkFilter);
     }
   }
 
@@ -117,7 +148,29 @@ export function mergePolicyRules(rules: PolicyRule[]): AccessDecision {
     allowedFields: allowAllFields ? '*' : fieldSet,
     rowFilter: hasUnrestrictedRowRule ? null : combineFiltersWithOr(rowFilters),
     checkFilter: hasUnrestrictedCheckRule ? null : combineFiltersWithOr(checkFilters),
+    rules: normalizedRules,
   };
+}
+
+const INVALID_FILTER_SENTINEL = Symbol('INVALID_FILTER');
+
+function parsePolicyRuleFilter(
+  raw: FilterNode | Record<string, unknown> | null | undefined,
+): FilterNode | null | typeof INVALID_FILTER_SENTINEL {
+  if (raw === undefined || raw === null) {
+    return null;
+  }
+  if (isFilterNode(raw)) {
+    return raw;
+  }
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    return INVALID_FILTER_SENTINEL;
+  }
+  try {
+    return parseFilterInput(raw);
+  } catch {
+    return INVALID_FILTER_SENTINEL;
+  }
 }
 
 function isFilterNode(value: unknown): value is FilterNode {
@@ -134,6 +187,7 @@ const DENY_DECISION: AccessDecision = {
   allowedFields: new Set(),
   rowFilter: null,
   checkFilter: null,
+  rules: [],
 };
 
 const ALLOW_ALL_DECISION: AccessDecision = {
@@ -141,6 +195,7 @@ const ALLOW_ALL_DECISION: AccessDecision = {
   allowedFields: '*',
   rowFilter: null,
   checkFilter: null,
+  rules: [{ fields: '*', rowFilter: null, checkFilter: null }],
 };
 
 export type TableAction = 'read' | 'create' | 'update' | 'delete';
@@ -154,15 +209,23 @@ export interface PolicyRule {
   checkFilter?: FilterNode | Record<string, unknown> | null;
 }
 
+export interface NormalizedPolicyRule {
+  fields: '*' | ReadonlySet<string>;
+  rowFilter: FilterNode | null;
+  checkFilter: FilterNode | null;
+}
+
 export interface PolicyProvider {
   getRulesForActor(
     actor: RequestActor,
     table: string,
     action: TableAction,
+    executor?: KyselyExecutor,
   ): Promise<PolicyRule[]> | PolicyRule[];
   canPerformSystemAction?(
     actor: RequestActor,
     action: SystemAction,
+    executor?: KyselyExecutor,
   ): Promise<boolean> | boolean;
 }
 
@@ -176,6 +239,7 @@ export interface AccessDecision {
   allowedFields: ReadonlySet<string> | '*';
   rowFilter: FilterNode | null;
   checkFilter: FilterNode | null;
+  rules?: readonly NormalizedPolicyRule[];
 }
 
 export interface AccessGate {
@@ -183,6 +247,11 @@ export interface AccessGate {
     actor: RequestActor,
     tableName: string,
     action: TableAction,
+    executor?: KyselyExecutor,
   ): Promise<AccessDecision>;
-  authorizeSystemAction(actor: RequestActor, action: SystemAction): Promise<boolean>;
+  authorizeSystemAction(
+    actor: RequestActor,
+    action: SystemAction,
+    executor?: KyselyExecutor,
+  ): Promise<boolean>;
 }

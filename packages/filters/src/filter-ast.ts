@@ -84,6 +84,9 @@ export class FilterParseError extends Error {
   }
 }
 
+const MAX_LOGICAL_AST_DEPTH = 32;
+const MAX_IN_ARRAY_LENGTH = 5000;
+
 export function parseFilterInput(
   raw: unknown,
   options: FilterParseOptions = {},
@@ -110,7 +113,7 @@ export function parseFilterInput(
   }
 
   const maxDepth = options.maxDepth ?? 5;
-  return parseFilterObject(parsed, '$', 0, maxDepth);
+  return parseFilterObject(parsed, '$', 0, maxDepth, 0);
 }
 
 export function combineFiltersWithAnd(
@@ -175,10 +178,18 @@ export function resolveFilterValue(
 function parseFilterObject(
   obj: Record<string, unknown>,
   path: string,
-  depth: number,
+  relationDepth: number,
   maxDepth: number,
+  astDepth: number,
 ): FilterNode {
-  if (depth > maxDepth) {
+  if (astDepth > MAX_LOGICAL_AST_DEPTH) {
+    throw new FilterParseError(
+      `Filter expression exceeds maximum logical depth of ${MAX_LOGICAL_AST_DEPTH}`,
+      path,
+    );
+  }
+
+  if (relationDepth > maxDepth) {
     throw new FilterParseError(
       `Filter nesting exceeds maximum depth of ${maxDepth}`,
       path,
@@ -204,7 +215,13 @@ function parseFilterObject(
             `${path}.${key}[${idx}]`,
           );
         }
-        return parseFilterObject(item, `${path}.${key}[${idx}]`, depth, maxDepth);
+        return parseFilterObject(
+          item,
+          `${path}.${key}[${idx}]`,
+          relationDepth,
+          maxDepth,
+          astDepth + 1,
+        );
       });
       nodes.push({ kind: 'logical', operator: key, children });
       continue;
@@ -216,7 +233,13 @@ function parseFilterObject(
       }
       nodes.push({
         kind: 'not',
-        child: parseFilterObject(value, `${path}._not`, depth, maxDepth),
+        child: parseFilterObject(
+          value,
+          `${path}._not`,
+          relationDepth,
+          maxDepth,
+          astDepth + 1,
+        ),
       });
       continue;
     }
@@ -266,7 +289,13 @@ function parseFilterObject(
       nodes.push({
         kind: 'relation',
         relation: key,
-        filter: parseFilterObject(value, `${path}.${key}`, depth + 1, maxDepth),
+        filter: parseFilterObject(
+          value,
+          `${path}.${key}`,
+          relationDepth + 1,
+          maxDepth,
+          astDepth + 1,
+        ),
       });
     }
   }
@@ -290,6 +319,12 @@ function validateOperatorOperand(
   if (operator === '_in' || operator === '_nin') {
     if (!Array.isArray(value)) {
       throw new FilterParseError(`${operator} requires an array value`, path);
+    }
+    if (value.length > MAX_IN_ARRAY_LENGTH) {
+      throw new FilterParseError(
+        `_in/_nin array exceeds maximum length of ${MAX_IN_ARRAY_LENGTH}`,
+        path,
+      );
     }
     return;
   }
