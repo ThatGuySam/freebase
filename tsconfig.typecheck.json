@@ -1,0 +1,12 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true
+  },
+  "include": [
+    "vitest.config.ts",
+    "packages/filters/src/**/*.ts",
+    "packages/test-harness/src/**/*.ts",
+    "packages/server/src/**/*.ts"
+  ]
+}
