@@ -31,7 +31,7 @@ The bare minimum to release publicly and run for real.
 
 - Working name: Backend-in-a-Box (`@baas/*`)
 - License: Apache-2.0 (`LICENSE`)
-- Monorepo layout: `docs/specs/repo-layout.md`
+- Monorepo layout: `README.md` § Workspace Structure
 
 ### Foundation
 
@@ -48,7 +48,7 @@ The bare minimum to release publicly and run for real.
 - **Write responses:** writes return the saved row.
 - **Default row limit:** `100` rows on lists, max `1000` per page (configurable via env).
 - **Relations:** many-to-one, one-to-many, many-to-many.
-- **Filters:** JSON filter format (`_and`, `_or`, `_equals`, `_between`, …) on every list request.
+- **Filters:** JSON filter format (`_and`, `_or`, `_not`, `_eq`, `_gt`, `_lt`, `_in`, `_icontains`, …) on every list request.
 - **Nested filters:** filter on linked tables (e.g. posts by author name).
 - **Field selection:** choose which fields come back (`fields=id,title,author.name`).
 - **Nested reads:** follow relations in a single database query using nested JSON subqueries.

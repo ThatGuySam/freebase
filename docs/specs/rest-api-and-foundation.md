@@ -64,25 +64,26 @@ export interface ApiErrorResponse {
 
 ### Environment Configuration
 
-| Variable                   | Default                            | Description                                                                                                              |
-| -------------------------- | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| `PORT`                     | `3000`                             | HTTP server port                                                                                                         |
-| `DATABASE_URL`             | _(required)_                       | Postgres 14+ connection string                                                                                           |
-| `DATABASE_SSL`             | `false`                            | Enable TLS (`true` / `false`)                                                                                            |
-| `DATABASE_SSL_CA`          | _(optional)_                       | PEM-encoded CA cert or path                                                                                              |
-| `DATABASE_POOL_MAX`        | `20`                               | Max connections in `pg.Pool`                                                                                             |
-| `DATABASE_IDLE_TIMEOUT_MS` | `30000`                            | Pool idle client timeout                                                                                                 |
-| `DATABASE_SCHEMA`          | `public`                           | Target Postgres schema                                                                                                   |
-| `QUERY_TIMEOUT_MS`         | `10000`                            | Per-request SQL timeout                                                                                                  |
-| `STARTUP_MAX_RETRIES`      | `5`                                | Startup DB connection retries                                                                                            |
-| `STARTUP_RETRY_DELAY_MS`   | `1000`                             | Initial retry delay (exponential backoff)                                                                                |
-| `CURSOR_SECRET`            | `dev-cursor-secret-change-in-prod` | HMAC secret used to sign `after` bookmarks                                                                               |
-| `DEFAULT_PAGE_LIMIT`       | `100`                              | Default `limit` on list requests                                                                                         |
-| `MAX_PAGE_LIMIT`           | `1000`                             | Maximum `limit` on list requests                                                                                         |
-| `MAX_NESTING_DEPTH`        | `5`                                | Max relation depth in `fields` or `filter`                                                                               |
-| `MAX_FIELDS_PER_REQUEST`   | `100`                              | Max total selected fields across query                                                                                   |
-| `CORS_ORIGINS`             | `*`                                | Allowed CORS origins                                                                                                     |
-| `BOOTSTRAP_OPEN_ACCESS`    | `true` (until Access module)       | Default full-access policy when `system_policies` is not yet configured; overridden whenever policies/hooks are supplied |
+| Variable                   | Default                                  | Description                                                                                       |
+| -------------------------- | ---------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| `PORT`                     | `3000`                                   | HTTP server port                                                                                  |
+| `DATABASE_URL`             | _(required)_                             | Postgres 14+ connection string                                                                    |
+| `DATABASE_SSL`             | `false`                                  | Enable TLS (`true` / `false`)                                                                     |
+| `DATABASE_SSL_CA`          | _(optional)_                             | PEM-encoded CA cert or path                                                                       |
+| `DATABASE_POOL_MAX`        | `20`                                     | Max connections in `pg.Pool`                                                                      |
+| `DATABASE_IDLE_TIMEOUT_MS` | `30000`                                  | Pool idle client timeout                                                                          |
+| `DATABASE_SCHEMA`          | `public`                                 | Target Postgres schema                                                                            |
+| `QUERY_TIMEOUT_MS`         | `10000`                                  | Per-request SQL timeout                                                                           |
+| `STARTUP_MAX_RETRIES`      | `5`                                      | Startup DB connection retries                                                                     |
+| `STARTUP_RETRY_DELAY_MS`   | `500`                                    | Initial retry delay (exponential backoff)                                                         |
+| `CURSOR_SECRET`            | `dev-cursor-secret-change-in-production` | HMAC secret used to sign `after` bookmarks (explicit strong secret required in `production`)      |
+| `JWT_SECRET`               | `dev-jwt-secret-change-in-production`    | HS256 secret used to sign JWT access tokens (explicit strong secret required in `production`)     |
+| `DEFAULT_PAGE_LIMIT`       | `100`                                    | Default `limit` on list requests                                                                  |
+| `MAX_PAGE_LIMIT`           | `1000`                                   | Maximum `limit` on list requests                                                                  |
+| `MAX_NESTING_DEPTH`        | `5`                                      | Max relation depth in `fields` or `filter`                                                        |
+| `MAX_FIELDS_PER_REQUEST`   | `100`                                    | Max total selected fields across query                                                            |
+| `CORS_ORIGINS`             | `*`                                      | Allowed CORS origins                                                                              |
+| `BOOTSTRAP_OPEN_ACCESS`    | `false`                                  | Allow-only access enforced by default (`true` opens table routes when `system_policies` disabled) |
 
 ### Type Serialization Rules
 
