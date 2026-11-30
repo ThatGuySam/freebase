@@ -270,7 +270,7 @@ export function createUserTableRouter(
   const router = createExpressRouter();
 
   const resolveUserTable = (slug: string, method: string): TableSchema => {
-    if (slug.startsWith('system_')) {
+    if (slug.toLowerCase().startsWith('system_')) {
       if (method !== 'GET') {
         throw new AppError(
           'RESERVED_TABLE',

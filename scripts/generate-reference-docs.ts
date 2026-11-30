@@ -193,8 +193,7 @@ const DEEP_MODIFIER_DOCS: readonly DeepModifierDoc[] = [
     modifier: '_limit',
     valueType: 'integer (0..MAX_PAGE_LIMIT)',
     example: '{ "comments": { "_limit": 5 } }',
-    description:
-      'Caps the number of nested rows returned per parent row using SQL window partitioning.',
+    description: 'Caps how many nested rows come back per parent row.',
   },
 ];
 
@@ -468,7 +467,7 @@ export function buildReferenceMarkdown(): string {
     '',
     'Every running server instance exposes both a live, permission-scoped OpenAPI 3.1.0 specification and a self-hosted MIT Scalar interactive API explorer:',
     '',
-    '- **`GET /system/docs`** — Self-hosted Scalar interactive API UI (`text/html; charset=utf-8`). Serves the local `@scalar/api-reference` standalone bundle from **`GET /system/docs/scalar.js`** with **zero** external CDN links, **zero** external proxy URLs (`proxyUrl` omitted so browser requests execute directly against your server), and telemetry disabled (`telemetry: false`). Pre-selects `bearerAuth` so pasting a JWT from `POST /system/login` into **Authentication -> bearerAuth** sends `Authorization: Bearer <token>` on interactive Try-It requests.',
+    '- **`GET /system/docs`** — Self-hosted Scalar interactive API UI (`text/html; charset=utf-8`). Serves the local `@scalar/api-reference` standalone bundle from **`GET /system/docs/scalar.js`** with **zero** external CDN links, **zero** external proxy URLs (`proxyUrl` omitted so browser requests execute directly against your server), and telemetry disabled (`telemetry: false`). Includes a built-in Bearer JWT bar that re-fetches `/system/openapi.json` with `Authorization: Bearer <token>` (revealing caller-scoped tables and admin routes) and pre-populates `bearerAuth` for interactive Try-It requests.',
     '- **`GET /system/openapi.json`** — Live OpenAPI 3.1.0 JSON document (`application/json`) generated from the introspected PostgreSQL catalog and filtered through `AccessGate` for the requesting caller. Unpermitted tables, views, columns, nested write relations, and administrative system routes are omitted automatically.',
     '- Both endpoints are gated by the `openapi` system action (`AccessGate.authorizeSystemAction(actor, "openapi")`) and return `404 NOT_FOUND` when concealed by policy.',
     '',
@@ -521,7 +520,7 @@ export function buildReferenceMarkdown(): string {
     '',
     '## 2. Filter Operators & Server Placeholders',
     '',
-    'The JSON filter AST (`@baas/filters`) is shared identically across REST `filter` / `deep._filter` query parameters, collection `DELETE ?filter=...` guards, `/system/batch` filter deletes, and `system_permissions` row/check policies.',
+    'The JSON filter AST (`@baas/filters`) is shared identically across REST `filter` / `deep._filter` query parameters, collection `DELETE ?filter=...` guards, `/system/batch` filter deletes, and `system_policies` row/check rules.',
     '',
     '### Logical Operators',
     '',
@@ -568,7 +567,7 @@ export function buildReferenceMarkdown(): string {
     '',
     '### `deep` Nested Relation Modifiers',
     '',
-    'Pass a JSON object in `?deep=...` keyed by relation name to customize nested array/object Hydration (modifiers can also be nested recursively for deeper relations):',
+    'Pass a JSON object in `?deep=...` keyed by relation name to filter, sort, or cap nested records (modifiers can also be nested inside deeper child relations):',
     '',
     '| Modifier | Type | Example | Description |',
     '| --- | --- | --- | --- |',

@@ -181,7 +181,7 @@ export function createFileService(deps: FileServiceDependencies): FileService {
       res: Response,
       fileId: string,
     ): Promise<void> {
-      if (!deps.config.enableSystemTables || !UUID_REGEX.test(fileId)) {
+      if (!deps.config.enableSystemTables) {
         throw new AppError('NOT_FOUND');
       }
 
@@ -198,7 +198,7 @@ export function createFileService(deps: FileServiceDependencies): FileService {
           'read',
           trx,
         );
-        if (!readDecision.allowed) {
+        if (!readDecision.allowed || !UUID_REGEX.test(fileId)) {
           throw new AppError('NOT_FOUND');
         }
 

@@ -722,5 +722,3 @@ const SERVER_CONFIG_SPEC_MAP: {
 
 export const SERVER_CONFIG_SPECS: readonly ServerConfigSpec[] =
   Object.values(SERVER_CONFIG_SPEC_MAP);
-
-export const SERVER_CONFIG_VARIABLES: readonly ServerConfigSpec[] = SERVER_CONFIG_SPECS;

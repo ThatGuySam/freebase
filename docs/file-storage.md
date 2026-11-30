@@ -1,8 +1,8 @@
 # File Storage, Policies & S3
 
-Upload images, PDFs, audio, video, and arbitrary binary files to local disk (default in dev) or any S3-compatible bucket (AWS S3, Cloudflare R2, MinIO, Tigris, Supabase Storage) with zero external SDK bloat.
+Upload images, PDFs, audio, video, and binary files to local disk (default in dev) or any S3-compatible bucket (AWS S3, Cloudflare R2, MinIO, Tigris, Supabase Storage) with no extra SDKs to install.
 
-Every uploaded file is tracked as a normal row in `system_files` (`/system/files`), governed by the **exact same** roles, `rowFilter` rules, per-rule field masking, and after-save `checkFilter` rollbacks as the rest of your database.
+Every uploaded file is tracked as a normal row in `system_files` (`/system/files`), using the **exact same** roles, row filters, field masking, and after-save `checkFilter` rollbacks as the rest of your database.
 
 ---
 
@@ -15,7 +15,7 @@ POST /system/files/upload → Access Check → Bounded Stream to Disk/S3 → Ins
 1. **Pre-flight permission check:** Before reading a single byte from the upload stream, the server checks whether the caller has `create` access on `system_files` (`404 NOT_FOUND` if denied).
 2. **Streaming byte cap & SHA-256:** Chunks stream to local disk (atomic temp file + rename) or S3 while counting bytes against `STORAGE_MAX_FILE_BYTES` (default `50 MB`) and computing `checksum_sha256` on the fly. Exceeding the limit aborts immediately (`400 LIMIT_EXCEEDED`) without buffering unbounded streams in memory.
 3. **Transactional metadata + `checkFilter` rollback:** Inside a Postgres transaction, the server inserts the `system_files` row and evaluates your policy's `checkFilter` (such as per-role `size_bytes` or `mime_type` rules). If anything in the transaction fails, Postgres rolls back the row **and** the server deletes the uploaded object from disk/S3 so orphan files never pile up.
-4. **Automatic delete cleanup:** Deleting files via `DELETE /system/files/:id`, `DELETE /system/files?filter=...`, or `POST /system/batch` removes the underlying object from local disk or S3 automatically after the transaction commits.
+4. **Automatic delete cleanup:** Deleting files directly (`DELETE /system/files/:id` or `DELETE /system/files?filter=...`), inside `POST /system/batch`, or through nested child/join-table deletes removes the file from local disk or S3 automatically after the transaction commits.
 
 ### `system_files` Columns
 
@@ -105,7 +105,7 @@ curl -OJ "http://localhost:3000/system/files/6c84fb90-12c4-41e1-840d-7b25c5ee775
 
 - **Conditional caching (`ETag` / `304 Not Modified`):** Every download includes `ETag: "<checksum_sha256>"`. Sending `If-None-Match: "<checksum_sha256>"` returns `304 Not Modified` immediately without reading disk or S3.
 - **Byte-range streaming (`206 Partial Content`):** Pass `Range: bytes=0-1023` for video/audio scrubbing or resumable downloads (`206 Partial Content` with `Content-Range: bytes 0-1023/<total>`, or `416` when out of range).
-- **XSS-hardened headers:** Every response sets `X-Content-Type-Options: nosniff` and `Content-Security-Policy: default-src 'none'; sandbox`. Only safe media types (`image/png`, `image/jpeg`, `image/gif`, `image/webp`, `image/avif`, `application/pdf`, `text/plain`, `audio/*`, `video/*`) render `inline` — active formats like `image/svg+xml` and `text/html` are always forced to `Content-Disposition: attachment`.
+- **Safe browser headers:** Every response sets `X-Content-Type-Options: nosniff` and `Content-Security-Policy: default-src 'none'; sandbox`. Only safe media types (`image/png`, `image/jpeg`, `image/gif`, `image/webp`, `image/avif`, `application/pdf`, `text/plain`, `audio/*`, `video/*`) open `inline` — script-capable formats like `image/svg+xml` and `text/html` always download as `Content-Disposition: attachment`.
 
 ---
 

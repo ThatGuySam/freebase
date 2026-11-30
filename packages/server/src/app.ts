@@ -282,8 +282,6 @@ export interface CreateBaasServerOptions {
   onWarning?: (message: string) => void;
 }
 
-export type BaasServerOptions = CreateBaasServerOptions;
-
 export interface BaasServerInstance {
   app: Express;
   config: ServerConfig;

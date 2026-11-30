@@ -55,9 +55,6 @@ importers:
       '@baas/filters':
         specifier: workspace:*
         version: link:../filters
-      '@scalar/api-reference':
-        specifier: ^1.85.0
-        version: 1.85.0(esbuild@0.28.2)(rollup@4.68.8)(tailwindcss@4.3.5)(typescript@5.9.3)(vite@7.3.8(@types/node@24.19.4)(tsx@4.23.15)(yaml@2.9.1))(zod@4.6.7)
       cors:
         specifier: ^2.8.5
         version: 2.8.6
@@ -77,6 +74,9 @@ importers:
       '@baas/test-harness':
         specifier: workspace:*
         version: link:../../testing/postgres
+      '@scalar/api-reference':
+        specifier: ^1.85.0
+        version: 1.85.0(esbuild@0.28.2)(rollup@4.68.8)(tailwindcss@4.3.5)(typescript@5.9.3)(vite@7.3.8(@types/node@24.19.4)(tsx@4.23.15)(yaml@2.9.1))(zod@4.6.7)
       '@types/nodemailer':
         specifier: ^6.4.17
         version: 6.4.24

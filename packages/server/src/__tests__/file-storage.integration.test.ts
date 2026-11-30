@@ -20,6 +20,7 @@ import {
   createLocalStorageAdapter,
   createS3StorageAdapter,
   loadServerConfig,
+  redactConnectionCredentials,
   signAwsSigV4Headers,
   type BaasServerInstance,
   type CreateRelationshipResult,
@@ -239,6 +240,17 @@ describe('File Storage — Config, Adapters, Local Disk & S3 Integration', () =>
           S3_ENDPOINT: 'https://user:secret@s3.example.com',
         }),
       ).toThrow(/must not embed credentials/);
+
+      expect(
+        redactConnectionCredentials(
+          'Invalid URL: postgres://baas:super_secret_pw_123@bad host:5432/db',
+        ),
+      ).toBe('Invalid URL: postgres://baas:[REDACTED]@bad host:5432/db');
+      expect(
+        redactConnectionCredentials(
+          'postgresql://admin:another_secret@db.internal:5432/prod',
+        ),
+      ).toBe('postgresql://admin:[REDACTED]@db.internal:5432/prod');
     });
 
     it('blocks local storage path traversal attempts and encodes S3 virtual-hosted + path-style URLs per RFC 3986', async () => {
@@ -1394,6 +1406,241 @@ describe('File Storage — Config, Adapters, Local Disk & S3 Integration', () =>
         });
       expect(projNestedDel.status).toBe(200);
       await expect(stat(batchFilePath)).rejects.toThrow();
+    });
+
+    it('supports many-to-any polymorphic links targeting ["posts", "system_files"], nested O2M file deletes on system_users, and ON DELETE SET NULL when an uploader is deleted', async () => {
+      // 1. Create `posts` (bigint PK) and `messages` with many-to-any `attachment` -> ['posts', 'system_files']
+      const postsTblRes = await request(server.app)
+        .post('/system/schema/tables')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          name: 'posts',
+          primaryKey: 'bigint',
+          fields: [{ name: 'headline', type: 'text', nullable: false }],
+        });
+      expect(postsTblRes.status).toBe(201);
+
+      const messagesTblRes = await request(server.app)
+        .post('/system/schema/tables')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          name: 'messages',
+          primaryKey: 'bigint',
+          fields: [{ name: 'body', type: 'text', nullable: false }],
+        });
+      expect(messagesTblRes.status).toBe(201);
+
+      const m2aRes = await request(server.app)
+        .post('/system/schema/relationships')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          kind: 'many-to-any',
+          name: 'attachment',
+          sourceTable: 'messages',
+          allowedTables: ['posts', 'system_files'],
+          nullable: true,
+        });
+      expect(m2aRes.status).toBe(201);
+
+      // Grant Bob read access to `posts` and `messages`, while Bob only sees public `system_files`
+      const bobMsgPolRes = await request(server.app)
+        .post('/system/policies')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          name: 'bob-read-posts-messages',
+          rules: [
+            { table: 'posts', action: 'read', fields: '*' },
+            { table: 'messages', action: 'read', fields: '*' },
+          ],
+        });
+      expect(bobMsgPolRes.status).toBe(201);
+      const bobMsgPolId = readBody<ApiItemResponse<{ id: string }>>(bobMsgPolRes).data.id;
+
+      const bobLookup = await request(server.app)
+        .get(
+          `/system/users?filter=${encodeURIComponent(JSON.stringify({ email: { _equals: 'bob@storage.test' } }))}`,
+        )
+        .set('Authorization', `Bearer ${adminToken}`);
+      const bobUserId = readBody<ApiListResponse<{ id: string }>>(bobLookup).data[0]?.id;
+
+      await request(server.app)
+        .post('/system/user_policies')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ user_id: bobUserId, policy_id: bobMsgPolId });
+
+      // Upload a private file as Admin and create a post
+      const privUpload = await request(server.app)
+        .post('/system/files/upload')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .attach('file', Buffer.from('diagram-png'), {
+          filename: 'arch-diagram.png',
+          contentType: 'image/png',
+        })
+        .field('title', 'Private Architecture Diagram');
+      expect(privUpload.status).toBe(201);
+      const privFile = readBody<ApiItemResponse<SystemFileRow>>(privUpload).data;
+
+      const postCreate = await request(server.app)
+        .post('/posts')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ headline: 'Release v1.0' });
+      expect(postCreate.status).toBe(201);
+      const postId = readBody<ApiItemResponse<{ id: string }>>(postCreate).data.id;
+
+      await request(server.app)
+        .post('/messages')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          body: 'Attached diagram',
+          attachment_table: 'system_files',
+          attachment_id: privFile.id,
+        });
+      await request(server.app)
+        .post('/messages')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          body: 'Attached post',
+          attachment_table: 'posts',
+          attachment_id: postId,
+        });
+
+      // Admin resolves both the uuid system_files row and bigint posts row in one SQL query
+      const adminMsgsRes = await request(server.app)
+        .get(
+          '/messages?sort=id&fields=id,body,attachment:posts.id,attachment:posts.headline,attachment:system_files.id,attachment:system_files.filename_download,attachment:system_files.mime_type',
+        )
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(adminMsgsRes.status).toBe(200);
+      const adminMsgs = readBody<
+        ApiListResponse<{
+          body: string;
+          attachment: Record<string, unknown> | null;
+        }>
+      >(adminMsgsRes).data;
+      expect(adminMsgs).toHaveLength(2);
+      expect(adminMsgs[0]?.attachment).toEqual({
+        _table: 'system_files',
+        id: privFile.id,
+        filename_download: 'arch-diagram.png',
+        mime_type: 'image/png',
+      });
+      expect(adminMsgs[1]?.attachment).toEqual({
+        _table: 'posts',
+        id: postId,
+        headline: 'Release v1.0',
+      });
+
+      // Polymorphic filter across _table: "system_files" + mime_type works cleanly
+      const polyFilterRes = await request(server.app)
+        .get(
+          `/messages?filter=${encodeURIComponent(
+            JSON.stringify({
+              attachment: {
+                _table: { _equals: 'system_files' },
+                mime_type: { _startsWith: 'image/' },
+              },
+            }),
+          )}`,
+        )
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(polyFilterRes.status).toBe(200);
+      expect(readBody<ApiListResponse>(polyFilterRes).data).toHaveLength(1);
+
+      // Bob sees the post attachment, while the private system_files attachment resolves to null!
+      const bobMsgsRes = await request(server.app)
+        .get('/messages?sort=id&fields=id,body,attachment')
+        .set('Authorization', `Bearer ${bobToken}`);
+      expect(bobMsgsRes.status).toBe(200);
+      const bobMsgs =
+        readBody<ApiListResponse<{ attachment: Record<string, unknown> | null }>>(
+          bobMsgsRes,
+        ).data;
+      expect(bobMsgs[0]?.attachment).toBeNull();
+      expect(bobMsgs[1]?.attachment).toMatchObject({
+        _table: 'posts',
+        id: postId,
+        headline: 'Release v1.0',
+      });
+
+      // 2. Create a temporary user Dan, upload two files as Dan, delete one via nested O2M on system_users, then delete Dan
+      const danRes = await request(server.app)
+        .post('/system/users')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ email: 'dan@storage.test', password: 'dan-password-123' });
+      expect(danRes.status).toBe(201);
+      const danId = readBody<ApiItemResponse<{ id: string }>>(danRes).data.id;
+
+      const danPolRes = await request(server.app)
+        .post('/system/policies')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          name: 'dan-upload',
+          rules: [
+            { table: 'system_files', action: 'create', fields: '*' },
+            {
+              table: 'system_files',
+              action: 'read',
+              fields: '*',
+              rowFilter: { uploaded_by: { _equals: '$CURRENT_USER' } },
+            },
+          ],
+        });
+      const danPolId = readBody<ApiItemResponse<{ id: string }>>(danPolRes).data.id;
+      await request(server.app)
+        .post('/system/user_policies')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ user_id: danId, policy_id: danPolId });
+
+      const danLogin = await request(server.app)
+        .post('/system/login')
+        .send({ email: 'dan@storage.test', password: 'dan-password-123' });
+      const danToken =
+        readBody<ApiItemResponse<LoginPayload>>(danLogin).data.access_token;
+
+      const danFile1Res = await request(server.app)
+        .post('/system/files/upload')
+        .set('Authorization', `Bearer ${danToken}`)
+        .attach('file', Buffer.from('dan-o2m-delete'), {
+          filename: 'dan-1.txt',
+          contentType: 'text/plain',
+        });
+      const danFile1 = readBody<ApiItemResponse<SystemFileRow>>(danFile1Res).data;
+      const danFile1Path = path.join(localStorageDir, danFile1.storage_key);
+
+      const danFile2Res = await request(server.app)
+        .post('/system/files/upload')
+        .set('Authorization', `Bearer ${danToken}`)
+        .attach('file', Buffer.from('dan-survives-user-delete'), {
+          filename: 'dan-2.txt',
+          contentType: 'text/plain',
+        });
+      const danFile2 = readBody<ApiItemResponse<SystemFileRow>>(danFile2Res).data;
+      const danFile2Path = path.join(localStorageDir, danFile2.storage_key);
+
+      // Nested O2M delete on PATCH /system/users/:id removes danFile1 row AND physical disk file!
+      const o2mDelRes = await request(server.app)
+        .patch(`/system/users/${danId}`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          system_files: { delete: [danFile1.id] },
+        });
+      expect(o2mDelRes.status).toBe(200);
+      await expect(stat(danFile1Path)).rejects.toThrow();
+
+      // Deleting Dan sets uploaded_by = null on danFile2 while keeping danFile2 intact on disk!
+      const delDanRes = await request(server.app)
+        .delete(`/system/users/${danId}`)
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(delDanRes.status).toBe(200);
+
+      await expect(stat(danFile2Path)).resolves.toBeDefined();
+      const danFile2After = await request(server.app)
+        .get(`/system/files/${danFile2.id}`)
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(danFile2After.status).toBe(200);
+      expect(
+        readBody<ApiItemResponse<SystemFileRow>>(danFile2After).data.uploaded_by,
+      ).toBeNull();
     });
 
     it('handles 0-byte empty files, suffix/open-ended Ranges, HEAD, oversized metadata/duplicate parts, mid-upload aborts, and missing disk files (ENOENT -> 404)', async () => {

@@ -3,7 +3,6 @@ export {
   executeFilterDelete,
   executeFilterDeleteInTransaction,
   executeSingleWrite,
-  executeWrite,
   executeWriteInTransaction,
   IMMUTABLE_SYSTEM_FILE_COLUMNS,
   insertUploadedSystemFileInTransaction,

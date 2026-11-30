@@ -667,11 +667,6 @@ async function executeWriteStepCore(
 }
 
 /**
- * Alias for `executeWriteInTransaction` as the single core write primitive.
- */
-export const executeWrite = executeWriteInTransaction;
-
-/**
  * Runs a single write operation inside a timeout-bounded transaction, maps database errors,
  * and triggers `onAfterWrite` plugin hooks once the transaction commits.
  */

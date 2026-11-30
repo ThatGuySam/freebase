@@ -16,6 +16,7 @@ On boot (when `ENABLE_SYSTEM_TABLES=true`, the default), the server ensures thes
 | `system_role_policies`   | `/system/role_policies` | Links policies to roles                                                |
 | `system_user_roles`      | `/system/user_roles`    | Assigns roles to users                                                 |
 | `system_user_policies`   | `/system/user_policies` | Direct policy grants to individual users                               |
+| `system_files`           | `/system/files`         | Uploaded file metadata (`id`, `filename_download`, `mime_type`, etc.)  |
 | `system_sessions`        | _(internal — no route)_ | Hashed refresh tokens (`refresh_token_hash`, `expires_at`)             |
 | `system_password_resets` | _(internal — no route)_ | Single-use hashed reset tokens (`token_hash`, `expires_at`, `used_at`) |
 | `system_relations`       | _(internal — no route)_ | Registered `many-to-any` polymorphic links                             |
@@ -128,7 +129,7 @@ interface PolicyRuleDefinition {
 
 - **Additive allow-only:** A signed-in user receives the union of their roles (`system_user_roles` → `system_role_policies`), direct grants (`system_user_policies`), and any `"public"` role policies. Removing a direct grant in `system_user_policies` leaves their roles intact.
 - **The `"public"` role:** Create a role in `/system/roles` with `"name": "public"` and attach policies via `/system/role_policies` to grant anonymous (and signed-in) callers read or create access on specific tables and fields. (Keep `BOOTSTRAP_OPEN_ACCESS=false` anywhere outside local no-auth prototyping.)
-- **Wildcard `"table": "*"` protects `system_*`:** `"table": "*"` matches **user tables only** — it never opens `system_users`, `system_roles`, or `system_policies`. Granting non-admin access to a `system_*` table requires naming that `system_*` table explicitly.
+- **Wildcard `"table": "*"` protects `system_*`:** `"table": "*"` matches **user tables only** — it never opens `system_users`, `system_roles`, `system_policies`, or `system_files`. Granting non-admin access to a `system_*` table requires naming that `system_*` table explicitly.
 
 ### `rowFilter` vs After-Save `checkFilter`
 
@@ -183,7 +184,7 @@ Listing `/employees?fields=id,name,salary` returns `salary` on the caller's own 
 
 ## Caller-Scoped Docs & `404` Privacy
 
-- **Caller-scoped `GET /system/openapi.json` (and `/system/docs`):** Generates a live OpenAPI 3.1 spec filtered to the caller's permissions — hiding tables, endpoints, and columns they aren't allowed to touch.
+- **Caller-scoped `GET /system/openapi.json` (and `/system/docs`):** Generates a live OpenAPI 3.1 spec filtered to the caller's permissions — hiding tables, endpoints, and columns they aren't allowed to touch. Paste a Bearer JWT into the top bar of `/system/docs` to reload the browser explorer with that caller's allowed routes and Try-It credentials.
 - **`404` privacy rail:** Unauthorized `GET`, `PATCH`, or `DELETE /:table/:id` calls return the exact same `404 NOT_FOUND` payload whether the row is forbidden or does not exist.
 
 ## Next Steps

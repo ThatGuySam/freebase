@@ -20,7 +20,7 @@ Fully open-source backend in a box: point it at an existing Postgres, get an ins
 
 ## Foundational decisions (locked unless an ADR overrides)
 
-1. **One access check for every request** before the query or write engine. Realtime, workflows and file storage plug into the same server later.
+1. **One access check for every request** before the query or write engine. Realtime and workflows plug into the same server later.
 2. **Nothing to set up on the user's database.** We read the live schema. The DB user needs create rights only for `system_` tables.
 3. **Platform tables are `system_*` in the same schema.** Users can't create `system_` tables.
 4. **Config is data, not code.** Policies, flows, settings, field info live in `system_` tables.
@@ -38,7 +38,7 @@ Fully open-source backend in a box: point it at an existing Postgres, get an ins
 
 - User tables at the root: `posts` → `/posts`
 - Platform tables and actions under `/system`, `system_` prefix stripped, underscores kept: `system_user_roles` → `/system/user_roles`
-- Platform actions built in V1: `/system/health`, `/system/docs`, `/system/openapi.json`, `/system/schema`, `/system/schema/*`, `/system/schema/refresh`, `/system/batch`, `/system/login`, `/system/refresh`, `/system/logout`, `/system/password-reset/request`, `/system/password-reset/confirm` (plus planned `/system/mcp`)
+- Platform actions built in V1: `/system/health`, `/system/docs`, `/system/openapi.json`, `/system/schema`, `/system/schema/*`, `/system/schema/refresh`, `/system/batch`, `/system/files/upload`, `/system/files/:id/content`, `/system/login`, `/system/refresh`, `/system/logout`, `/system/password-reset/request`, `/system/password-reset/confirm` (plus planned `/system/mcp`)
 - Internal tables with no route: `system_sessions`, `system_password_resets`, `system_relations`, `system_jobs`
 - Exact system tables per future feature are picked when that feature is built
 
@@ -48,7 +48,7 @@ Fully open-source backend in a box: point it at an existing Postgres, get an ins
 - **Bookmark pagination** must append the ID as the last sort tiebreaker, handle mixed directions and nulls, and be signed; tampered or mismatched bookmarks are rejected.
 - **Deep pages** need the first-sort-column hint (~2.5 ms vs ~149 ms on 200k rows).
 - **Many-to-any IDs** must guard format and range before casting so dirty rows return `null` instead of crashing queries while keeping primary-key index scans.
-- **Verified baseline:** 158 unit and real-Postgres integration tests across Postgres 14, 16, and 17 (including concurrent nested writes and polymorphic edge cases).
+- **Verified baseline:** 180 unit and real-Postgres integration tests across Postgres 14, 16, and 17 (including file storage, concurrent nested writes, and polymorphic edge cases).
 
 ## Open decisions
 

@@ -18,6 +18,7 @@ alwaysApply: true
 - Connection pool size + idle timeout (sensible defaults)
 - First admin account credentials (used on first start only)
 - Email: SMTP or provider settings (password reset)
+- File storage: local folder or S3 bucket settings + max upload size
 - CORS allowed origins
 
 Locked V1 variable names and defaults live in `.env.example`, `docs/deploying.md`, and `docs/reference.md`. Document every new variable there when added.

@@ -638,8 +638,8 @@ async function loadLiveSchemaState(
 
   for (const row of tableRows) {
     const name = row.relname;
-    const isSystem = name.startsWith(SYSTEM_PREFIX);
-    const isInternal = INTERNAL_SYSTEM_TABLES.has(name);
+    const isSystem = name.toLowerCase().startsWith(SYSTEM_PREFIX);
+    const isInternal = INTERNAL_SYSTEM_TABLES.has(name.toLowerCase());
     const isView = row.relkind === 'v';
     const routeSlug = isSystem ? name.slice(SYSTEM_PREFIX.length) : name;
     const routePath = isSystem ? `/system/${routeSlug}` : `/${routeSlug}`;
@@ -1435,7 +1435,7 @@ export async function inspectManagedSchema(
     if (!t) {
       return false;
     }
-    if (t.isInternal || INTERNAL_SYSTEM_TABLES.has(t.name)) {
+    if (t.isInternal || INTERNAL_SYSTEM_TABLES.has(t.name.toLowerCase())) {
       return false;
     }
     if (!includeSystemTables && t.isSystem) {

@@ -1337,14 +1337,19 @@ describe('generateScopedOpenApiDocument', () => {
 });
 
 describe('Self-hosted Scalar API reference (GET /system/docs)', () => {
-  it('builds clean self-hosted HTML5 with zero external https:// CDN/proxy URLs, telemetry disabled, and bearerAuth preselected', () => {
+  it('builds clean self-hosted HTML5 with Bearer spec reload bar, zero external CDN/proxy URLs, and telemetry disabled', () => {
     const html = buildScalarDocsHtml();
 
     expect(html.startsWith('<!doctype html>')).toBe(true);
-    expect(html).toContain('id="api-reference"');
+    expect(html).toContain('id="baas-api-reference"');
+    expect(html).toContain('id="baas-docs-auth-form"');
+    expect(html).toContain('id="baas-docs-token"');
+    expect(html).toContain('id="baas-docs-clear"');
     expect(html).toContain('data-url="/system/openapi.json"');
     expect(html).toContain('<script src="/system/docs/scalar.js"></script>');
-    expect(html).toContain('Authorization: Bearer');
+    expect(html).toContain('headers.Authorization = "Bearer " + token');
+    expect(html).toContain('window.Scalar.createApiReference');
+    expect(html).toContain('window.sessionStorage');
 
     // Strictly zero external CDN, font, or Scalar proxy URLs
     expect(html).not.toMatch(/https?:\/\//i);
@@ -1471,7 +1476,8 @@ describe('Self-hosted Scalar API reference (GET /system/docs)', () => {
     const docsRes = await request(allowedApp).get('/system/docs');
     expect(docsRes.status).toBe(200);
     expect(docsRes.headers['content-type']).toContain('text/html');
-    expect(docsRes.text).toContain('id="api-reference"');
+    expect(docsRes.text).toContain('id="baas-api-reference"');
+    expect(docsRes.text).toContain('id="baas-docs-token"');
     expect(docsRes.text).toContain('src="/system/docs/scalar.js"');
 
     const bundleRes = await request(allowedApp).get('/system/docs/scalar.js');

@@ -49,7 +49,7 @@ TOKEN=$(printf '%s' "$LOGIN_JSON" | node -pe 'JSON.parse(fs.readFileSync(0,"utf8
 ADMIN_ID=$(printf '%s' "$LOGIN_JSON" | node -pe 'JSON.parse(fs.readFileSync(0,"utf8")).data.user.id')
 ```
 
-Now open [`http://localhost:3000/system/docs`](http://localhost:3000/system/docs) in your browser. That opens the live Scalar API explorer backed by `GET /system/openapi.json` — every table or field you create below shows up there right away, filtered to what the caller is allowed to see.
+Now open [`http://localhost:3000/system/docs`](http://localhost:3000/system/docs) in your browser, paste `$TOKEN` into the top Bearer bar, and click **Load Spec**. That loads the live Scalar API explorer with your admin permissions — every table or field you create below shows up there as soon as you reload the spec, and Try-It calls send your token automatically.
 
 ## 3. Create `projects` and `tasks` Over HTTP
 

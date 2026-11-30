@@ -16,13 +16,12 @@
     }
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node -e \"const fs=require('node:fs'),path=require('node:path');const src=path.resolve(path.dirname(require.resolve('@scalar/api-reference')),'browser','standalone.js');fs.copyFileSync(src,path.resolve('dist','openapi','scalar-standalone.js'));\"",
     "dev": "tsx watch src/cli.ts",
     "start": "node dist/cli.js"
   },
   "dependencies": {
     "@baas/filters": "workspace:*",
-    "@scalar/api-reference": "^1.85.0",
     "cors": "^2.8.5",
     "express": "^5.0.1",
     "kysely": "^0.27.6",
@@ -31,6 +30,7 @@
   },
   "devDependencies": {
     "@baas/test-harness": "workspace:*",
+    "@scalar/api-reference": "^1.85.0",
     "@types/nodemailer": "^6.4.17"
   }
 }

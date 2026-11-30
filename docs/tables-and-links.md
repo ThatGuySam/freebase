@@ -59,7 +59,7 @@ Create a table with `POST /system/schema/tables`:
 
 - `primaryKey`: `"bigint"` (default, 64-bit auto-incrementing identity returned as a string) or `"uuid"` (`gen_random_uuid()`).
 - `timestamps`: `true` by default — adds `created_at` and `updated_at` (`timestamptz NOT NULL DEFAULT now()`). Set `false` to skip them.
-- `fields`: optional initial columns and inline foreign keys (`references`). User tables can reference other user tables or `system_users` (using `onDelete: "cascade"` or `"set_null"`).
+- `fields`: optional initial columns and inline foreign keys (`references`). User tables can reference other user tables, `system_users`, or `system_files` (using `onDelete: "cascade"` or `"set_null"`).
 
 ```bash
 curl -s -X POST http://localhost:3000/system/schema/tables \
@@ -194,7 +194,7 @@ curl -s -X POST http://localhost:3000/system/schema/relationships \
 
 ### 3. Polymorphic Link (`many-to-any`)
 
-Lets one table point to records across multiple target tables (for example, `activity_logs` or `comments` pointing to either `posts` or `projects`). Creates two text columns (`typeColumn` default `<name>_table` and `keyColumn` default `<name>_id`), a check constraint restricting `typeColumn` to `allowedTables` (and requiring both columns to be set together or both `null`), a composite `(typeColumn, keyColumn)` B-tree index, and registers the link in `system_relations`:
+Lets one table point to records across multiple target tables (for example, `activity_logs` or `messages` pointing to `posts`, `projects`, or `system_files`). Creates two text columns (`typeColumn` default `<name>_table` and `keyColumn` default `<name>_id`), a check constraint restricting `typeColumn` to `allowedTables` (and requiring both columns to be set together or both `null`), a composite `(typeColumn, keyColumn)` B-tree index, and registers the link in `system_relations`:
 
 ```bash
 curl -s -X POST http://localhost:3000/system/schema/relationships \

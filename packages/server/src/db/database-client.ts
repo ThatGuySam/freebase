@@ -254,7 +254,16 @@ async function verifyConnectionAndVersion(
   throw new AppError(
     'DATABASE_UNAVAILABLE',
     `Failed to connect to Postgres database after ${totalAttempts} attempt(s)`,
-    lastError instanceof Error ? { cause: lastError.message } : undefined,
+    lastError instanceof Error
+      ? { cause: redactConnectionCredentials(lastError.message) }
+      : undefined,
+  );
+}
+
+export function redactConnectionCredentials(message: string): string {
+  return message.replace(
+    /((?:postgres|postgresql):\/\/[^:/@\s]+:)[^@\s]+(@)/gi,
+    '$1[REDACTED]$2',
   );
 }
 

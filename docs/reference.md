@@ -18,7 +18,7 @@ Complete technical reference for **Backend-in-a-Box**, generated directly from t
 
 Every running server instance exposes both a live, permission-scoped OpenAPI 3.1.0 specification and a self-hosted MIT Scalar interactive API explorer:
 
-- **`GET /system/docs`** — Self-hosted Scalar interactive API UI (`text/html; charset=utf-8`). Serves the local `@scalar/api-reference` standalone bundle from **`GET /system/docs/scalar.js`** with **zero** external CDN links, **zero** external proxy URLs (`proxyUrl` omitted so browser requests execute directly against your server), and telemetry disabled (`telemetry: false`). Pre-selects `bearerAuth` so pasting a JWT from `POST /system/login` into **Authentication -> bearerAuth** sends `Authorization: Bearer <token>` on interactive Try-It requests.
+- **`GET /system/docs`** — Self-hosted Scalar interactive API UI (`text/html; charset=utf-8`). Serves the local `@scalar/api-reference` standalone bundle from **`GET /system/docs/scalar.js`** with **zero** external CDN links, **zero** external proxy URLs (`proxyUrl` omitted so browser requests execute directly against your server), and telemetry disabled (`telemetry: false`). Includes a built-in Bearer JWT bar that re-fetches `/system/openapi.json` with `Authorization: Bearer <token>` (revealing caller-scoped tables and admin routes) and pre-populates `bearerAuth` for interactive Try-It requests.
 - **`GET /system/openapi.json`** — Live OpenAPI 3.1.0 JSON document (`application/json`) generated from the introspected PostgreSQL catalog and filtered through `AccessGate` for the requesting caller. Unpermitted tables, views, columns, nested write relations, and administrative system routes are omitted automatically.
 - Both endpoints are gated by the `openapi` system action (`AccessGate.authorizeSystemAction(actor, "openapi")`) and return `404 NOT_FOUND` when concealed by policy.
 
@@ -89,7 +89,7 @@ Every non-internal PostgreSQL table and view in `DATABASE_SCHEMA` is automatical
 
 ## 2. Filter Operators & Server Placeholders
 
-The JSON filter AST (`@baas/filters`) is shared identically across REST `filter` / `deep._filter` query parameters, collection `DELETE ?filter=...` guards, `/system/batch` filter deletes, and `system_permissions` row/check policies.
+The JSON filter AST (`@baas/filters`) is shared identically across REST `filter` / `deep._filter` query parameters, collection `DELETE ?filter=...` guards, `/system/batch` filter deletes, and `system_policies` row/check rules.
 
 ### Logical Operators
 
@@ -133,13 +133,13 @@ The JSON filter AST (`@baas/filters`) is shared identically across REST `filter`
 
 ### `deep` Nested Relation Modifiers
 
-Pass a JSON object in `?deep=...` keyed by relation name to customize nested array/object Hydration (modifiers can also be nested recursively for deeper relations):
+Pass a JSON object in `?deep=...` keyed by relation name to filter, sort, or cap nested records (modifiers can also be nested inside deeper child relations):
 
 | Modifier  | Type                          | Example                                                              | Description                                                                                  |
 | --------- | ----------------------------- | -------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
 | `_filter` | `Filter JSON object`          | `{ "comments": { "_filter": { "approved": { "_equals": true } } } }` | Applies a scoped filter expression to the nested relation without filtering out parent rows. |
 | `_sort`   | `string (comma-separated)`    | `{ "comments": { "_sort": "-created_at,id" } }`                      | Orders nested relation records; prefix a column name with `-` for `DESC` ordering.           |
-| `_limit`  | `integer (0..MAX_PAGE_LIMIT)` | `{ "comments": { "_limit": 5 } }`                                    | Caps the number of nested rows returned per parent row using SQL window partitioning.        |
+| `_limit`  | `integer (0..MAX_PAGE_LIMIT)` | `{ "comments": { "_limit": 5 } }`                                    | Caps how many nested rows come back per parent row.                                          |
 
 ---
 

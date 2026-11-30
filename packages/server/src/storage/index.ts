@@ -10,7 +10,6 @@ import {
   encodeS3KeyPath,
   signAwsSigV4Headers,
   type S3StorageAdapterOptions,
-  type SignedS3Request,
 } from './s3-storage-adapter.js';
 import type { StorageAdapter } from './storage-types.js';
 
@@ -23,7 +22,6 @@ export {
   signAwsSigV4Headers,
   type LocalStorageAdapterOptions,
   type S3StorageAdapterOptions,
-  type SignedS3Request,
 };
 
 export {

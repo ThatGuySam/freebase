@@ -28,11 +28,6 @@ export interface S3StorageAdapterOptions {
   fetchImpl?: typeof fetch;
 }
 
-export interface SignedS3Request {
-  url: string;
-  headers: Record<string, string>;
-}
-
 export function encodeRfc3986(value: string): string {
   return encodeURIComponent(value).replace(
     /[!'()*]/g,
