@@ -120,14 +120,11 @@ export interface ManagedColumnMetadata {
   udtName: string;
   jsonType: ColumnSchema['jsonType'];
   nullable: boolean;
-  isNullable: boolean;
   hasDefault: boolean;
   defaultValue: string | null;
   isPrimaryKey: boolean;
   unique: boolean;
-  isUnique: boolean;
   indexed: boolean;
-  isIndexed: boolean;
   isEnum: boolean;
   enumValues?: string[];
   isLargeInteger: boolean;
@@ -939,14 +936,11 @@ export async function inspectManagedSchema(
         udtName: col.udtName,
         jsonType: col.jsonType,
         nullable: col.isNullable,
-        isNullable: col.isNullable,
         hasDefault: col.hasDefault,
         defaultValue: defaultExpr,
         isPrimaryKey: col.isPrimaryKey,
         unique: isUnique,
-        isUnique,
         indexed: isIndexed,
-        isIndexed,
         isEnum: col.isEnum,
         ...(col.enumValues !== undefined ? { enumValues: [...col.enumValues] } : {}),
         isLargeInteger: col.isLargeInteger,

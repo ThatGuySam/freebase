@@ -504,6 +504,9 @@ describe('Schema Builder API (/system/schema/*) Real-Postgres Integration', () =
       const colMeta = readBody<ApiItemResponse<ManagedColumnMetadata>>(addFieldRes).data;
       expect(colMeta.name).toBe('vendor_note');
       expect(colMeta.hasDefault).toBe(true);
+      expect('isNullable' in colMeta).toBe(false);
+      expect('isUnique' in colMeta).toBe(false);
+      expect('isIndexed' in colMeta).toBe(false);
 
       // Verify customers table was NOT dropped or harmed
       const customersRes = await request(server.app)
