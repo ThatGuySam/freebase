@@ -13,6 +13,8 @@ import type {
 import {
   IMMUTABLE_SYSTEM_API_TOKEN_COLUMNS,
   IMMUTABLE_SYSTEM_FILE_COLUMNS,
+  IMMUTABLE_SYSTEM_SETTINGS_COLUMNS,
+  IMMUTABLE_SYSTEM_TABLE_COLUMNS,
 } from '../write-engine/write-executor.js';
 
 export type OpenApiDocument = Record<string, unknown>;
@@ -71,6 +73,7 @@ const RESERVED_PLATFORM_PATHS: ReadonlySet<string> = new Set([
   '/system/files/upload',
   '/system/api-tokens',
   '/system/mcp',
+  '/system/websockets',
 ]);
 
 function setSafeProperty(
@@ -182,24 +185,36 @@ export function generateOpenApiDocument(
     }
 
     const tablePerms = permissions?.tables.get(table.name);
+    const isSystemFiles = table.name === 'system_files';
+    const isSystemApiTokens = table.name === 'system_api_tokens';
+    const isSystemSettings = table.name === 'system_settings';
+    const isSystemTables = table.name === 'system_tables';
+    const disallowDirectCreate =
+      isSystemFiles || isSystemApiTokens || isSystemSettings || isSystemTables;
+    const disallowDirectDelete = isSystemSettings || isSystemTables;
+
     const canRead = permissions ? tablePerms?.read.allowed === true : true;
     const canCreate =
       !table.isView && (permissions ? tablePerms?.create.allowed === true : true);
     const canUpdate =
       !table.isView && (permissions ? tablePerms?.update.allowed === true : true);
     const canDelete =
-      !table.isView && (permissions ? tablePerms?.delete.allowed === true : true);
+      !table.isView &&
+      !disallowDirectDelete &&
+      (permissions ? tablePerms?.delete.allowed === true : true);
 
-    if (!canRead && !canCreate && !canUpdate && !canDelete) {
+    const hasCustomCreateRoute = isSystemFiles || isSystemApiTokens;
+    const effectiveCanCreate = hasCustomCreateRoute
+      ? canCreate
+      : !disallowDirectCreate && canCreate;
+
+    if (!canRead && !effectiveCanCreate && !canUpdate && !canDelete) {
       continue;
     }
 
     const baseName = allocateUniqueBaseName(toPascalCase(table.name), usedNames);
     const rowSchemaName = `${baseName}Row`;
     const writeSchemaName = `${baseName}WriteInput`;
-    const isSystemFiles = table.name === 'system_files';
-    const isSystemApiTokens = table.name === 'system_api_tokens';
-    const disallowDirectCreate = isSystemFiles || isSystemApiTokens;
 
     const readAllowedFields: ReadonlySet<string> | '*' = permissions
       ? (tablePerms?.read.allowedFields ?? EMPTY_FIELD_SET)
@@ -234,6 +249,21 @@ export function generateOpenApiDocument(
       );
     }
 
+    if (isSystemSettings) {
+      const settingsPathItem = buildSystemSettingsPathItem(
+        rowSchemaName,
+        writeSchemaName,
+        {
+          canRead,
+          canUpdate,
+        },
+      );
+      if (Object.keys(settingsPathItem).length > 0) {
+        setSafeProperty(paths, table.routePath, settingsPathItem);
+      }
+      continue;
+    }
+
     const collectionPathItem = buildCollectionPathItem(
       table,
       rowSchemaName,
@@ -241,6 +271,7 @@ export function generateOpenApiDocument(
       {
         canRead,
         canCreate: disallowDirectCreate ? false : canCreate,
+        canFilterUpdate: isSystemTables ? canUpdate : false,
         canDelete,
       },
     );
@@ -361,7 +392,10 @@ function buildTableRowSchema(
 
   if (canRead) {
     for (const [colName, colSchema] of table.columns.entries()) {
-      if (isWriteOnlyColumn(table.name, colName)) {
+      if (
+        isWriteOnlyColumn(table.name, colName) ||
+        (table.name === 'system_settings' && colName === 'id')
+      ) {
         continue;
       }
       if (allowedFields !== '*' && !allowedFields.has(colName)) {
@@ -400,6 +434,15 @@ function buildTableWriteInputSchema(
       table.name === 'system_api_tokens' &&
       IMMUTABLE_SYSTEM_API_TOKEN_COLUMNS.has(colName)
     ) {
+      continue;
+    }
+    if (
+      table.name === 'system_settings' &&
+      IMMUTABLE_SYSTEM_SETTINGS_COLUMNS.has(colName)
+    ) {
+      continue;
+    }
+    if (table.name === 'system_tables' && IMMUTABLE_SYSTEM_TABLE_COLUMNS.has(colName)) {
       continue;
     }
     if (allowedFields !== '*' && !allowedFields.has(colName)) {
@@ -442,7 +485,10 @@ function buildTableWriteInputSchema(
 
     const targetPerms = permissions?.tables.get(targetTable.name);
     const isTargetSpecialCreate =
-      targetTable.name === 'system_files' || targetTable.name === 'system_api_tokens';
+      targetTable.name === 'system_files' ||
+      targetTable.name === 'system_api_tokens' ||
+      targetTable.name === 'system_settings' ||
+      targetTable.name === 'system_tables';
     const targetCanCreate =
       !isTargetSpecialCreate && targetPerms?.create.allowed === true;
 
@@ -684,7 +730,68 @@ function inferArrayItemsSchema(column: ColumnSchema): Record<string, unknown> {
 interface CollectionOperationFlags {
   canRead: boolean;
   canCreate: boolean;
+  canFilterUpdate?: boolean;
   canDelete: boolean;
+}
+
+function buildSystemSettingsPathItem(
+  rowSchemaName: string,
+  writeSchemaName: string,
+  ops: { canRead: boolean; canUpdate: boolean },
+): Record<string, unknown> {
+  const rowRef = { $ref: `#/components/schemas/${rowSchemaName}` };
+  const singleDataResponse = (description: string) => ({
+    description,
+    content: {
+      'application/json': {
+        schema: {
+          type: 'object',
+          required: ['data'],
+          properties: {
+            data: rowRef,
+          },
+        },
+      },
+    },
+  });
+
+  const pathItem: Record<string, unknown> = {};
+
+  if (ops.canRead) {
+    pathItem.get = {
+      tags: ['System Tables'],
+      summary: 'Get global platform settings (WebSockets toggle)',
+      responses: {
+        '200': singleDataResponse('Global platform settings'),
+        '404': errorResponseRef('Settings not found or access denied'),
+      },
+    };
+  }
+
+  if (ops.canUpdate) {
+    pathItem.patch = {
+      tags: ['System Tables'],
+      summary: 'Update global platform settings (WebSockets toggle)',
+      requestBody: {
+        required: true,
+        content: {
+          'application/json': {
+            schema: {
+              $ref: `#/components/schemas/${writeSchemaName}`,
+            },
+          },
+        },
+      },
+      responses: {
+        '200': singleDataResponse('Updated global platform settings'),
+        '400': errorResponseRef('Unknown field or empty update payload'),
+        '404': errorResponseRef('Settings not found or access denied'),
+        '422': errorResponseRef('Validation or policy check failure'),
+      },
+    };
+  }
+
+  return pathItem;
 }
 
 function buildCollectionPathItem(
@@ -761,6 +868,54 @@ function buildCollectionPathItem(
         '400': errorResponseRef('Unknown field or malformed payload'),
         '404': errorResponseRef('Table not found or access denied'),
         '409': errorResponseRef('Unique constraint conflict'),
+        '422': errorResponseRef('Validation or policy check failure'),
+      },
+    };
+  }
+
+  if (ops.canFilterUpdate) {
+    pathItem.patch = {
+      tags: [tag],
+      summary: `Update ${table.name} records matching filter`,
+      parameters: [
+        {
+          name: 'filter',
+          in: 'query',
+          required: true,
+          description: 'Non-empty JSON-encoded filter selecting rows to update',
+          schema: { type: 'string' },
+        },
+      ],
+      requestBody: {
+        required: true,
+        content: {
+          'application/json': {
+            schema: {
+              $ref: `#/components/schemas/${writeSchemaName}`,
+            },
+          },
+        },
+      },
+      responses: {
+        '200': {
+          description: `Updated ${table.name} records`,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                required: ['data'],
+                properties: {
+                  data: {
+                    type: 'array',
+                    items: rowRef,
+                  },
+                },
+              },
+            },
+          },
+        },
+        '400': errorResponseRef('Missing or invalid filter or update payload'),
+        '404': errorResponseRef('Table not found or access denied'),
         '422': errorResponseRef('Validation or policy check failure'),
       },
     };

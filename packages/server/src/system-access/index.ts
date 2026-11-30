@@ -1,13 +1,19 @@
 export {
   bootstrapSystemTables,
+  isSystemTablesSyncedTableName,
+  loadWebsocketsSystemState,
+  syncSystemTables,
   SYSTEM_TABLE_NAMES,
   type PolicyRuleDefinition,
   type SystemApiTokenRow,
   type SystemFileRow,
   type SystemPolicyRow,
   type SystemRoleRow,
+  type SystemSettingsRow,
   type SystemTableName,
+  type SystemTableRow,
   type SystemUserRow,
+  type WebsocketsSystemState,
 } from './system-tables.js';
 
 export { hashPassword, verifyPassword } from './password-hash.js';

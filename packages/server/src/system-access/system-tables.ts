@@ -1,4 +1,5 @@
 import { sql } from 'kysely';
+import { INTERNAL_SYSTEM_TABLES } from '../access/access-gate.js';
 import type { ServerConfig } from '../config/server-config.js';
 import type { DatabaseClient } from '../db/database-types.js';
 import { hashPassword } from './password-hash.js';
@@ -15,9 +16,21 @@ export const SYSTEM_TABLE_NAMES = [
   'system_relations',
   'system_files',
   'system_api_tokens',
+  'system_settings',
+  'system_tables',
 ] as const;
 
 export type SystemTableName = (typeof SYSTEM_TABLE_NAMES)[number];
+
+const NON_SYNCED_SYSTEM_TABLE_NAMES: ReadonlySet<string> = new Set([
+  'system_settings',
+  'system_tables',
+]);
+
+export function isSystemTablesSyncedTableName(tableName: string): boolean {
+  const lower = tableName.toLowerCase();
+  return !INTERNAL_SYSTEM_TABLES.has(lower) && !NON_SYNCED_SYSTEM_TABLE_NAMES.has(lower);
+}
 
 export interface SystemUserRow {
   id: string;
@@ -77,6 +90,22 @@ export interface SystemApiTokenRow {
   expires_at: string | null;
   last_used_at: string | null;
   created_at: string;
+}
+
+export interface SystemSettingsRow {
+  id: boolean;
+  websockets_enabled: boolean;
+}
+
+export interface SystemTableRow {
+  id: string;
+  name: string;
+  websockets_enabled: boolean;
+}
+
+export interface WebsocketsSystemState {
+  globalWebsocketsEnabled: boolean;
+  tableWebsocketsEnabled: Map<string, boolean>;
 }
 
 export async function bootstrapSystemTables(
@@ -271,6 +300,27 @@ export async function bootstrapSystemTables(
       CREATE INDEX IF NOT EXISTS ${sql.id('idx_system_api_tokens_user_id')}
       ON ${sql.id(schema, 'system_api_tokens')} (user_id)
     `.execute(trx);
+
+    await sql`
+      CREATE TABLE IF NOT EXISTS ${sql.id(schema, 'system_settings')} (
+        id boolean PRIMARY KEY DEFAULT true CHECK (id = true),
+        websockets_enabled boolean NOT NULL DEFAULT true
+      )
+    `.execute(trx);
+
+    await sql`
+      INSERT INTO ${sql.id(schema, 'system_settings')} (id, websockets_enabled)
+      VALUES (true, true)
+      ON CONFLICT (id) DO NOTHING
+    `.execute(trx);
+
+    await sql`
+      CREATE TABLE IF NOT EXISTS ${sql.id(schema, 'system_tables')} (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        name text NOT NULL UNIQUE,
+        websockets_enabled boolean NOT NULL DEFAULT false
+      )
+    `.execute(trx);
   });
 
   const rawAdminEmail = config.adminEmail?.trim();
@@ -321,4 +371,97 @@ export async function bootstrapSystemTables(
       });
     }
   }
+}
+
+export async function syncSystemTables(
+  dbClient: DatabaseClient,
+  schemaName = 'public',
+): Promise<void> {
+  await dbClient.withTimeout(async (trx) => {
+    const tablesRes = await sql<{ table_name: string }>`
+      SELECT c.relname AS table_name
+      FROM pg_catalog.pg_class c
+      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = ${schemaName}
+        AND c.relkind IN ('r', 'p')
+      ORDER BY c.relname ASC
+    `.execute(trx);
+
+    const existingTableNames = new Set(tablesRes.rows.map((r) => r.table_name));
+    if (!existingTableNames.has('system_tables')) {
+      return;
+    }
+
+    const eligibleNames = tablesRes.rows
+      .map((r) => r.table_name)
+      .filter((name) => isSystemTablesSyncedTableName(name));
+
+    if (eligibleNames.length === 0) {
+      await sql`
+        DELETE FROM ${sql.id(schemaName, 'system_tables')}
+      `.execute(trx);
+      return;
+    }
+
+    await sql`
+      DELETE FROM ${sql.id(schemaName, 'system_tables')}
+      WHERE name NOT IN (${sql.join(
+        eligibleNames.map((name) => sql`${name}`),
+        sql`, `,
+      )})
+    `.execute(trx);
+
+    const insertTuples = eligibleNames.map((name) => sql`(${name}, false)`);
+    await sql`
+      INSERT INTO ${sql.id(schemaName, 'system_tables')} (name, websockets_enabled)
+      VALUES ${sql.join(insertTuples, sql`, `)}
+      ON CONFLICT (name) DO NOTHING
+    `.execute(trx);
+  });
+}
+
+export async function loadWebsocketsSystemState(
+  dbClient: DatabaseClient,
+  schemaName = 'public',
+): Promise<WebsocketsSystemState> {
+  return dbClient.withTimeout(async (trx) => {
+    const tablesCheck = await sql<{ table_name: string }>`
+      SELECT c.relname AS table_name
+      FROM pg_catalog.pg_class c
+      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = ${schemaName}
+        AND c.relkind IN ('r', 'p')
+        AND c.relname IN ('system_settings', 'system_tables')
+    `.execute(trx);
+
+    const present = new Set(tablesCheck.rows.map((r) => r.table_name));
+    let globalWebsocketsEnabled = true;
+
+    if (present.has('system_settings')) {
+      const settingsRes = await sql<{ websockets_enabled: boolean }>`
+        SELECT websockets_enabled
+        FROM ${sql.id(schemaName, 'system_settings')}
+        WHERE id = true
+        LIMIT 1
+      `.execute(trx);
+      globalWebsocketsEnabled = settingsRes.rows[0]?.websockets_enabled ?? true;
+    }
+
+    const tableWebsocketsEnabled = new Map<string, boolean>();
+    if (present.has('system_tables')) {
+      const rowsRes = await sql<{ name: string; websockets_enabled: boolean }>`
+        SELECT name, websockets_enabled
+        FROM ${sql.id(schemaName, 'system_tables')}
+        ORDER BY name ASC
+      `.execute(trx);
+      for (const row of rowsRes.rows) {
+        tableWebsocketsEnabled.set(row.name, row.websockets_enabled);
+      }
+    }
+
+    return {
+      globalWebsocketsEnabled,
+      tableWebsocketsEnabled,
+    };
+  });
 }

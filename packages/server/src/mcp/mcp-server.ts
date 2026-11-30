@@ -37,6 +37,8 @@ import {
   executeSingleWrite,
   IMMUTABLE_SYSTEM_API_TOKEN_COLUMNS,
   IMMUTABLE_SYSTEM_FILE_COLUMNS,
+  IMMUTABLE_SYSTEM_SETTINGS_COLUMNS,
+  IMMUTABLE_SYSTEM_TABLE_COLUMNS,
   type BatchOperationInput,
   type WriteContext,
 } from '../write-engine/index.js';
@@ -161,7 +163,14 @@ export function createMcpServer(deps: McpServerDependencies): McpServer {
         const disallowDirectCreate =
           table.isView ||
           table.name === 'system_files' ||
-          table.name === 'system_api_tokens';
+          table.name === 'system_api_tokens' ||
+          table.name === 'system_settings' ||
+          table.name === 'system_tables';
+
+        const disallowDirectDelete =
+          table.isView ||
+          table.name === 'system_settings' ||
+          table.name === 'system_tables';
 
         const createDecision: AccessDecision | undefined = disallowDirectCreate
           ? undefined
@@ -181,7 +190,7 @@ export function createMcpServer(deps: McpServerDependencies): McpServer {
               executor,
             );
 
-        const deleteDecision: AccessDecision | undefined = table.isView
+        const deleteDecision: AccessDecision | undefined = disallowDirectDelete
           ? undefined
           : await deps.accessGate.authorizeTableAction(
               actor,
@@ -223,7 +232,10 @@ export function createMcpServer(deps: McpServerDependencies): McpServer {
         const writableColumnNames = new Set<string>();
 
         for (const col of table.columns.values()) {
-          if (isWriteOnlyColumn(table.name, col.name)) {
+          if (
+            isWriteOnlyColumn(table.name, col.name) ||
+            (table.name === 'system_settings' && col.name === 'id')
+          ) {
             continue;
           }
 
@@ -262,7 +274,11 @@ export function createMcpServer(deps: McpServerDependencies): McpServer {
             (table.name === 'system_files' &&
               IMMUTABLE_SYSTEM_FILE_COLUMNS.has(col.name)) ||
             (table.name === 'system_api_tokens' &&
-              IMMUTABLE_SYSTEM_API_TOKEN_COLUMNS.has(col.name));
+              IMMUTABLE_SYSTEM_API_TOKEN_COLUMNS.has(col.name)) ||
+            (table.name === 'system_settings' &&
+              IMMUTABLE_SYSTEM_SETTINGS_COLUMNS.has(col.name)) ||
+            (table.name === 'system_tables' &&
+              IMMUTABLE_SYSTEM_TABLE_COLUMNS.has(col.name));
 
           const updatableField =
             canUpdate &&
@@ -574,6 +590,20 @@ export function createMcpServer(deps: McpServerDependencies): McpServer {
               { table: 'system_api_tokens' },
             );
           }
+          if (table.name === 'system_settings') {
+            throw new AppError(
+              'BAD_REQUEST',
+              'system_settings singleton row is server-managed; use PATCH /system/settings',
+              { table: 'system_settings' },
+            );
+          }
+          if (table.name === 'system_tables') {
+            throw new AppError(
+              'BAD_REQUEST',
+              'system_tables rows are managed automatically through schema changes',
+              { table: 'system_tables' },
+            );
+          }
           throw new AppError(
             'BAD_REQUEST',
             'Nested delete operations via MCP require confirmDelete: true',
@@ -664,6 +694,20 @@ export function createMcpServer(deps: McpServerDependencies): McpServer {
         if (table.isView) {
           throw new AppError('READ_ONLY_VIEW', `View "${table.name}" is read-only`);
         }
+        if (table.name === 'system_settings') {
+          throw new AppError(
+            'BAD_REQUEST',
+            'system_settings singleton row is server-managed; use PATCH /system/settings',
+            { table: 'system_settings' },
+          );
+        }
+        if (table.name === 'system_tables') {
+          throw new AppError(
+            'BAD_REQUEST',
+            'system_tables rows are managed automatically through schema changes',
+            { table: 'system_tables' },
+          );
+        }
 
         if (confirmDelete !== true) {
           throw new AppError(
@@ -705,6 +749,20 @@ export function createMcpServer(deps: McpServerDependencies): McpServer {
         }
         if (table.isView) {
           throw new AppError('READ_ONLY_VIEW', `View "${table.name}" is read-only`);
+        }
+        if (table.name === 'system_settings') {
+          throw new AppError(
+            'BAD_REQUEST',
+            'system_settings singleton row is server-managed; use PATCH /system/settings',
+            { table: 'system_settings' },
+          );
+        }
+        if (table.name === 'system_tables') {
+          throw new AppError(
+            'BAD_REQUEST',
+            'system_tables rows are managed automatically through schema changes',
+            { table: 'system_tables' },
+          );
         }
 
         if (
@@ -2349,6 +2407,9 @@ function requireRecordIdArg(args: Record<string, unknown>, key: string): string 
     return val;
   }
   if (typeof val === 'number' && Number.isFinite(val)) {
+    return String(val);
+  }
+  if (typeof val === 'boolean') {
     return String(val);
   }
   throw new AppError(

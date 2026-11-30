@@ -471,7 +471,7 @@ export async function executeListQuery(
   );
 
   const userSort = parseSortInput(params.sort);
-  validateSortFields(userSort, params.table, rootDecision);
+  validateSortFields(userSort, params.table, rootDecision, true);
   const effectiveSort = normalizeSortWithTiebreaker(userSort, params.table.primaryKey);
 
   if (includeCursor) {
@@ -1411,7 +1411,10 @@ async function resolveSelectionNode(
   // Expand wildcard first if requested, preserving schema column order
   if (rawTree.includeWildcard) {
     for (const col of table.columns.values()) {
-      if (isWriteOnlyColumn(table.name, col.name)) {
+      if (
+        isWriteOnlyColumn(table.name, col.name) ||
+        (table.name === 'system_settings' && col.name === 'id')
+      ) {
         continue;
       }
       if (decision.allowedFields === '*' || decision.allowedFields.has(col.name)) {
@@ -1477,6 +1480,7 @@ async function resolveSelectionNode(
     if (col) {
       if (
         isWriteOnlyColumn(table.name, col.name) ||
+        (table.name === 'system_settings' && col.name === 'id') ||
         (decision.allowedFields !== '*' && !decision.allowedFields.has(col.name))
       ) {
         throw new AppError(
@@ -1656,7 +1660,10 @@ function tableHasAnyReadableColumn(
     return false;
   }
   for (const col of table.columns.values()) {
-    if (isWriteOnlyColumn(table.name, col.name)) {
+    if (
+      isWriteOnlyColumn(table.name, col.name) ||
+      (table.name === 'system_settings' && col.name === 'id')
+    ) {
       continue;
     }
     if (decision.allowedFields === '*' || decision.allowedFields.has(col.name)) {
@@ -2776,12 +2783,14 @@ function validateSortFields(
   sort: readonly SortSpec[],
   table: TableSchema,
   decision: AccessDecision,
+  isUserSort = false,
 ): void {
   for (const spec of sort) {
     const col = table.columns.get(spec.field);
     if (
       !col ||
       isWriteOnlyColumn(table.name, col.name) ||
+      (isUserSort && table.name === 'system_settings' && col.name === 'id') ||
       (decision.allowedFields !== '*' && !decision.allowedFields.has(col.name))
     ) {
       throw new AppError(

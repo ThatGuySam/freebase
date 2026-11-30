@@ -182,6 +182,31 @@ export async function introspectSchema(
         ).rows
       : [];
 
+    const hasSystemTablesTable = tablesRes.rows.some(
+      (r) => r.table_name === 'system_tables' && (r.relkind === 'r' || r.relkind === 'p'),
+    );
+    const systemTablesColNames = new Set(
+      columnsRes.rows
+        .filter((c) => c.table_name === 'system_tables')
+        .map((c) => c.column_name),
+    );
+    const canQuerySystemTables =
+      hasSystemTablesTable &&
+      systemTablesColNames.has('name') &&
+      systemTablesColNames.has('websockets_enabled');
+
+    const systemTablesRows: RawSystemTableRow[] = canQuerySystemTables
+      ? (
+          await sql<RawSystemTableRow>`
+            SELECT
+              name,
+              websockets_enabled
+            FROM ${sql.id(schemaName, 'system_tables')}
+            ORDER BY name ASC
+          `.execute(trx)
+        ).rows
+      : [];
+
     return {
       tables: tablesRes.rows,
       columns: columnsRes.rows,
@@ -189,6 +214,7 @@ export async function introspectSchema(
       constraints: constraintsRes.rows,
       indexes: indexesRes.rows,
       systemRelations: systemRelationsRows,
+      systemTables: systemTablesRows,
     };
   });
 
@@ -268,6 +294,10 @@ export async function introspectSchema(
 
   const mutableTables = new Map<string, MutableTableEntry>();
   const warnings: SchemaWarning[] = [];
+  const websocketsEnabledByTable = new Map<string, boolean>();
+  for (const stRow of catalog.systemTables) {
+    websocketsEnabledByTable.set(stRow.name, stRow.websockets_enabled);
+  }
 
   for (const row of catalog.tables) {
     const name = row.table_name;
@@ -287,6 +317,7 @@ export async function introspectSchema(
       isSystem,
       isView,
       isInternal,
+      websocketsEnabled: websocketsEnabledByTable.get(name) ?? false,
       primaryKey: pkMap.get(name) ?? [],
       columns,
       foreignKeys: [],
@@ -799,4 +830,9 @@ interface RawSystemRelationRow {
   type_column: string;
   key_column: string;
   allowed_tables: string[];
+}
+
+interface RawSystemTableRow {
+  name: string;
+  websockets_enabled: boolean;
 }

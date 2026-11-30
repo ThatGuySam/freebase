@@ -89,6 +89,13 @@ export const IMMUTABLE_SYSTEM_API_TOKEN_COLUMNS: ReadonlySet<string> = new Set([
   'created_at',
 ]);
 
+export const IMMUTABLE_SYSTEM_SETTINGS_COLUMNS: ReadonlySet<string> = new Set(['id']);
+
+export const IMMUTABLE_SYSTEM_TABLE_COLUMNS: ReadonlySet<string> = new Set([
+  'id',
+  'name',
+]);
+
 export interface WriteContext {
   schemaRegistry: SchemaRegistry;
   accessGate: AccessGate;
@@ -136,6 +143,27 @@ export interface FilterDeleteOptions {
 export interface FilterDeleteResult {
   records: Array<Record<string, unknown>>;
   deletedCount: number;
+}
+
+export interface FilterUpdateParams {
+  table: string;
+  filter: unknown;
+  data: unknown;
+}
+
+export interface FilterUpdateOutcome {
+  records: Array<Record<string, unknown>>;
+  updatedCount: number;
+  events: WriteLifecycleEvent[];
+}
+
+export interface FilterUpdateOptions {
+  plugins?: readonly ServerPlugin[];
+}
+
+export interface FilterUpdateResult {
+  records: Array<Record<string, unknown>>;
+  updatedCount: number;
 }
 
 interface InternalWriteOutcome {
@@ -244,6 +272,28 @@ async function executeWriteStepCore(
     throw new AppError('BAD_REQUEST', 'Use POST /system/api-tokens to mint API tokens', {
       table: 'system_api_tokens',
     });
+  }
+
+  if (
+    tableSchema.name === 'system_settings' &&
+    (op.action === 'create' || op.action === 'delete')
+  ) {
+    throw new AppError(
+      'BAD_REQUEST',
+      'system_settings singleton row is server-managed; use PATCH /system/settings',
+      { table: 'system_settings' },
+    );
+  }
+
+  if (
+    tableSchema.name === 'system_tables' &&
+    (op.action === 'create' || op.action === 'delete')
+  ) {
+    throw new AppError(
+      'BAD_REQUEST',
+      'system_tables rows are managed automatically through schema changes',
+      { table: 'system_tables' },
+    );
   }
 
   const tableIdent = sql.id(tableSchema.schemaName, tableSchema.name);
@@ -1204,6 +1254,22 @@ export async function executeFilterDeleteInTransaction(
     throw new AppError('READ_ONLY_VIEW', `View "${tableSchema.name}" is read-only`);
   }
 
+  if (tableSchema.name === 'system_settings') {
+    throw new AppError(
+      'BAD_REQUEST',
+      'system_settings singleton row is server-managed; use PATCH /system/settings',
+      { table: 'system_settings' },
+    );
+  }
+
+  if (tableSchema.name === 'system_tables') {
+    throw new AppError(
+      'BAD_REQUEST',
+      'system_tables rows are managed automatically through schema changes',
+      { table: 'system_tables' },
+    );
+  }
+
   if (
     params.filter === undefined ||
     params.filter === null ||
@@ -1312,6 +1378,335 @@ export async function executeFilterDelete(
   return {
     records: outcome.records,
     deletedCount: outcome.deletedCount,
+  };
+}
+
+/**
+ * Executes a filter-based multi-row update inside an existing Kysely transaction.
+ */
+export async function executeFilterUpdateInTransaction(
+  trx: Transaction<DynamicDatabase>,
+  params: FilterUpdateParams,
+  ctx: WriteContext,
+): Promise<FilterUpdateOutcome> {
+  if (typeof params.table !== 'string' || params.table.trim().length === 0) {
+    throw new AppError('BAD_REQUEST', 'Table name is required');
+  }
+
+  const tableSchema = ctx.schemaRegistry.tables.get(params.table);
+  if (
+    !tableSchema ||
+    tableSchema.isInternal ||
+    INTERNAL_SYSTEM_TABLES.has(tableSchema.name)
+  ) {
+    throw new AppError('NOT_FOUND');
+  }
+
+  const decision = await ctx.accessGate.authorizeTableAction(
+    ctx.actor,
+    tableSchema.name,
+    'update',
+    trx,
+  );
+  if (!decision.allowed) {
+    throw new AppError('NOT_FOUND');
+  }
+
+  if (tableSchema.isView) {
+    throw new AppError('READ_ONLY_VIEW', `View "${tableSchema.name}" is read-only`);
+  }
+
+  if (
+    params.filter === undefined ||
+    params.filter === null ||
+    (typeof params.filter === 'string' && params.filter.trim() === '')
+  ) {
+    throw new AppError(
+      'BAD_REQUEST',
+      'Filter update requires a non-empty "filter" expression',
+    );
+  }
+
+  const maxDepth = ctx.maxNestingDepth ?? DEFAULT_MAX_NESTING_DEPTH;
+
+  let parsedAst: FilterNode | null;
+  try {
+    parsedAst = parseFilterInput(params.filter, { maxDepth });
+  } catch (err) {
+    if (err instanceof FilterParseError) {
+      if (err.message.includes('exceeds maximum')) {
+        throw new AppError('LIMIT_EXCEEDED', err.message, { path: err.path });
+      }
+      throw new AppError('INVALID_FILTER', err.message, { path: err.path });
+    }
+    throw err;
+  }
+
+  if (parsedAst === null) {
+    throw new AppError(
+      'BAD_REQUEST',
+      'Filter update requires a non-empty "filter" expression',
+    );
+  }
+
+  const { preparedData, permissionKeys } = await validateAndPrepareWriteData(
+    params.data,
+    tableSchema,
+    decision.allowedFields,
+    'update',
+    false,
+    ctx.schemaRegistry,
+    ctx.actor.isAdmin,
+  );
+
+  const clientWhereSql = await compileClientDeleteFilter(
+    parsedAst,
+    tableSchema,
+    ctx,
+    trx,
+    maxDepth,
+  );
+
+  const scopedFilters = resolveRuleScopedWriteFilters(
+    'update',
+    permissionKeys,
+    decision,
+    tableSchema.name,
+    ctx.actor.isAdmin,
+  );
+
+  const wherePredicates: Expression<SqlBool>[] = [sql<SqlBool>`(${clientWhereSql})`];
+  if (tableSchema.name === 'system_users' && !ctx.actor.isAdmin) {
+    wherePredicates.push(sql<SqlBool>`${sql.id('t', 'is_admin')} = false`);
+  }
+  if (scopedFilters.rowFilter !== null) {
+    const rowExpr = await compilePolicyFilter(
+      scopedFilters.rowFilter,
+      tableSchema,
+      ctx,
+      trx,
+      maxDepth,
+    );
+    wherePredicates.push(sql<SqlBool>`(${rowExpr})`);
+  }
+
+  const tableIdent = sql.id(tableSchema.schemaName, tableSchema.name);
+  const rules = !ctx.actor.isAdmin && decision.rules ? decision.rules : null;
+
+  const lockSelectCols: RawBuilder<unknown>[] = [
+    sql`ctid::text AS ${sql.id(CTID_COLUMN_ALIAS)}`,
+  ];
+  if (rules && rules.length > 0) {
+    for (let i = 0; i < rules.length; i += 1) {
+      const rule = rules[i];
+      if (!rule || rule.rowFilter === null) {
+        lockSelectCols.push(sql`true AS ${sql.id(`__r${i}`)}`);
+      } else {
+        const ruleRowExpr = await compilePolicyFilter(
+          rule.rowFilter,
+          tableSchema,
+          ctx,
+          trx,
+          maxDepth,
+        );
+        lockSelectCols.push(
+          sql`(CASE WHEN (${ruleRowExpr}) THEN true ELSE false END) AS ${sql.id(`__r${i}`)}`,
+        );
+      }
+    }
+  }
+
+  const deterministicOrderSql =
+    tableSchema.name === 'system_tables' && tableSchema.columns.has('name')
+      ? sql` ORDER BY ${sql.id('t', 'name')} ASC`
+      : tableSchema.primaryKey.length > 0
+        ? sql` ORDER BY ${sql.join(
+            tableSchema.primaryKey.map((pk) => sql`${sql.id('t', pk)} ASC`),
+            sql`, `,
+          )}`
+        : sql``;
+
+  const lockRes = await sql<Record<string, unknown>>`
+    SELECT ${sql.join(lockSelectCols, sql`, `)}
+    FROM ${tableIdent} AS ${sql.id('t')}
+    WHERE ${sql.join(wherePredicates, sql` AND `)}${deterministicOrderSql}
+    FOR UPDATE
+  `.execute(trx);
+
+  if (lockRes.rows.length === 0) {
+    return {
+      records: [],
+      updatedCount: 0,
+      events: [],
+    };
+  }
+
+  const targetCtids: string[] = [];
+  const perRowCheckFilters: Array<FilterNode | null> = [];
+
+  for (const lockRow of lockRes.rows) {
+    const rawCtid = lockRow[CTID_COLUMN_ALIAS];
+    if (typeof rawCtid !== 'string' || rawCtid.length === 0) {
+      continue;
+    }
+
+    if (rules && rules.length > 0) {
+      const matchedRules = rules.filter(
+        (rule, idx) => rule.rowFilter === null || lockRow[`__r${idx}`] === true,
+      );
+      if (matchedRules.length === 0) {
+        continue;
+      }
+
+      const perKeyCheckFilters: FilterNode[] = [];
+      let allKeysPermittedOnRow = true;
+
+      for (const key of permissionKeys) {
+        const matchedRulesForKey = matchedRules.filter((r) =>
+          isFieldAllowedInSet(r.fields, tableSchema.name, key),
+        );
+        if (matchedRulesForKey.length === 0) {
+          allKeysPermittedOnRow = false;
+          break;
+        }
+        if (!matchedRulesForKey.some((r) => r.checkFilter === null)) {
+          const combinedKeyCheck = combineFiltersWithOr(
+            matchedRulesForKey.map((r) => r.checkFilter),
+          );
+          if (combinedKeyCheck) {
+            perKeyCheckFilters.push(combinedKeyCheck);
+          }
+        }
+      }
+
+      if (!allKeysPermittedOnRow) {
+        continue;
+      }
+
+      const rowCheckFilter = combineFiltersWithAnd(perKeyCheckFilters);
+      targetCtids.push(rawCtid);
+      perRowCheckFilters.push(rowCheckFilter);
+    } else {
+      targetCtids.push(rawCtid);
+      perRowCheckFilters.push(scopedFilters.checkFilter);
+    }
+  }
+
+  if (targetCtids.length === 0) {
+    return {
+      records: [],
+      updatedCount: 0,
+      events: [],
+    };
+  }
+
+  const setAssignments = Object.entries(preparedData).map(
+    ([col, val]) => sql`${sql.id(col)} = ${val}`,
+  );
+
+  const records: Array<Record<string, unknown>> = [];
+  const events: WriteLifecycleEvent[] = [];
+  const eventColumns = getNonWriteOnlyColumns(tableSchema);
+
+  for (let idx = 0; idx < targetCtids.length; idx += 1) {
+    const targetCtid = targetCtids[idx];
+    if (!targetCtid) {
+      continue;
+    }
+
+    const updateRes = await sql<Record<string, unknown>>`
+      UPDATE ${tableIdent} AS ${sql.id('t')}
+      SET ${sql.join(setAssignments, sql`, `)}
+      WHERE ${sql.id('t', 'ctid')} = ${targetCtid}::tid
+      RETURNING ctid::text AS ${sql.id(CTID_COLUMN_ALIAS)}, *
+    `.execute(trx);
+
+    const updatedRow = updateRes.rows[0];
+    if (!updatedRow) {
+      continue;
+    }
+
+    const extracted = extractCtidAndCleanRow(updatedRow);
+    const checkFilter = perRowCheckFilters[idx] ?? null;
+    if (checkFilter !== null) {
+      await verifyAfterSaveCheckFilter(
+        trx,
+        tableSchema,
+        extracted.ctid,
+        checkFilter,
+        ctx,
+        maxDepth,
+      );
+    }
+
+    const sanitizedRow = normalizeReturnedRow(extracted.cleanedRow, eventColumns);
+    const projection = await projectSavedRowWithVisibility(
+      trx,
+      tableSchema,
+      extracted.cleanedRow,
+      extracted.ctid,
+      ctx,
+      maxDepth,
+    );
+
+    records.push(projection.record);
+    events.push({
+      table: tableSchema.name,
+      action: 'update',
+      record: sanitizedRow,
+      actor: ctx.actor,
+    });
+  }
+
+  return {
+    records,
+    updatedCount: events.length,
+    events,
+  };
+}
+
+/**
+ * Runs a filter-based multi-row update inside a timeout-bounded transaction, maps database errors,
+ * and triggers `onAfterWrite` plugin hooks once the transaction commits.
+ */
+export async function executeFilterUpdate(
+  dbClient: DatabaseClient,
+  params: FilterUpdateParams,
+  ctx: WriteContext,
+  options?: FilterUpdateOptions,
+): Promise<FilterUpdateResult> {
+  const plugins = options?.plugins ?? [];
+  let outcome: FilterUpdateOutcome;
+  try {
+    outcome = await dbClient.withTimeout((trx) =>
+      executeFilterUpdateInTransaction(trx, params, ctx),
+    );
+  } catch (err) {
+    throw mapDatabaseError(err);
+  }
+
+  if (outcome.events.length > 0) {
+    for (const plugin of plugins) {
+      if (plugin.onAfterWrite) {
+        try {
+          await plugin.onAfterWrite(outcome.events);
+        } catch (err) {
+          console.error(
+            JSON.stringify({
+              level: 'error',
+              event: 'plugin.after_write_failed',
+              plugin: plugin.name,
+              message: err instanceof Error ? err.message : 'Unknown plugin error',
+            }),
+          );
+        }
+      }
+    }
+  }
+
+  return {
+    records: outcome.records,
+    updatedCount: outcome.updatedCount,
   };
 }
 
@@ -1703,6 +2098,8 @@ async function validateAndPrepareWriteData(
   const isSystemUsers = tableSchema.name === 'system_users';
   const isSystemFiles = tableSchema.name === 'system_files';
   const isSystemApiTokens = tableSchema.name === 'system_api_tokens';
+  const isSystemSettings = tableSchema.name === 'system_settings';
+  const isSystemTables = tableSchema.name === 'system_tables';
   if (isSystemUsers) {
     const rawPassword = Object.prototype.hasOwnProperty.call(data, 'password')
       ? data.password
@@ -1896,6 +2293,40 @@ async function validateAndPrepareWriteData(
       }
     }
 
+    if (isSystemSettings && action === 'update') {
+      if (IMMUTABLE_SYSTEM_SETTINGS_COLUMNS.has(key)) {
+        throw new AppError(
+          'VALIDATION_ERROR',
+          `Column "${key}" on table "system_settings" is read-only and cannot be modified`,
+          { table: 'system_settings', field: key },
+        );
+      }
+      if (key === 'websockets_enabled' && typeof rawValue !== 'boolean') {
+        throw new AppError(
+          'VALIDATION_ERROR',
+          'Column "websockets_enabled" on table "system_settings" must be a boolean',
+          { table: 'system_settings', field: 'websockets_enabled' },
+        );
+      }
+    }
+
+    if (isSystemTables && action === 'update') {
+      if (IMMUTABLE_SYSTEM_TABLE_COLUMNS.has(key)) {
+        throw new AppError(
+          'VALIDATION_ERROR',
+          `Column "${key}" on table "system_tables" is read-only and cannot be modified`,
+          { table: 'system_tables', field: key },
+        );
+      }
+      if (key === 'websockets_enabled' && typeof rawValue !== 'boolean') {
+        throw new AppError(
+          'VALIDATION_ERROR',
+          'Column "websockets_enabled" on table "system_tables" must be a boolean',
+          { table: 'system_tables', field: 'websockets_enabled' },
+        );
+      }
+    }
+
     setSafeProperty(
       preparedData,
       key,
@@ -2007,6 +2438,9 @@ async function verifyAfterSaveCheckFilter(
 
 function isRedactedOutputColumn(tableName: string, columnName: string): boolean {
   if (isWriteOnlyColumn(tableName, columnName)) {
+    return true;
+  }
+  if (tableName === 'system_settings' && columnName === 'id') {
     return true;
   }
   return tableName === 'system_users' && columnName === 'password';

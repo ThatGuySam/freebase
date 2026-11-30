@@ -12,6 +12,8 @@ export {
 } from './cursor.js';
 
 export {
+  buildRuleMaskedColumnSql,
+  columnRequiresRuleMasking,
   compileFilterToSql,
   escapeLikePattern,
   type ExtendedCompileFilterContext,

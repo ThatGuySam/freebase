@@ -423,7 +423,12 @@ async function compileComparisonNode(
     return toSafeExpression(sql<SqlBool>`false`);
   }
 
-  if (isWriteOnlyColumn(table.name, column.name)) {
+  if (
+    isWriteOnlyColumn(table.name, column.name) ||
+    (table.name === 'system_settings' &&
+      column.name === 'id' &&
+      context.enforceFieldVisibility)
+  ) {
     if (context.enforceFieldVisibility && !context.lenientPolymorphicFieldCheck) {
       throw new AppError(
         'UNKNOWN_FIELD',

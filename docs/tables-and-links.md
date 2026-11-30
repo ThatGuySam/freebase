@@ -84,7 +84,7 @@ curl -s -X POST http://localhost:3000/system/schema/tables \
   }'
 ```
 
-Rename a table (`PATCH /system/schema/tables/:table`) — moves its live route and updates matching rules in `system_policies` and `system_relations` automatically:
+Rename a table (`PATCH /system/schema/tables/:table`) — moves its live route and updates matching entries in `system_policies`, `system_relations`, and `system_tables` (preserving `id` and `websockets_enabled`) automatically:
 
 ```bash
 curl -s -X PATCH http://localhost:3000/system/schema/tables/posts \

@@ -142,3 +142,12 @@
 - [x] Build standalone stdio MCP package (`packages/mcp`) for local MCP clients (Cursor, Claude Desktop)
 - [x] Verify end-to-end on real Postgres: create `"ai"` user, assign roles & policies, mint token, and run scoped MCP calls
       Definition of Done: An MCP client can inspect schema and read/write permitted tables strictly within its AI user's policies, and revoking the token or suspending the AI user cuts off access right away.
+
+### WebSockets (Completed 2026-11-30)
+
+> goal: Push live row changes over WebSockets filtered by each user's read policies, with global and per-table controls in `system_settings` and `system_tables`.
+
+- [x] Write WebSockets spec (`docs/websockets.md`) covering `system_settings`, auto-synced `system_tables`, `ws://<host>/system/websockets` protocol, live policy filtering, and connection caps
+- [x] Add `system_settings` (`GET`/`PATCH /system/settings` with `websockets_enabled`, default `true`) and auto-synced `system_tables` (`GET`/`PATCH /system/tables?filter=...` and `PATCH /system/tables/:id` with `id`, `name`, `websockets_enabled`, default `false`) — blocking direct `POST`/`DELETE` and keeping `system_tables` synced on boot, Schema Builder edits, and `/system/schema/refresh`
+- [x] Build `ws://<host>/system/websockets` pub/sub server firing from committed writes, enforcing live `read` policies, column masking, instant cutoff on toggle-off/revocation, and connection/subscription limits (`WEBSOCKETS_MAX_CONNECTIONS`, `WEBSOCKETS_MAX_SUBSCRIPTIONS_PER_CONNECTION`, `WEBSOCKETS_HEARTBEAT_MS`)
+      Definition of Done: Admins can toggle WebSockets globally via `/system/settings` or for one/many/all tables via `/system/tables?filter=...`, and subscribed clients on `ws://<host>/system/websockets` receive live creates, updates, and deletes strictly within their policies — cutting off immediately when toggled off or revoked.

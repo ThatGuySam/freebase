@@ -39,6 +39,12 @@ Every running server instance exposes both a live, permission-scoped OpenAPI 3.1
 | System Tables  | `PATCH`  | `/system/files/{id}`                                    | Update a system_files record by ID                                                    |
 | System Tables  | `DELETE` | `/system/files/{id}`                                    | Delete a system_files record by ID                                                    |
 | File Storage   | `GET`    | `/system/files/{id}/content`                            | Download or stream file bytes (supports ETag & Range)                                 |
+| System Tables  | `GET`    | `/system/settings`                                      | Get global platform settings (WebSockets toggle)                                      |
+| System Tables  | `PATCH`  | `/system/settings`                                      | Update global platform settings (WebSockets toggle)                                   |
+| System Tables  | `GET`    | `/system/tables`                                        | List system_tables records                                                            |
+| System Tables  | `PATCH`  | `/system/tables`                                        | Update system_tables records matching filter                                          |
+| System Tables  | `GET`    | `/system/tables/{id}`                                   | Get a single system_tables record by ID                                               |
+| System Tables  | `PATCH`  | `/system/tables/{id}`                                   | Update a system_tables record by ID                                                   |
 | Platform       | `GET`    | `/system/health`                                        | Database and server health check                                                      |
 | Platform       | `GET`    | `/system/openapi.json`                                  | Live OpenAPI 3.1.0 specification                                                      |
 | Platform       | `GET`    | `/system/docs`                                          | Interactive API reference UI (self-hosted Scalar)                                     |
@@ -197,7 +203,7 @@ Runtime DDL endpoints under `/system/schema/*` execute inside serialized transac
 
 ## 4. Environment Variables
 
-All **43** configuration variables loaded by `loadServerConfig()` in `packages/server/src/config/server-config.ts` are listed below. Setting `NODE_ENV=production` activates strict startup checks rejecting missing, short (< 32 chars), or default placeholder secrets.
+All **46** configuration variables loaded by `loadServerConfig()` in `packages/server/src/config/server-config.ts` are listed below. Setting `NODE_ENV=production` activates strict startup checks rejecting missing, short (< 32 chars), or default placeholder secrets.
 
 ### HTTP Server
 
@@ -271,6 +277,14 @@ All **43** configuration variables loaded by `loadServerConfig()` in `packages/s
 | `S3_ACCESS_KEY_ID`       | `Unset`     | Required when STORAGE_DRIVER=s3                               | AWS Signature V4 access key ID used to sign S3 `PUT`, `GET`, and `DELETE` requests.                   |
 | `S3_SECRET_ACCESS_KEY`   | `Unset`     | Required when STORAGE_DRIVER=s3                               | AWS Signature V4 secret access key used to sign S3 `PUT`, `GET`, and `DELETE` requests.               |
 | `S3_FORCE_PATH_STYLE`    | `false`     | Optional                                                      | Forces `<endpoint>/<bucket>/<key>` path-style addressing instead of virtual-hosted bucket subdomains. |
+
+### WebSockets
+
+| Variable                                      | Default | Production Requirement | Description                                                                                                 |
+| --------------------------------------------- | ------- | ---------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `WEBSOCKETS_MAX_CONNECTIONS`                  | `1000`  | Optional               | Maximum concurrent open WebSocket connections on `/system/websockets` before rejecting upgrades with `503`. |
+| `WEBSOCKETS_MAX_SUBSCRIPTIONS_PER_CONNECTION` | `50`    | Optional               | Maximum active table subscriptions permitted on a single WebSocket connection (`LIMIT_EXCEEDED` when full). |
+| `WEBSOCKETS_HEARTBEAT_MS`                     | `30000` | Optional               | Interval in milliseconds between server WebSocket heartbeat pings; unresponsive peers are terminated.       |
 
 ---
 

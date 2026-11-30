@@ -204,6 +204,7 @@ const CONFIG_CATEGORY_ORDER: readonly ServerConfigCategory[] = [
   'Auth, JWT & Bootstrap',
   'Outbound Email',
   'File Storage',
+  'WebSockets',
 ];
 
 const HTTP_METHOD_ORDER = ['get', 'post', 'patch', 'put', 'delete'] as const;
@@ -322,17 +323,80 @@ function createSampleSchemaRegistry(): SchemaRegistry {
     relations: new Map(),
   };
 
+  const boolIdCol: ColumnSchema = {
+    name: 'id',
+    dataType: 'boolean',
+    udtName: 'bool',
+    jsonType: 'boolean',
+    isNullable: false,
+    hasDefault: true,
+    isPrimaryKey: true,
+    isEnum: false,
+    isLargeInteger: false,
+  };
+
+  const wsEnabledCol: ColumnSchema = {
+    name: 'websockets_enabled',
+    dataType: 'boolean',
+    udtName: 'bool',
+    jsonType: 'boolean',
+    isNullable: false,
+    hasDefault: true,
+    isPrimaryKey: false,
+    isEnum: false,
+    isLargeInteger: false,
+  };
+
+  const systemSettingsTable: TableSchema = {
+    name: 'system_settings',
+    schemaName: 'public',
+    routePath: '/system/settings',
+    routeSlug: 'settings',
+    isSystem: true,
+    isView: false,
+    isInternal: false,
+    primaryKey: ['id'],
+    columns: new Map([
+      ['id', boolIdCol],
+      ['websockets_enabled', wsEnabledCol],
+    ]),
+    foreignKeys: [],
+    relations: new Map(),
+  };
+
+  const systemTablesTable: TableSchema = {
+    name: 'system_tables',
+    schemaName: 'public',
+    routePath: '/system/tables',
+    routeSlug: 'tables',
+    isSystem: true,
+    isView: false,
+    isInternal: false,
+    primaryKey: ['id'],
+    columns: new Map([
+      ['id', fileIdCol],
+      ['name', tokenNameCol],
+      ['websockets_enabled', wsEnabledCol],
+    ]),
+    foreignKeys: [],
+    relations: new Map(),
+  };
+
   return {
     schemaName: 'public',
     tables: new Map([
       ['example_records', sampleTable],
       ['system_files', systemFilesTable],
       ['system_api_tokens', systemApiTokensTable],
+      ['system_settings', systemSettingsTable],
+      ['system_tables', systemTablesTable],
     ]),
     userRouteMap: new Map([['example_records', sampleTable]]),
     systemRouteMap: new Map([
       ['files', systemFilesTable],
       ['api_tokens', systemApiTokensTable],
+      ['settings', systemSettingsTable],
+      ['tables', systemTablesTable],
     ]),
     warnings: [],
     refreshedAt: '2026-01-01T00:00:00.000Z',

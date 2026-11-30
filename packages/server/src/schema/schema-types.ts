@@ -87,6 +87,7 @@ export interface TableSchema {
   isSystem: boolean;
   isView: boolean;
   isInternal: boolean; // true for system_sessions, system_jobs, system_password_resets, system_relations
+  websocketsEnabled?: boolean;
   primaryKey: string[];
   columns: ReadonlyMap<string, ColumnSchema>;
   foreignKeys: ForeignKeyMetadata[];

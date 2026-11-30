@@ -150,6 +150,7 @@ export interface ManagedTableMetadata {
   routePath: string;
   isSystem: boolean;
   isView: boolean;
+  websocketsEnabled: boolean;
   primaryKey: string[];
   columns: ManagedColumnMetadata[];
   foreignKeys: ManagedForeignKeyMetadata[];
@@ -784,6 +785,70 @@ async function syncSystemPoliciesForTableChange(
   }
 }
 
+function canUseSystemTablesTable(liveRegistry: SchemaRegistry): boolean {
+  const tbl = liveRegistry.tables.get('system_tables');
+  return Boolean(
+    tbl &&
+    !tbl.isView &&
+    tbl.columns.has('name') &&
+    tbl.columns.has('websockets_enabled'),
+  );
+}
+
+async function syncSystemTablesForTableCreate(
+  trx: Transaction<DynamicDatabase>,
+  schemaName: string,
+  liveRegistry: SchemaRegistry,
+  enableSystemTables: boolean,
+  tableName: string,
+): Promise<void> {
+  if (!enableSystemTables || !canUseSystemTablesTable(liveRegistry)) {
+    return;
+  }
+
+  await sql`
+    INSERT INTO ${sql.id(schemaName, 'system_tables')} (name, websockets_enabled)
+    VALUES (${tableName}, false)
+    ON CONFLICT (name) DO NOTHING
+  `.execute(trx);
+}
+
+async function syncSystemTablesForTableRename(
+  trx: Transaction<DynamicDatabase>,
+  schemaName: string,
+  liveRegistry: SchemaRegistry,
+  enableSystemTables: boolean,
+  oldName: string,
+  newName: string,
+): Promise<void> {
+  if (!enableSystemTables || !canUseSystemTablesTable(liveRegistry)) {
+    return;
+  }
+
+  await sql`
+    UPDATE ${sql.id(schemaName, 'system_tables')}
+    SET name = ${newName}
+    WHERE name = ${oldName}
+  `.execute(trx);
+}
+
+async function syncSystemTablesForTableDelete(
+  trx: Transaction<DynamicDatabase>,
+  schemaName: string,
+  liveRegistry: SchemaRegistry,
+  enableSystemTables: boolean,
+  deletedTableName: string,
+): Promise<void> {
+  if (!enableSystemTables || !canUseSystemTablesTable(liveRegistry)) {
+    return;
+  }
+
+  await sql`
+    DELETE FROM ${sql.id(schemaName, 'system_tables')}
+    WHERE name = ${deletedTableName}
+  `.execute(trx);
+}
+
 interface StoredSystemRelationRow {
   name: string;
   source_table: string;
@@ -1399,13 +1464,30 @@ export async function inspectManagedSchema(
       schemaName,
     );
 
+    const systemTablesRows: Array<{ name: string; websockets_enabled: boolean }> =
+      includeSystemTables && canUseSystemTablesTable(schemaRegistry)
+        ? (
+            await sql<{ name: string; websockets_enabled: boolean }>`
+              SELECT name, websockets_enabled
+              FROM ${sql.id(schemaName, 'system_tables')}
+              ORDER BY name ASC
+            `.execute(trx)
+          ).rows
+        : [];
+
     return {
       defaults: defaultsRes.rows,
       fkActions: fkActionsRes.rows,
       uniqueObjects,
       indexes: nonUniqueIndexes,
+      systemTables: systemTablesRows,
     };
   });
+
+  const liveWebsocketsMap = new Map<string, boolean>();
+  for (const row of extraCatalog.systemTables) {
+    liveWebsocketsMap.set(row.name, row.websockets_enabled);
+  }
 
   const defaultsMap = new Map<string, string | null>();
   for (const row of extraCatalog.defaults) {
@@ -1454,6 +1536,9 @@ export async function inspectManagedSchema(
     const columns: ManagedColumnMetadata[] = [];
     for (const col of table.columns.values()) {
       if (isWriteOnlyColumn(table.name, col.name)) {
+        continue;
+      }
+      if (table.name === 'system_settings' && col.name === 'id') {
         continue;
       }
 
@@ -1517,6 +1602,8 @@ export async function inspectManagedSchema(
       routePath: table.routePath,
       isSystem: table.isSystem,
       isView: table.isView,
+      websocketsEnabled:
+        liveWebsocketsMap.get(table.name) ?? table.websocketsEnabled ?? false,
       primaryKey: [...table.primaryKey],
       columns,
       foreignKeys,
@@ -2031,6 +2118,14 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
             ON ${sql.id(schemaName, tableName)} (${sql.id(colName)})
           `.execute(trx);
         }
+
+        await syncSystemTablesForTableCreate(
+          trx,
+          schemaName,
+          liveRegistry,
+          enableSystemTables,
+          tableName,
+        );
       });
 
       const refreshed = await deps.refreshSchema();
@@ -2084,6 +2179,15 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
           schemaName,
           liveRegistry,
           deps.polymorphicRelations,
+          existingTable.name,
+          newName,
+        );
+
+        await syncSystemTablesForTableRename(
+          trx,
+          schemaName,
+          liveRegistry,
+          enableSystemTables,
           existingTable.name,
           newName,
         );
@@ -2154,6 +2258,14 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
           schemaName,
           liveRegistry,
           deps.polymorphicRelations,
+          tableName,
+        );
+
+        await syncSystemTablesForTableDelete(
+          trx,
+          schemaName,
+          liveRegistry,
+          enableSystemTables,
           tableName,
         );
       });
@@ -3046,6 +3158,14 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
             CREATE INDEX ${sql.id(targetIndexName)}
             ON ${sql.id(schemaName, junctionTable)} (${sql.id(targetColumn)})
           `.execute(trx);
+
+          await syncSystemTablesForTableCreate(
+            trx,
+            schemaName,
+            liveRegistry,
+            enableSystemTables,
+            junctionTable,
+          );
 
           return {
             sourceTable: srcTable.name,

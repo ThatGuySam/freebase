@@ -8,19 +8,21 @@ Who can sign in and which rows or columns they can touch lives as plain data ins
 
 On boot (when `ENABLE_SYSTEM_TABLES=true`, the default), the server ensures these indexed tables exist in `DATABASE_SCHEMA` (`public` by default):
 
-| Table                    | HTTP Route              | Purpose                                                                |
-| ------------------------ | ----------------------- | ---------------------------------------------------------------------- |
-| `system_users`           | `/system/users`         | Human and AI accounts (`id`, `email`, `kind`, `is_admin`, `status`)    |
-| `system_roles`           | `/system/roles`         | Named permission groups (including optional `"public"` role)           |
-| `system_policies`        | `/system/policies`      | Reusable JSONB `rules` arrays                                          |
-| `system_role_policies`   | `/system/role_policies` | Links policies to roles                                                |
-| `system_user_roles`      | `/system/user_roles`    | Assigns roles to users                                                 |
-| `system_user_policies`   | `/system/user_policies` | Direct policy grants to individual users                               |
-| `system_api_tokens`      | `/system/api_tokens`    | Revocable API token metadata (`id`, `user_id`, `name`, `token_prefix`) |
-| `system_files`           | `/system/files`         | Uploaded file metadata (`id`, `filename_download`, `mime_type`, etc.)  |
-| `system_sessions`        | _(internal — no route)_ | Hashed refresh tokens (`refresh_token_hash`, `expires_at`)             |
-| `system_password_resets` | _(internal — no route)_ | Single-use hashed reset tokens (`token_hash`, `expires_at`, `used_at`) |
-| `system_relations`       | _(internal — no route)_ | Registered `many-to-any` polymorphic links                             |
+| Table                    | HTTP Route              | Purpose                                                                      |
+| ------------------------ | ----------------------- | ---------------------------------------------------------------------------- |
+| `system_users`           | `/system/users`         | Human and AI accounts (`id`, `email`, `kind`, `is_admin`, `status`)          |
+| `system_roles`           | `/system/roles`         | Named permission groups (including optional `"public"` role)                 |
+| `system_policies`        | `/system/policies`      | Reusable JSONB `rules` arrays                                                |
+| `system_role_policies`   | `/system/role_policies` | Links policies to roles                                                      |
+| `system_user_roles`      | `/system/user_roles`    | Assigns roles to users                                                       |
+| `system_user_policies`   | `/system/user_policies` | Direct policy grants to individual users                                     |
+| `system_api_tokens`      | `/system/api_tokens`    | Revocable API token metadata (`id`, `user_id`, `name`, `token_prefix`)       |
+| `system_files`           | `/system/files`         | Uploaded file metadata (`id`, `filename_download`, `mime_type`, etc.)        |
+| `system_settings`        | `/system/settings`      | Global platform singleton (`websockets_enabled`, default `true`)             |
+| `system_tables`          | `/system/tables`        | Auto-synced per-table WebSocket toggles (`id`, `name`, `websockets_enabled`) |
+| `system_sessions`        | _(internal — no route)_ | Hashed refresh tokens (`refresh_token_hash`, `expires_at`)                   |
+| `system_password_resets` | _(internal — no route)_ | Single-use hashed reset tokens (`token_hash`, `expires_at`, `used_at`)       |
+| `system_relations`       | _(internal — no route)_ | Registered `many-to-any` polymorphic links                                   |
 
 ---
 
@@ -155,7 +157,7 @@ interface PolicyRuleDefinition {
 
 - **Additive allow-only:** A signed-in user receives the union of their roles (`system_user_roles` → `system_role_policies`), direct grants (`system_user_policies`), and any `"public"` role policies. Removing a direct grant in `system_user_policies` leaves their roles intact.
 - **The `"public"` role:** Create a role in `/system/roles` with `"name": "public"` and attach policies via `/system/role_policies` to grant anonymous (and signed-in) callers read or create access on specific tables and fields. (Keep `BOOTSTRAP_OPEN_ACCESS=false` anywhere outside local no-auth prototyping.)
-- **Wildcard `"table": "*"` protects `system_*`:** `"table": "*"` matches **user tables only** — it never opens `system_users`, `system_roles`, `system_policies`, `system_api_tokens`, or `system_files`. Granting non-admin access to a `system_*` table requires naming that `system_*` table explicitly.
+- **Wildcard `"table": "*"` protects `system_*`:** `"table": "*"` matches **user tables only** — it never opens `system_users`, `system_roles`, `system_policies`, `system_api_tokens`, `system_files`, `system_settings`, or `system_tables`. Granting non-admin access to a `system_*` table requires naming that `system_*` table explicitly.
 
 ### `rowFilter` vs After-Save `checkFilter`
 

@@ -10,7 +10,7 @@ import {
   resolveScalarStandaloneBundle,
 } from '../openapi/scalar-docs.js';
 import type { ServerPlugin } from '../plugins/server-plugin.js';
-import { compileFilterToSql } from '../query-engine/index.js';
+import { compileFilterToSql, executeListQuery } from '../query-engine/index.js';
 import {
   createSchemaManager,
   type CreateFieldInput,
@@ -26,7 +26,12 @@ import type {
 } from '../schema/schema-types.js';
 import type { FileService, StorageAdapter } from '../storage/index.js';
 import type { AuthService } from '../system-access/index.js';
-import { executeBatchWrites, type BatchWriteRequest } from '../write-engine/index.js';
+import {
+  executeBatchWrites,
+  executeFilterUpdate,
+  executeSingleWrite,
+  type BatchWriteRequest,
+} from '../write-engine/index.js';
 import type { TableHandlers } from './table-routes.js';
 
 const RESERVED_SYSTEM_SLUGS: ReadonlySet<string> = new Set([
@@ -41,6 +46,8 @@ const RESERVED_SYSTEM_SLUGS: ReadonlySet<string> = new Set([
   'password-reset',
   'api-tokens',
   'mcp',
+  'settings',
+  'websockets',
 ]);
 
 export function createSystemRouter(deps: SystemRouteDependencies): Router {
@@ -388,6 +395,177 @@ export function createSystemRouter(deps: SystemRouteDependencies): Router {
   router.delete('/mcp', (req, res) => {
     requireMcpAiActor(req.actor);
     res.status(204).end();
+  });
+
+  const resolveSystemSettingsTable = (): TableSchema => {
+    if (!deps.config.enableSystemTables) {
+      throw new AppError('NOT_FOUND');
+    }
+    const table = deps.getSchemaRegistry().tables.get('system_settings');
+    if (!table || table.isInternal) {
+      throw new AppError('NOT_FOUND');
+    }
+    return table;
+  };
+
+  router.get('/settings', async (req, res) => {
+    const settingsTable = resolveSystemSettingsTable();
+    const schemaRegistry = deps.getSchemaRegistry();
+
+    const record = await deps.dbClient.withTimeout(async (trx) => {
+      const accessDecision = await deps.accessGate.authorizeTableAction(
+        req.actor,
+        settingsTable.name,
+        'read',
+        trx,
+      );
+      if (!accessDecision.allowed) {
+        throw new AppError('NOT_FOUND');
+      }
+
+      const listRes = await executeListQuery({
+        db: trx,
+        schemaRegistry,
+        accessGate: deps.accessGate,
+        config: deps.config,
+        actor: req.actor,
+        table: settingsTable,
+        accessDecision,
+        limit: 1,
+      });
+
+      const first = listRes.data[0];
+      if (!first) {
+        throw new AppError('NOT_FOUND');
+      }
+      return first;
+    });
+
+    res.status(200).json({ data: record });
+  });
+
+  router.patch('/settings', async (req, res) => {
+    const settingsTable = resolveSystemSettingsTable();
+    const writeCtx = {
+      schemaRegistry: deps.getSchemaRegistry(),
+      accessGate: deps.accessGate,
+      actor: req.actor,
+      compileFilter: compileFilterToSql,
+      maxNestingDepth: deps.config.maxNestingDepth,
+      storageAdapter: deps.storageAdapter,
+    };
+    const record = await executeSingleWrite(
+      deps.dbClient,
+      {
+        action: 'update',
+        table: settingsTable.name,
+        id: 'true',
+        data: req.body as Record<string, unknown>,
+      },
+      writeCtx,
+      deps.plugins,
+    );
+
+    res.status(200).json({ data: record });
+  });
+
+  router.post('/settings', async (req, _res) => {
+    const settingsTable = resolveSystemSettingsTable();
+    const decision = await deps.accessGate.authorizeTableAction(
+      req.actor,
+      settingsTable.name,
+      'create',
+    );
+    if (!decision.allowed) {
+      throw new AppError('NOT_FOUND');
+    }
+    throw new AppError(
+      'BAD_REQUEST',
+      'system_settings singleton row is server-managed; use PATCH /system/settings',
+      { table: 'system_settings' },
+    );
+  });
+
+  router.delete('/settings', async (req, _res) => {
+    const settingsTable = resolveSystemSettingsTable();
+    const decision = await deps.accessGate.authorizeTableAction(
+      req.actor,
+      settingsTable.name,
+      'delete',
+    );
+    if (!decision.allowed) {
+      throw new AppError('NOT_FOUND');
+    }
+    throw new AppError(
+      'BAD_REQUEST',
+      'system_settings singleton row is server-managed; use PATCH /system/settings',
+      { table: 'system_settings' },
+    );
+  });
+
+  router.delete('/settings/:id', async (req, _res) => {
+    const settingsTable = resolveSystemSettingsTable();
+    const decision = await deps.accessGate.authorizeTableAction(
+      req.actor,
+      settingsTable.name,
+      'delete',
+    );
+    if (!decision.allowed) {
+      throw new AppError('NOT_FOUND');
+    }
+    throw new AppError(
+      'BAD_REQUEST',
+      'system_settings singleton row is server-managed; use PATCH /system/settings',
+      { table: 'system_settings' },
+    );
+  });
+
+  router.patch('/tables', async (req, res) => {
+    if (!deps.config.enableSystemTables) {
+      throw new AppError('NOT_FOUND');
+    }
+    const tablesSchema = deps.getSchemaRegistry().tables.get('system_tables');
+    if (!tablesSchema || tablesSchema.isInternal) {
+      throw new AppError('NOT_FOUND');
+    }
+
+    if (req.query.filter !== undefined && typeof req.query.filter !== 'string') {
+      const decision = await deps.accessGate.authorizeTableAction(
+        req.actor,
+        tablesSchema.name,
+        'update',
+      );
+      if (!decision.allowed) {
+        throw new AppError('NOT_FOUND');
+      }
+      throw new AppError(
+        'BAD_REQUEST',
+        'Query parameter "filter" must be a single string',
+      );
+    }
+
+    const rawFilter = typeof req.query.filter === 'string' ? req.query.filter : undefined;
+    const writeCtx = {
+      schemaRegistry: deps.getSchemaRegistry(),
+      accessGate: deps.accessGate,
+      actor: req.actor,
+      compileFilter: compileFilterToSql,
+      maxNestingDepth: deps.config.maxNestingDepth,
+      storageAdapter: deps.storageAdapter,
+    };
+
+    const outcome = await executeFilterUpdate(
+      deps.dbClient,
+      {
+        table: tablesSchema.name,
+        filter: rawFilter,
+        data: req.body,
+      },
+      writeCtx,
+      { plugins: deps.plugins },
+    );
+
+    res.status(200).json({ data: outcome.records });
   });
 
   const resolveSystemTable = (slug: string): TableSchema => {

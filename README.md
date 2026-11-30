@@ -14,6 +14,7 @@ No setup on your database. No code generation. Permissions and settings live as 
 - **Save multi-step work safely:** Nested relation payloads and batch creates, updates, and deletes run all-or-nothing, passing new IDs forward between steps.
 - **Lock down rows and fields:** Allow-only rules per table, action, row, and field — stored in Postgres and checked live on every request.
 - **Upload and stream files:** Upload files to local disk or any S3-compatible bucket tracked in `system_files` under normal policies, with byte-range streaming, safe browser headers, and automatic delete cleanup.
+- **Stream live row changes over WebSockets:** Subscribe at `ws://<host>/system/websockets` for live `create`, `update`, and `delete` events filtered by each user's `read` policies and column masks — toggled globally in `/system/settings` or per table in `/system/tables`.
 - **Sign users in (and issue API tokens):** Email and password login, short access tokens, revocable refresh sessions, password reset emails, and revocable `baas_...` API tokens for AI agents and scripts.
 - **Connect AI agents safely over MCP:** Built-in `/system/mcp` endpoint and zero-dependency `@baas/mcp` stdio bridge so Cursor, Claude Desktop, and CLI agents work as `"ai"` users under your exact row and field rules.
 - **Stay synced with schema changes:** Live interactive API explorer (`/system/docs`), permission-filtered OpenAPI docs, and zero-restart schema reloads when your tables change.
@@ -48,6 +49,7 @@ Client / Admin / AI → HTTP → Sign-in Check → Access Check → Query or Wri
 │   ├── reading-data.md        # Fields, joins, filters, bookmarks, and summaries
 │   ├── writing-data.md        # CRUD, transactional nested writes, and batches
 │   ├── auth-and-permissions.md # Users, sessions, API tokens, roles, policies, and masking
+│   ├── websockets.md           # Live WebSocket subscriptions, toggles, and policy filtering
 │   ├── ai-mcp.md              # AI users, revocable API tokens, and MCP client setup
 │   ├── file-storage.md        # Local & S3 file uploads, streaming, and file policies
 │   ├── deploying.md           # Docker, secrets, SSL, poolers, CORS, and email
@@ -138,6 +140,9 @@ curl http://localhost:3000/system/health
 | `/system/schema/*`              | Create, edit, and delete tables, fields, and relationships (admin-only) |
 | `POST /system/schema/refresh`   | Reload table structure and OpenAPI docs after database changes          |
 | `GET /system/health`            | Verify server and database health                                       |
+| `GET`, `PATCH /system/settings` | Read or toggle global platform settings (`websockets_enabled`)          |
+| `GET`, `PATCH /system/tables`   | List or filter-update per-table `websockets_enabled` switches           |
+| `ws://<host>/system/websockets` | Subscribe to policy-filtered live row `create`, `update`, and `delete`  |
 | `/system/:slug`                 | Manage users, roles, policies, assignments, and `api_tokens`            |
 
 ## Settings
@@ -166,6 +171,7 @@ docker run --rm -p 3000:3000 \
 - **Filter, join, page, and summarize data:** [`docs/reading-data.md`](docs/reading-data.md)
 - **Save nested records, batches, and filtered deletes:** [`docs/writing-data.md`](docs/writing-data.md)
 - **Configure sign-in, roles, and row/field rules:** [`docs/auth-and-permissions.md`](docs/auth-and-permissions.md)
+- **Stream live row changes over WebSockets:** [`docs/websockets.md`](docs/websockets.md)
 - **Connect Cursor, Claude Desktop, and AI agents over MCP:** [`docs/ai-mcp.md`](docs/ai-mcp.md)
 - **Upload and stream files on local disk or S3:** [`docs/file-storage.md`](docs/file-storage.md)
 - **Deploy with Docker, SSL, and poolers:** [`docs/deploying.md`](docs/deploying.md)

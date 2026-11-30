@@ -166,6 +166,15 @@ export function loadServerConfig(
     bootstrapOpenAccess:
       overrides.bootstrapOpenAccess ?? parseBoolean(env.BOOTSTRAP_OPEN_ACCESS, false),
     logRequests: overrides.logRequests ?? parseBoolean(env.LOG_REQUESTS, true),
+    websocketsMaxConnections:
+      overrides.websocketsMaxConnections ??
+      parsePositiveInt(env.WEBSOCKETS_MAX_CONNECTIONS, 1000),
+    websocketsMaxSubscriptionsPerConnection:
+      overrides.websocketsMaxSubscriptionsPerConnection ??
+      parsePositiveInt(env.WEBSOCKETS_MAX_SUBSCRIPTIONS_PER_CONNECTION, 50),
+    websocketsHeartbeatMs:
+      overrides.websocketsHeartbeatMs ??
+      parsePositiveInt(env.WEBSOCKETS_HEARTBEAT_MS, 30000),
   };
 }
 
@@ -324,6 +333,9 @@ export interface ServerConfig {
   corsOrigins: string[] | '*';
   bootstrapOpenAccess: boolean;
   logRequests: boolean;
+  websocketsMaxConnections: number;
+  websocketsMaxSubscriptionsPerConnection: number;
+  websocketsHeartbeatMs: number;
 }
 
 export type ServerConfigCategory =
@@ -332,7 +344,8 @@ export type ServerConfigCategory =
   | 'API Limits & Signed Pagination'
   | 'Auth, JWT & Bootstrap'
   | 'Outbound Email'
-  | 'File Storage';
+  | 'File Storage'
+  | 'WebSockets';
 
 export interface ServerConfigSpec<K extends keyof ServerConfig = keyof ServerConfig> {
   readonly envVar: string;
@@ -717,6 +730,33 @@ const SERVER_CONFIG_SPEC_MAP: {
     productionRequirement: 'Optional',
     description:
       'Forces `<endpoint>/<bucket>/<key>` path-style addressing instead of virtual-hosted bucket subdomains.',
+  },
+  websocketsMaxConnections: {
+    envVar: 'WEBSOCKETS_MAX_CONNECTIONS',
+    configKey: 'websocketsMaxConnections',
+    category: 'WebSockets',
+    defaultValue: '1000',
+    productionRequirement: 'Optional',
+    description:
+      'Maximum concurrent open WebSocket connections on `/system/websockets` before rejecting upgrades with `503`.',
+  },
+  websocketsMaxSubscriptionsPerConnection: {
+    envVar: 'WEBSOCKETS_MAX_SUBSCRIPTIONS_PER_CONNECTION',
+    configKey: 'websocketsMaxSubscriptionsPerConnection',
+    category: 'WebSockets',
+    defaultValue: '50',
+    productionRequirement: 'Optional',
+    description:
+      'Maximum active table subscriptions permitted on a single WebSocket connection (`LIMIT_EXCEEDED` when full).',
+  },
+  websocketsHeartbeatMs: {
+    envVar: 'WEBSOCKETS_HEARTBEAT_MS',
+    configKey: 'websocketsHeartbeatMs',
+    category: 'WebSockets',
+    defaultValue: '30000',
+    productionRequirement: 'Optional',
+    description:
+      'Interval in milliseconds between server WebSocket heartbeat pings; unresponsive peers are terminated.',
   },
 };
 

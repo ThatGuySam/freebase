@@ -40,8 +40,10 @@ import {
   bootstrapSystemTables,
   createAuthService,
   createDatabasePolicyProvider,
+  syncSystemTables,
   type AuthService,
 } from './system-access/index.js';
+import { createWebSocketHub, type WebSocketHub } from './websockets/index.js';
 
 export const CORS_ALLOWED_HEADERS: readonly string[] = [
   'Authorization',
@@ -74,7 +76,7 @@ export async function createBaasServer(
   const dbClient = options.dbClient ?? (await createDatabaseClient(config));
   const mailer = options.mailer ?? createMailer(config);
   const storageAdapter = options.storageAdapter ?? createStorageAdapter(config);
-  const plugins = options.plugins ?? [];
+  const userPlugins = options.plugins ?? [];
 
   const runtimePolymorphicRelations: PolymorphicRelationConfig[] = (
     options.polymorphicRelations ?? []
@@ -85,6 +87,7 @@ export async function createBaasServer(
 
   if (config.enableSystemTables) {
     await bootstrapSystemTables(dbClient, config);
+    await syncSystemTables(dbClient, config.databaseSchema);
   }
 
   let currentSchema = await introspectSchema(dbClient, config.databaseSchema, {
@@ -113,6 +116,17 @@ export async function createBaasServer(
     policyProvider,
   });
 
+  const websocketHub = createWebSocketHub({
+    dbClient,
+    accessGate,
+    config,
+    getSchemaRegistry: () => currentSchema,
+    customAuthResolver: options.authResolver,
+  });
+  await websocketHub.initialize();
+
+  const plugins: ServerPlugin[] = [websocketHub.plugin, ...userPlugins];
+
   const authService: AuthService | undefined =
     options.authService ??
     (config.enableSystemTables
@@ -133,6 +147,9 @@ export async function createBaasServer(
   let refreshInFlight: Promise<unknown> = Promise.resolve();
 
   const performSchemaRefresh = async (): Promise<SchemaRegistry> => {
+    if (config.enableSystemTables) {
+      await syncSystemTables(dbClient, config.databaseSchema);
+    }
     const nextSchema = await introspectSchema(dbClient, config.databaseSchema, {
       polymorphicRelations: runtimePolymorphicRelations,
     });
@@ -257,10 +274,14 @@ export async function createBaasServer(
     storageAdapter,
     authService,
     mcpServer,
+    websocketHub,
     accessGate,
     getSchemaRegistry: () => currentSchema,
     getOpenApiDocument: () => currentOpenApi,
     refreshSchema,
+    attachWebSockets(server: Server): void {
+      websocketHub.attachServer(server);
+    },
     async start(port = config.port): Promise<number> {
       return new Promise((resolve, reject) => {
         const srv = app.listen(port, () => {
@@ -269,10 +290,13 @@ export async function createBaasServer(
           const boundPort = address && typeof address === 'object' ? address.port : port;
           resolve(boundPort);
         });
+        websocketHub.attachServer(srv);
         srv.on('error', reject);
       });
     },
     async stop(): Promise<void> {
+      await websocketHub.close();
+
       if (httpServer) {
         const srv = httpServer;
         httpServer = null;
@@ -332,10 +356,12 @@ export interface BaasServerInstance {
   storageAdapter: StorageAdapter;
   authService?: AuthService;
   mcpServer?: McpServer;
+  websocketHub: WebSocketHub;
   accessGate: AccessGate;
   getSchemaRegistry: () => SchemaRegistry;
   getOpenApiDocument: () => Record<string, unknown>;
   refreshSchema: () => Promise<SchemaRegistry>;
+  attachWebSockets: (server: Server) => void;
   start: (port?: number) => Promise<number>;
   stop: () => Promise<void>;
 }
