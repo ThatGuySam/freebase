@@ -1420,7 +1420,7 @@ export function createTriggerService(deps: TriggerServiceDependencies): TriggerS
           AND kind = 'schedule'
           AND (
             last_scheduled_at IS NULL
-            OR date_trunc('minute', last_scheduled_at AT TIME ZONE 'UTC') < ${minuteStartIso}::timestamptz
+            OR (date_trunc('minute', last_scheduled_at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') < ${minuteStartIso}::timestamptz
           )
         ORDER BY created_at ASC, id ASC
         FOR UPDATE SKIP LOCKED

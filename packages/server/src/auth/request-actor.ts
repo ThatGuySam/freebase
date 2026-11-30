@@ -1,4 +1,7 @@
 import type { Request, RequestHandler } from 'express';
+import { AppError } from '../errors/app-error.js';
+
+const AUTOMATION_INVOKE_PATH_PATTERN = /^\/system\/automations\/[^/]+\/?$/i;
 
 export function createAuthMiddleware(resolver?: AuthResolver): RequestHandler {
   return async (req, _res, next) => {
@@ -10,6 +13,16 @@ export function createAuthMiddleware(resolver?: AuthResolver): RequestHandler {
       }
       next();
     } catch (err) {
+      if (
+        err instanceof AppError &&
+        err.code === 'UNAUTHORIZED' &&
+        req.method === 'POST' &&
+        AUTOMATION_INVOKE_PATH_PATTERN.test(req.path)
+      ) {
+        req.actor = createAnonymousActor();
+        next();
+        return;
+      }
       next(err);
     }
   };

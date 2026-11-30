@@ -1,0 +1,3074 @@
+import { createHash, createHmac } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { sql } from 'kysely';
+import request from 'supertest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { startTestPostgres, type TestPostgresInstance } from '@baas/test-harness';
+import {
+  createBaasServer,
+  verifySignedWebhookSignature,
+  type BaasServerInstance,
+  type EmailMessage,
+  type Mailer,
+  type ManagedSchemaSnapshot,
+  type OutboundTriggerEnvelope,
+  type SystemJobRow,
+} from '../index.js';
+
+interface ApiItemResponse<T = Record<string, unknown>> {
+  data: T;
+}
+
+interface ApiListResponse<T = Record<string, unknown>> {
+  data: T[];
+  meta?: Record<string, unknown>;
+}
+
+interface ApiErrorResponse {
+  error: {
+    code: string;
+    message: string;
+    details?: Record<string, unknown>;
+  };
+}
+
+interface LoginPayload {
+  access_token: string;
+  refresh_token: string;
+  user: {
+    id: string;
+    email: string | null;
+    kind: 'human' | 'ai';
+    is_admin: boolean;
+  };
+}
+
+interface MintedTokenPayload {
+  token: string;
+  api_token: {
+    id: string;
+    user_id: string;
+    name: string;
+    token_prefix: string;
+    expires_at: string | null;
+  };
+}
+
+interface JsonRpcSuccessEnvelope<T = Record<string, unknown>> {
+  jsonrpc: '2.0';
+  id: string | number | null;
+  result: T;
+  error?: undefined;
+}
+
+interface JsonRpcErrorEnvelope {
+  jsonrpc: '2.0';
+  id: string | number | null;
+  error: {
+    code: number;
+    message: string;
+    data?: unknown;
+  };
+  result?: undefined;
+}
+
+type JsonRpcEnvelope<T = Record<string, unknown>> =
+  JsonRpcSuccessEnvelope<T> | JsonRpcErrorEnvelope;
+
+interface McpToolListingResult {
+  tools: Array<{
+    name: string;
+    description: string;
+    inputSchema: Record<string, unknown>;
+  }>;
+}
+
+interface McpToolCallEnvelopeResult {
+  content: Array<{
+    type: 'text';
+    text: string;
+  }>;
+  isError?: boolean;
+}
+
+interface CapturedWebhookRequest {
+  path: string;
+  method: string;
+  headers: Record<string, string>;
+  rawBody: string;
+  envelope: OutboundTriggerEnvelope;
+}
+
+interface CustomRouteResponse {
+  status: number;
+  body?: unknown;
+}
+
+type CustomWebhookHandler = (
+  captured: CapturedWebhookRequest,
+  req: http.IncomingMessage,
+) => Promise<CustomRouteResponse> | CustomRouteResponse;
+
+function readBody<T>(res: { body: T }): T {
+  return res.body;
+}
+
+function readRecordField(envelope: OutboundTriggerEnvelope, key: string): unknown {
+  const rec = envelope.data.record;
+  if (typeof rec === 'object' && rec !== null && !Array.isArray(rec)) {
+    return (rec as Record<string, unknown>)[key];
+  }
+  return undefined;
+}
+
+function parseToolText<T = Record<string, unknown>>(
+  envelope: JsonRpcEnvelope<McpToolCallEnvelopeResult>,
+  _typeHint?: T,
+): { isError: boolean; data: T } {
+  if ('error' in envelope && envelope.error !== undefined) {
+    throw new Error(
+      `Expected JSON-RPC tool result, received protocol error ${envelope.error.code}: ${envelope.error.message}`,
+    );
+  }
+  const firstText = envelope.result.content[0]?.text ?? '{}';
+  return {
+    isError: envelope.result.isError === true,
+    data: JSON.parse(firstText) as T,
+  };
+}
+
+function waitMs(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+class LocalWebhookReceiver {
+  public readonly deliveries: CapturedWebhookRequest[] = [];
+  private server: http.Server | null = null;
+  private baseUrl = '';
+  private readonly handlers = new Map<string, CustomWebhookHandler>();
+  private readonly waiters: Array<{
+    predicate: (req: CapturedWebhookRequest) => boolean;
+    resolve: (req: CapturedWebhookRequest) => void;
+    reject: (err: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }> = [];
+
+  public async start(): Promise<string> {
+    const srv = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk: Buffer | string) => {
+        chunks.push(typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk);
+      });
+      req.on('end', () => {
+        void this.handleIncoming(req, res, Buffer.concat(chunks).toString('utf8'));
+      });
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      srv.listen(0, '127.0.0.1', () => {
+        resolve();
+      });
+      srv.once('error', reject);
+    });
+
+    this.server = srv;
+    const addr = srv.address() as AddressInfo;
+    this.baseUrl = `http://127.0.0.1:${addr.port}`;
+    return this.baseUrl;
+  }
+
+  public url(routePath: string): string {
+    const normalized = routePath.startsWith('/') ? routePath : `/${routePath}`;
+    return `${this.baseUrl}${normalized}`;
+  }
+
+  public setHandler(routePath: string, handler: CustomWebhookHandler): void {
+    const normalized = routePath.startsWith('/') ? routePath : `/${routePath}`;
+    this.handlers.set(normalized, handler);
+  }
+
+  public deliveriesForPath(routePath: string): CapturedWebhookRequest[] {
+    const normalized = routePath.startsWith('/') ? routePath : `/${routePath}`;
+    return this.deliveries.filter((d) => d.path === normalized);
+  }
+
+  public waitForDelivery(
+    predicate: (req: CapturedWebhookRequest) => boolean,
+    timeoutMs = 5000,
+  ): Promise<CapturedWebhookRequest> {
+    const existing = this.deliveries.find(predicate);
+    if (existing) {
+      return Promise.resolve(existing);
+    }
+
+    return new Promise<CapturedWebhookRequest>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const idx = this.waiters.findIndex((w) => w.timer === timer);
+        if (idx !== -1) {
+          this.waiters.splice(idx, 1);
+        }
+        reject(new Error(`Timed out after ${timeoutMs}ms waiting for webhook delivery`));
+      }, timeoutMs);
+
+      this.waiters.push({ predicate, resolve, reject, timer });
+    });
+  }
+
+  public async stop(): Promise<void> {
+    for (const waiter of this.waiters.splice(0)) {
+      clearTimeout(waiter.timer);
+      waiter.reject(new Error('Webhook receiver stopped'));
+    }
+    if (!this.server) {
+      return;
+    }
+    const srv = this.server;
+    this.server = null;
+    await new Promise<void>((resolve) => {
+      srv.close(() => {
+        resolve();
+      });
+    });
+  }
+
+  private async handleIncoming(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    rawBody: string,
+  ): Promise<void> {
+    const parsedUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const headers: Record<string, string> = {};
+    for (const [key, val] of Object.entries(req.headers)) {
+      if (typeof val === 'string') {
+        headers[key.toLowerCase()] = val;
+      } else if (Array.isArray(val) && val[0] !== undefined) {
+        headers[key.toLowerCase()] = val.join(', ');
+      }
+    }
+
+    const envelope = JSON.parse(rawBody) as OutboundTriggerEnvelope;
+    const captured: CapturedWebhookRequest = {
+      path: parsedUrl.pathname,
+      method: req.method ?? 'POST',
+      headers,
+      rawBody,
+      envelope,
+    };
+
+    const customHandler = this.handlers.get(parsedUrl.pathname);
+    let outcome: CustomRouteResponse = { status: 200, body: { ok: true } };
+
+    if (customHandler) {
+      try {
+        outcome = await customHandler(captured, req);
+      } catch (err) {
+        outcome = {
+          status: 500,
+          body: {
+            error: err instanceof Error ? err.message : 'Receiver handler failed',
+          },
+        };
+      }
+    }
+
+    this.deliveries.push(captured);
+    for (let i = this.waiters.length - 1; i >= 0; i -= 1) {
+      const waiter = this.waiters[i];
+      if (waiter && waiter.predicate(captured)) {
+        this.waiters.splice(i, 1);
+        clearTimeout(waiter.timer);
+        waiter.resolve(captured);
+      }
+    }
+
+    if (!res.writableEnded && !res.destroyed) {
+      const responseJson = outcome.body === undefined ? '' : JSON.stringify(outcome.body);
+      res.writeHead(outcome.status, {
+        'Content-Type': 'application/json',
+      });
+      res.end(responseJson);
+    }
+  }
+}
+
+describe('Triggers & Automations Real-Postgres Integration Suite', () => {
+  let pg: TestPostgresInstance | undefined;
+  let server: BaasServerInstance;
+  let receiver: LocalWebhookReceiver | undefined;
+  let tempStorageDir = '';
+
+  const bootWarnings: string[] = [];
+  const sentEmails: EmailMessage[] = [];
+
+  let adminAccessToken = '';
+  let adminUserId = '';
+
+  let humanUserId = '';
+  let humanAccessToken = '';
+
+  let aiBotUserId = '';
+  let aiBotApiToken = '';
+
+  let adminAiUserId = '';
+  let adminAiApiToken = '';
+
+  const ADMIN_EMAIL = 'triggers-admin@example.com';
+  const ADMIN_PASSWORD = 'TriggersAdminPassword!123';
+  const HUMAN_EMAIL = 'triggers-member@example.com';
+  const HUMAN_PASSWORD = 'TriggersMemberPassword!123';
+  const SIGNING_SECRET = 'whsec_integration_signing_secret_2026';
+
+  function receiverUrl(routePath: string): string {
+    if (!receiver) {
+      throw new Error('Webhook receiver is not started');
+    }
+    return receiver.url(routePath);
+  }
+
+  function getReceiver(): LocalWebhookReceiver {
+    if (!receiver) {
+      throw new Error('Webhook receiver is not started');
+    }
+    return receiver;
+  }
+
+  async function runServerTickNow(
+    now?: Date,
+    targetServer: BaasServerInstance = server,
+  ): Promise<void> {
+    if (!targetServer.triggerService) {
+      throw new Error('Expected triggerService to be initialized');
+    }
+    await targetServer.triggerService.runTickNow(now);
+  }
+
+  async function waitForJobStatus(
+    jobId: string,
+    expectedStatus: 'pending' | 'running' | 'completed' | 'failed',
+    timeoutMs = 5000,
+  ): Promise<SystemJobRow> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const res = await request(server.app)
+        .get(`/system/jobs/${jobId}`)
+        .set('Authorization', `Bearer ${adminAccessToken}`);
+      if (res.status === 200) {
+        const job = readBody<ApiItemResponse<SystemJobRow>>(res).data;
+        if (job.status === expectedStatus) {
+          return job;
+        }
+      }
+      await waitMs(25);
+    }
+    throw new Error(
+      `Timed out waiting for job ${jobId} to reach status "${expectedStatus}"`,
+    );
+  }
+
+  beforeAll(async () => {
+    const startedPg = await startTestPostgres();
+    pg = startedPg;
+    tempStorageDir = await mkdtemp(path.join(os.tmpdir(), 'baas-triggers-int-'));
+    const startedReceiver = new LocalWebhookReceiver();
+    await startedReceiver.start();
+    receiver = startedReceiver;
+
+    const testMailer: Mailer = {
+      sentMessages: sentEmails,
+      send(msg: EmailMessage): Promise<void> {
+        sentEmails.push(msg);
+        return Promise.resolve();
+      },
+    };
+
+    server = await createBaasServer({
+      config: {
+        databaseUrl: startedPg.connectionString,
+        jwtSecret: 'triggers-integration-jwt-secret-key-32chars!!',
+        cursorSecret: 'triggers-integration-cursor-secret-32chars!!',
+        enableSystemTables: true,
+        bootstrapOpenAccess: false,
+        adminEmail: ADMIN_EMAIL,
+        adminPassword: ADMIN_PASSWORD,
+        storageDriver: 'local',
+        storageLocalDir: tempStorageDir,
+        triggersWorkerEnabled: true,
+        triggersPollIntervalMs: 250,
+        triggersStaleLockMs: 5000,
+        triggersMaxChainDepth: 3,
+        logRequests: false,
+      },
+      mailer: testMailer,
+      onWarning: (msg) => {
+        bootWarnings.push(msg);
+      },
+    });
+
+    await server.start(0);
+
+    // Sign in seeded admin
+    const adminLoginRes = await request(server.app)
+      .post('/system/login')
+      .send({ email: ADMIN_EMAIL, password: ADMIN_PASSWORD })
+      .expect(200);
+    const adminLogin = readBody<ApiItemResponse<LoginPayload>>(adminLoginRes).data;
+    adminAccessToken = adminLogin.access_token;
+    adminUserId = adminLogin.user.id;
+
+    // Create user tables: orders, projects, and tasks (with FK tasks.project_id -> projects.id)
+    await request(server.app)
+      .post('/system/schema/tables')
+      .set('Authorization', `Bearer ${adminAccessToken}`)
+      .send({
+        name: 'orders',
+        primaryKey: 'bigint',
+        timestamps: true,
+        fields: [
+          { name: 'title', type: 'text', nullable: false },
+          { name: 'status', type: 'text', nullable: false, defaultValue: 'pending' },
+          { name: 'notes', type: 'text', nullable: true },
+          { name: 'amount', type: 'integer', nullable: false, defaultValue: 0 },
+        ],
+      })
+      .expect(201);
+
+    await request(server.app)
+      .post('/system/schema/tables')
+      .set('Authorization', `Bearer ${adminAccessToken}`)
+      .send({
+        name: 'projects',
+        primaryKey: 'bigint',
+        timestamps: false,
+        fields: [
+          { name: 'name', type: 'text', nullable: false },
+          { name: 'is_public', type: 'boolean', nullable: false, defaultValue: true },
+        ],
+      })
+      .expect(201);
+
+    await request(server.app)
+      .post('/system/schema/tables')
+      .set('Authorization', `Bearer ${adminAccessToken}`)
+      .send({
+        name: 'tasks',
+        primaryKey: 'bigint',
+        timestamps: false,
+        fields: [
+          {
+            name: 'project_id',
+            type: 'bigint',
+            nullable: false,
+            references: { table: 'projects', column: 'id', onDelete: 'cascade' },
+          },
+          { name: 'title', type: 'text', nullable: false },
+          { name: 'status', type: 'text', nullable: false, defaultValue: 'open' },
+          { name: 'notes', type: 'text', nullable: true },
+          { name: 'internal_estimate', type: 'integer', nullable: true },
+          { name: 'secret_audit_code', type: 'text', nullable: true },
+          { name: 'owner_id', type: 'uuid', nullable: true },
+        ],
+      })
+      .expect(201);
+
+    // Create non-admin human user
+    const humanRes = await request(server.app)
+      .post('/system/users')
+      .set('Authorization', `Bearer ${adminAccessToken}`)
+      .send({
+        email: HUMAN_EMAIL,
+        password: HUMAN_PASSWORD,
+        kind: 'human',
+        is_admin: false,
+        status: 'active',
+      })
+      .expect(201);
+    humanUserId = readBody<ApiItemResponse<{ id: string }>>(humanRes).data.id;
+
+    const humanLoginRes = await request(server.app)
+      .post('/system/login')
+      .send({ email: HUMAN_EMAIL, password: HUMAN_PASSWORD })
+      .expect(200);
+    humanAccessToken =
+      readBody<ApiItemResponse<LoginPayload>>(humanLoginRes).data.access_token;
+
+    // Create non-admin AI bot user + API token
+    const aiUserRes = await request(server.app)
+      .post('/system/users')
+      .set('Authorization', `Bearer ${adminAccessToken}`)
+      .send({
+        email: 'triggers-ai-bot@example.com',
+        kind: 'ai',
+        is_admin: false,
+        status: 'active',
+      })
+      .expect(201);
+    aiBotUserId = readBody<ApiItemResponse<{ id: string }>>(aiUserRes).data.id;
+
+    const aiMintRes = await request(server.app)
+      .post('/system/api-tokens')
+      .set('Authorization', `Bearer ${adminAccessToken}`)
+      .send({
+        user_id: aiBotUserId,
+        name: 'ai-bot-token',
+      })
+      .expect(201);
+    aiBotApiToken = readBody<ApiItemResponse<MintedTokenPayload>>(aiMintRes).data.token;
+
+    // Create admin AI user + API token (for MCP list_tables inspection of system_triggers)
+    const adminAiRes = await request(server.app)
+      .post('/system/users')
+      .set('Authorization', `Bearer ${adminAccessToken}`)
+      .send({
+        email: 'triggers-admin-ai@example.com',
+        kind: 'ai',
+        is_admin: true,
+        status: 'active',
+      })
+      .expect(201);
+    adminAiUserId = readBody<ApiItemResponse<{ id: string }>>(adminAiRes).data.id;
+
+    const adminAiMintRes = await request(server.app)
+      .post('/system/api-tokens')
+      .set('Authorization', `Bearer ${adminAccessToken}`)
+      .send({
+        user_id: adminAiUserId,
+        name: 'admin-ai-token',
+      })
+      .expect(201);
+    adminAiApiToken =
+      readBody<ApiItemResponse<MintedTokenPayload>>(adminAiMintRes).data.token;
+  }, 60_000);
+
+  afterAll(async () => {
+    await server.stop();
+    if (receiver) {
+      await receiver.stop();
+    }
+    if (pg) {
+      await pg.stop();
+    }
+    if (tempStorageDir) {
+      await rm(tempStorageDir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  describe('1. Bootstrap, Schema, Secret Concealment & Validation', () => {
+    it('boots with zero MISSING_FK_INDEX warnings across all system_triggers and system_jobs foreign keys', () => {
+      expect(bootWarnings).toEqual([]);
+      expect(server.getSchemaRegistry().warnings).toEqual([]);
+    });
+
+    it('conceals signing_secret, webhook_secret_hash, and webhook_secret across CRUD, /system/schema, OpenAPI responses, and MCP list_tables', async () => {
+      const plainWebhookSecret = 'incoming_endpoint_secret_abc12345';
+      const createRes = await request(server.app)
+        .post('/system/triggers')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          name: 'Secret Concealment Endpoint',
+          slug: 'secret-concealment-check',
+          kind: 'endpoint',
+          endpoint_auth: 'secret',
+          endpoint_mode: 'sync',
+          webhook_secret: plainWebhookSecret,
+          run_as: 'none',
+          target_url: receiverUrl('/hooks/concealment'),
+          signing_secret: SIGNING_SECRET,
+        })
+        .expect(201);
+
+      const created = readBody<ApiItemResponse>(createRes).data;
+      const triggerId = String(created.id);
+      expect(created).not.toHaveProperty('signing_secret');
+      expect(created).not.toHaveProperty('webhook_secret_hash');
+      expect(created).not.toHaveProperty('webhook_secret');
+
+      // Verify Postgres stored SHA-256 hash of webhook_secret (never plaintext) and signing_secret
+      const dbRowRes = await sql<{
+        signing_secret: string;
+        webhook_secret_hash: string | null;
+      }>`
+        SELECT signing_secret, webhook_secret_hash
+        FROM system_triggers
+        WHERE id = ${triggerId}::uuid
+      `.execute(server.dbClient.db);
+      expect(dbRowRes.rows[0]?.signing_secret).toBe(SIGNING_SECRET);
+      expect(dbRowRes.rows[0]?.webhook_secret_hash).toBe(
+        createHash('sha256').update(plainWebhookSecret, 'utf8').digest('hex'),
+      );
+
+      // GET list & GET by ID conceal secrets
+      const listRes = await request(server.app)
+        .get('/system/triggers')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(200);
+      const listed = readBody<ApiListResponse>(listRes).data;
+      const matching = listed.find((row) => row.id === triggerId);
+      expect(matching).toBeDefined();
+      expect(matching).not.toHaveProperty('signing_secret');
+      expect(matching).not.toHaveProperty('webhook_secret_hash');
+      expect(matching).not.toHaveProperty('webhook_secret');
+
+      const getRes = await request(server.app)
+        .get(`/system/triggers/${triggerId}`)
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(200);
+      const fetched = readBody<ApiItemResponse>(getRes).data;
+      expect(fetched).not.toHaveProperty('signing_secret');
+      expect(fetched).not.toHaveProperty('webhook_secret_hash');
+      expect(fetched).not.toHaveProperty('webhook_secret');
+
+      // PATCH conceals secrets
+      const patchRes = await request(server.app)
+        .patch(`/system/triggers/${triggerId}`)
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({ name: 'Secret Concealment Endpoint Updated' })
+        .expect(200);
+      const patched = readBody<ApiItemResponse>(patchRes).data;
+      expect(patched.name).toBe('Secret Concealment Endpoint Updated');
+      expect(patched).not.toHaveProperty('signing_secret');
+      expect(patched).not.toHaveProperty('webhook_secret_hash');
+      expect(patched).not.toHaveProperty('webhook_secret');
+
+      // Filtering on signing_secret or webhook_secret_hash is rejected
+      await request(server.app)
+        .get('/system/triggers')
+        .query({
+          filter: JSON.stringify({ signing_secret: { _contains: 'whsec' } }),
+        })
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(400);
+
+      // GET /system/schema conceals secret columns
+      const schemaRes = await request(server.app)
+        .get('/system/schema')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(200);
+      const snapshot = readBody<ApiItemResponse<ManagedSchemaSnapshot>>(schemaRes).data;
+      const triggersTableMeta = snapshot.tables.find((t) => t.name === 'system_triggers');
+      expect(triggersTableMeta).toBeDefined();
+      const schemaColNames = (triggersTableMeta?.columns ?? []).map((c) => c.name);
+      expect(schemaColNames).not.toContain('signing_secret');
+      expect(schemaColNames).not.toContain('webhook_secret_hash');
+      expect(schemaColNames).not.toContain('webhook_secret');
+
+      // GET /system/openapi.json conceals secrets on Row schema while exposing signing_secret & webhook_secret on WriteInput/UpdateInput
+      const openApiRes = await request(server.app)
+        .get('/system/openapi.json')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(200);
+      const openApiDoc = readBody<{
+        components: {
+          schemas: Record<
+            string,
+            { properties?: Record<string, unknown>; required?: string[] }
+          >;
+        };
+      }>(openApiRes);
+      const rowProps = openApiDoc.components.schemas.SystemTriggersRow?.properties ?? {};
+      const writeProps =
+        openApiDoc.components.schemas.SystemTriggersWriteInput?.properties ?? {};
+      const updateProps =
+        openApiDoc.components.schemas.SystemTriggersUpdateInput?.properties ?? {};
+
+      expect(rowProps).not.toHaveProperty('signing_secret');
+      expect(rowProps).not.toHaveProperty('webhook_secret_hash');
+      expect(rowProps).not.toHaveProperty('webhook_secret');
+
+      expect(writeProps).toHaveProperty('signing_secret');
+      expect(writeProps).toHaveProperty('webhook_secret');
+      expect(writeProps).not.toHaveProperty('webhook_secret_hash');
+      expect(writeProps).not.toHaveProperty('last_scheduled_at');
+      expect(writeProps).not.toHaveProperty('created_at');
+
+      expect(updateProps).toHaveProperty('signing_secret');
+      expect(updateProps).toHaveProperty('webhook_secret');
+      expect(updateProps).not.toHaveProperty('webhook_secret_hash');
+      expect(updateProps).not.toHaveProperty('last_scheduled_at');
+      expect(updateProps).not.toHaveProperty('created_at');
+
+      // MCP list_tables conceals secrets from readableColumns while exposing signing_secret & webhook_secret in writableColumns
+      const mcpRes = await request(server.app)
+        .post('/system/mcp')
+        .set('Authorization', `Bearer ${adminAiApiToken}`)
+        .send({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: {
+            name: 'list_tables',
+            arguments: { includeSystemTables: true },
+          },
+        })
+        .expect(200);
+
+      const mcpParsed = parseToolText<{
+        tables: Array<{
+          name: string;
+          readableColumns: Array<{ name: string }>;
+          writableColumns: string[];
+        }>;
+      }>(readBody<JsonRpcEnvelope<McpToolCallEnvelopeResult>>(mcpRes));
+      expect(mcpParsed.isError).toBe(false);
+      const mcpTriggers = mcpParsed.data.tables.find((t) => t.name === 'system_triggers');
+      expect(mcpTriggers).toBeDefined();
+      const mcpReadableNames = (mcpTriggers?.readableColumns ?? []).map((c) => c.name);
+      expect(mcpReadableNames).not.toContain('signing_secret');
+      expect(mcpReadableNames).not.toContain('webhook_secret_hash');
+      expect(mcpReadableNames).not.toContain('webhook_secret');
+      expect(mcpTriggers?.writableColumns).toContain('signing_secret');
+      expect(mcpTriggers?.writableColumns).toContain('webhook_secret');
+      expect(mcpTriggers?.writableColumns).not.toContain('webhook_secret_hash');
+
+      // Clean up test trigger
+      await request(server.app)
+        .delete(`/system/triggers/${triggerId}`)
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(200);
+    });
+
+    it('rejects invalid trigger configurations and immutable column mutations with 422 VALIDATION_ERROR', async () => {
+      // Create a suspended user to test inactive run_as_user_id
+      const suspendedUserRes = await request(server.app)
+        .post('/system/users')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          email: 'suspended-bot@example.com',
+          kind: 'ai',
+          is_admin: false,
+          status: 'suspended',
+        })
+        .expect(201);
+      const suspendedUserId =
+        readBody<ApiItemResponse<{ id: string }>>(suspendedUserRes).data.id;
+
+      const invalidCreatePayloads: Array<{
+        label: string;
+        body: Record<string, unknown>;
+      }> = [
+        {
+          label: 'UUID slug',
+          body: {
+            name: 'Invalid UUID Slug',
+            slug: '550e8400-e29b-41d4-a716-446655440000',
+            kind: 'endpoint',
+            endpoint_auth: 'public',
+            run_as: 'none',
+            target_url: receiverUrl('/hooks/invalid'),
+            signing_secret: SIGNING_SECRET,
+          },
+        },
+        {
+          label: 'uppercase slug',
+          body: {
+            name: 'Invalid Uppercase Slug',
+            slug: 'Invalid-Upper-Slug',
+            kind: 'endpoint',
+            endpoint_auth: 'public',
+            run_as: 'none',
+            target_url: receiverUrl('/hooks/invalid'),
+            signing_secret: SIGNING_SECRET,
+          },
+        },
+        {
+          label: 'invalid cron expression',
+          body: {
+            name: 'Invalid Cron',
+            kind: 'schedule',
+            cron: '99 25 * * *',
+            run_as: 'none',
+            target_url: receiverUrl('/hooks/invalid'),
+            signing_secret: SIGNING_SECRET,
+          },
+        },
+        {
+          label: 'schedule with run_as=actor',
+          body: {
+            name: 'Schedule Actor Invalid',
+            kind: 'schedule',
+            cron: '0 2 * * *',
+            run_as: 'actor',
+            target_url: receiverUrl('/hooks/invalid'),
+            signing_secret: SIGNING_SECRET,
+          },
+        },
+        {
+          label: 'endpoint_auth=secret missing webhook_secret',
+          body: {
+            name: 'Secret Endpoint Missing Secret',
+            kind: 'endpoint',
+            endpoint_auth: 'secret',
+            run_as: 'none',
+            target_url: receiverUrl('/hooks/invalid'),
+            signing_secret: SIGNING_SECRET,
+          },
+        },
+        {
+          label: 'data trigger with malformed filter operator',
+          body: {
+            name: 'Data Bad Filter Op',
+            kind: 'data',
+            table_name: 'orders',
+            actions: ['create'],
+            filter: { status: { _notARealOperator: 'paid' } },
+            run_as: 'none',
+            target_url: receiverUrl('/hooks/invalid'),
+            signing_secret: SIGNING_SECRET,
+          },
+        },
+        {
+          label: 'data trigger with filter referencing unknown column',
+          body: {
+            name: 'Data Unknown Filter Column',
+            kind: 'data',
+            table_name: 'orders',
+            actions: ['create'],
+            filter: { imaginary_column: { _equals: 'paid' } },
+            run_as: 'none',
+            target_url: receiverUrl('/hooks/invalid'),
+            signing_secret: SIGNING_SECRET,
+          },
+        },
+        {
+          label: 'data trigger with unknown watch_columns',
+          body: {
+            name: 'Data Unknown Watch Column',
+            kind: 'data',
+            table_name: 'orders',
+            actions: ['update'],
+            watch_columns: ['status', 'does_not_exist'],
+            run_as: 'none',
+            target_url: receiverUrl('/hooks/invalid'),
+            signing_secret: SIGNING_SECRET,
+          },
+        },
+        {
+          label: 'inactive (suspended) run_as_user_id',
+          body: {
+            name: 'Inactive Bot Trigger',
+            kind: 'data',
+            table_name: 'orders',
+            actions: ['create'],
+            run_as: 'user',
+            run_as_user_id: suspendedUserId,
+            target_url: receiverUrl('/hooks/invalid'),
+            signing_secret: SIGNING_SECRET,
+          },
+        },
+        {
+          label: 'immutable last_scheduled_at on create',
+          body: {
+            name: 'Spoofed Schedule Timestamp',
+            kind: 'schedule',
+            cron: '0 2 * * *',
+            run_as: 'none',
+            last_scheduled_at: '2030-01-01T00:00:00.000Z',
+            target_url: receiverUrl('/hooks/invalid'),
+            signing_secret: SIGNING_SECRET,
+          },
+        },
+        {
+          label: 'immutable created_at on create',
+          body: {
+            name: 'Spoofed Created Timestamp',
+            kind: 'schedule',
+            cron: '0 2 * * *',
+            run_as: 'none',
+            created_at: '2020-01-01T00:00:00.000Z',
+            target_url: receiverUrl('/hooks/invalid'),
+            signing_secret: SIGNING_SECRET,
+          },
+        },
+      ];
+
+      for (const testCase of invalidCreatePayloads) {
+        const res = await request(server.app)
+          .post('/system/triggers')
+          .set('Authorization', `Bearer ${adminAccessToken}`)
+          .send(testCase.body);
+        expect(res.status, testCase.label).toBe(422);
+        expect(readBody<ApiErrorResponse>(res).error.code, testCase.label).toBe(
+          'VALIDATION_ERROR',
+        );
+      }
+
+      // Create a valid trigger and verify mutating immutable columns (last_scheduled_at, created_at) rejects with 422
+      const validRes = await request(server.app)
+        .post('/system/triggers')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          name: 'Immutable Check Trigger',
+          kind: 'schedule',
+          cron: '0 3 * * *',
+          run_as: 'none',
+          target_url: receiverUrl('/hooks/immutable-check'),
+          signing_secret: SIGNING_SECRET,
+        })
+        .expect(201);
+      const validId = readBody<ApiItemResponse<{ id: string }>>(validRes).data.id;
+
+      for (const immutablePatch of [
+        { last_scheduled_at: '2026-12-01T03:00:00.000Z' },
+        { created_at: '2025-01-01T00:00:00.000Z' },
+        { webhook_secret_hash: 'deadbeef' },
+      ]) {
+        const mutRes = await request(server.app)
+          .patch(`/system/triggers/${validId}`)
+          .set('Authorization', `Bearer ${adminAccessToken}`)
+          .send(immutablePatch)
+          .expect(422);
+        expect(readBody<ApiErrorResponse>(mutRes).error.code).toBe('VALIDATION_ERROR');
+      }
+
+      // Switching an endpoint trigger to endpoint_auth='secret' via PATCH without webhook_secret rejects with 422
+      const pubSwitchRes = await request(server.app)
+        .post('/system/triggers')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          name: 'Switch To Secret Check',
+          kind: 'endpoint',
+          endpoint_auth: 'public',
+          run_as: 'none',
+          target_url: receiverUrl('/hooks/switch-secret'),
+          signing_secret: SIGNING_SECRET,
+        })
+        .expect(201);
+      const pubSwitchId = readBody<ApiItemResponse<{ id: string }>>(pubSwitchRes).data.id;
+
+      await request(server.app)
+        .patch(`/system/triggers/${pubSwitchId}`)
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({ endpoint_auth: 'secret' })
+        .expect(422);
+
+      await request(server.app)
+        .delete('/system/triggers')
+        .query({ filter: JSON.stringify({ id: { _in: [validId, pubSwitchId] } }) })
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(200);
+    });
+
+    it('supports bulk PATCH /system/triggers?filter=... (400 if filter omitted) and conceals /system/triggers and /system/jobs as 404 for non-admins', async () => {
+      const t1Res = await request(server.app)
+        .post('/system/triggers')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          name: 'bulk-toggle-1',
+          kind: 'endpoint',
+          endpoint_auth: 'public',
+          run_as: 'none',
+          target_url: receiverUrl('/hooks/bulk-1'),
+          signing_secret: SIGNING_SECRET,
+        })
+        .expect(201);
+      const t2Res = await request(server.app)
+        .post('/system/triggers')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          name: 'bulk-toggle-2',
+          kind: 'endpoint',
+          endpoint_auth: 'public',
+          run_as: 'none',
+          target_url: receiverUrl('/hooks/bulk-2'),
+          signing_secret: SIGNING_SECRET,
+        })
+        .expect(201);
+
+      const t1Id = readBody<ApiItemResponse<{ id: string }>>(t1Res).data.id;
+      const t2Id = readBody<ApiItemResponse<{ id: string }>>(t2Res).data.id;
+
+      // Omitting filter on bulk PATCH returns 400 BAD_REQUEST
+      const missingFilterRes = await request(server.app)
+        .patch('/system/triggers')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({ enabled: false })
+        .expect(400);
+      expect(readBody<ApiErrorResponse>(missingFilterRes).error.code).toBe('BAD_REQUEST');
+
+      // Bulk disable matching triggers
+      const bulkDisableRes = await request(server.app)
+        .patch('/system/triggers')
+        .query({
+          filter: JSON.stringify({ name: { _startsWith: 'bulk-toggle-' } }),
+        })
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({ enabled: false })
+        .expect(200);
+
+      const disabledRows =
+        readBody<ApiListResponse<{ id: string; enabled: boolean }>>(bulkDisableRes).data;
+      expect(disabledRows).toHaveLength(2);
+      expect(disabledRows.every((r) => !r.enabled)).toBe(true);
+
+      // Non-admin receives 404 NOT_FOUND on /system/triggers and /system/jobs
+      for (const checkReq of [
+        request(server.app)
+          .get('/system/triggers')
+          .set('Authorization', `Bearer ${humanAccessToken}`),
+        request(server.app)
+          .post('/system/triggers')
+          .set('Authorization', `Bearer ${humanAccessToken}`)
+          .send({ name: 'denied' }),
+        request(server.app)
+          .patch('/system/triggers')
+          .query({ filter: JSON.stringify({ enabled: { _equals: false } }) })
+          .set('Authorization', `Bearer ${humanAccessToken}`)
+          .send({ enabled: true }),
+        request(server.app)
+          .get('/system/jobs')
+          .set('Authorization', `Bearer ${humanAccessToken}`),
+        request(server.app)
+          .post(`/system/jobs/${t1Id}/retry`)
+          .set('Authorization', `Bearer ${humanAccessToken}`),
+      ]) {
+        const denied = await checkReq.expect(404);
+        expect(readBody<ApiErrorResponse>(denied).error.code).toBe('NOT_FOUND');
+      }
+
+      // Cleanup
+      await request(server.app)
+        .delete('/system/triggers')
+        .query({
+          filter: JSON.stringify({ id: { _in: [t1Id, t2Id] } }),
+        })
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(200);
+    });
+  });
+
+  describe('2. data Triggers, Rollback Safety, watch_columns, Dynamic Permissions & Callback Tokens', () => {
+    it('delivers signed webhooks on create, update, and delete with valid X-Baas-Signature and X-Baas-Signature-256', async () => {
+      const trigRes = await request(server.app)
+        .post('/system/triggers')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          name: 'Orders Lifecycle Trigger',
+          kind: 'data',
+          table_name: 'orders',
+          actions: ['create', 'update', 'delete'],
+          run_as: 'none',
+          target_url: receiverUrl('/hooks/orders-crud'),
+          signing_secret: SIGNING_SECRET,
+        })
+        .expect(201);
+      const triggerId = readBody<ApiItemResponse<{ id: string }>>(trigRes).data.id;
+
+      // 1. CREATE
+      const createOrderRes = await request(server.app)
+        .post('/orders')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({ title: 'Widget Order', status: 'pending', amount: 250 })
+        .expect(201);
+      const orderId = readBody<ApiItemResponse<{ id: string }>>(createOrderRes).data.id;
+
+      const createDelivery = await getReceiver().waitForDelivery(
+        (d) =>
+          d.path === '/hooks/orders-crud' &&
+          d.envelope.event === 'data.create' &&
+          readRecordField(d.envelope, 'id') === orderId,
+      );
+
+      // Verify both signature headers against rawBody!
+      expect(
+        verifySignedWebhookSignature({
+          rawBody: createDelivery.rawBody,
+          signatureHeader: createDelivery.headers['x-baas-signature'] ?? '',
+          signingSecret: SIGNING_SECRET,
+        }),
+      ).toBe(true);
+      const expectedSha256 = createHmac('sha256', SIGNING_SECRET)
+        .update(createDelivery.rawBody, 'utf8')
+        .digest('hex');
+      expect(createDelivery.headers['x-baas-signature-256']).toBe(expectedSha256);
+      expect(createDelivery.headers['x-baas-event']).toBe('data.create');
+      expect(createDelivery.headers['x-baas-event-id']).toBe(createDelivery.envelope.id);
+      expect(createDelivery.envelope.auth).toBeNull();
+      expect(createDelivery.envelope.data).toMatchObject({
+        table: 'orders',
+        action: 'create',
+        previous_record: null,
+        record: {
+          id: orderId,
+          title: 'Widget Order',
+          status: 'pending',
+          amount: 250,
+        },
+      });
+
+      // 2. UPDATE
+      await request(server.app)
+        .patch(`/orders/${orderId}`)
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({ status: 'paid', amount: 300 })
+        .expect(200);
+
+      const updateDelivery = await getReceiver().waitForDelivery(
+        (d) =>
+          d.path === '/hooks/orders-crud' &&
+          d.envelope.event === 'data.update' &&
+          readRecordField(d.envelope, 'id') === orderId,
+      );
+      expect(
+        verifySignedWebhookSignature({
+          rawBody: updateDelivery.rawBody,
+          signatureHeader: updateDelivery.headers['x-baas-signature'] ?? '',
+          signingSecret: SIGNING_SECRET,
+        }),
+      ).toBe(true);
+      expect(updateDelivery.headers['x-baas-signature-256']).toBe(
+        createHmac('sha256', SIGNING_SECRET)
+          .update(updateDelivery.rawBody, 'utf8')
+          .digest('hex'),
+      );
+      expect(updateDelivery.envelope.data).toMatchObject({
+        table: 'orders',
+        action: 'update',
+        record: { id: orderId, status: 'paid', amount: 300 },
+        previous_record: { id: orderId, status: 'pending', amount: 250 },
+      });
+
+      // 3. DELETE
+      await request(server.app)
+        .delete(`/orders/${orderId}`)
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(200);
+
+      const deleteDelivery = await getReceiver().waitForDelivery(
+        (d) =>
+          d.path === '/hooks/orders-crud' &&
+          d.envelope.event === 'data.delete' &&
+          readRecordField(d.envelope, 'id') === orderId,
+      );
+      expect(
+        verifySignedWebhookSignature({
+          rawBody: deleteDelivery.rawBody,
+          signatureHeader: deleteDelivery.headers['x-baas-signature'] ?? '',
+          signingSecret: SIGNING_SECRET,
+        }),
+      ).toBe(true);
+      expect(deleteDelivery.envelope.data).toMatchObject({
+        table: 'orders',
+        action: 'delete',
+        previous_record: null,
+        record: { id: orderId, status: 'paid', amount: 300 },
+      });
+
+      await request(server.app)
+        .delete(`/system/triggers/${triggerId}`)
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(200);
+    });
+
+    it('enqueues zero system_jobs rows and delivers zero webhooks on rolled-back batch writes and checkFilter rejections', async () => {
+      // Grant humanUserId create permission on orders with checkFilter amount <= 1000
+      const polRes = await request(server.app)
+        .post('/system/policies')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          name: 'human-orders-capped-create',
+          rules: [
+            {
+              table: 'orders',
+              action: 'create',
+              fields: ['title', 'status', 'amount'],
+              checkFilter: { amount: { _lessThanOrEquals: 1000 } },
+            },
+            {
+              table: 'orders',
+              action: 'read',
+              fields: '*',
+            },
+          ],
+        })
+        .expect(201);
+      const policyId = readBody<ApiItemResponse<{ id: string }>>(polRes).data.id;
+
+      await request(server.app)
+        .post('/system/user_policies')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({ user_id: humanUserId, policy_id: policyId })
+        .expect(201);
+
+      const trigRes = await request(server.app)
+        .post('/system/triggers')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          name: 'Rollback Safety Trigger',
+          kind: 'data',
+          table_name: 'orders',
+          actions: ['create', 'update', 'delete'],
+          run_as: 'none',
+          target_url: receiverUrl('/hooks/rollback-safety'),
+          signing_secret: SIGNING_SECRET,
+        })
+        .expect(201);
+      const triggerId = readBody<ApiItemResponse<{ id: string }>>(trigRes).data.id;
+
+      // 1. Failing step 2 in POST /system/batch rolls back step 1 AND any trigger job
+      await request(server.app)
+        .post('/system/batch')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          operations: [
+            {
+              action: 'create',
+              table: 'orders',
+              data: { title: 'Rolled Back Step 1', status: 'pending', amount: 100 },
+            },
+            {
+              action: 'create',
+              table: 'orders',
+              data: { status: 'pending', amount: 200 }, // missing NOT NULL title -> 422 rollback!
+            },
+          ],
+        })
+        .expect(422);
+
+      // 2. checkFilter rejection rolls back INSERT before commit
+      await request(server.app)
+        .post('/orders')
+        .set('Authorization', `Bearer ${humanAccessToken}`)
+        .send({ title: 'Over Budget Order', status: 'pending', amount: 5000 })
+        .expect(422);
+
+      await runServerTickNow();
+
+      const jobsRes = await request(server.app)
+        .get('/system/jobs')
+        .query({ filter: JSON.stringify({ trigger_id: { _equals: triggerId } }) })
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(200);
+      expect(readBody<ApiListResponse>(jobsRes).data).toHaveLength(0);
+      expect(getReceiver().deliveriesForPath('/hooks/rollback-safety')).toHaveLength(0);
+
+      await request(server.app)
+        .delete(`/system/triggers/${triggerId}`)
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(200);
+      await request(server.app)
+        .delete(`/system/policies/${policyId}`)
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(200);
+    });
+
+    it('honors watch_columns: updating an unwatched column skips enqueueing while updating a watched column sends record and previous_record', async () => {
+      const orderRes = await request(server.app)
+        .post('/orders')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          title: 'Watched Order',
+          status: 'draft',
+          notes: 'initial',
+          amount: 50,
+        })
+        .expect(201);
+      const orderId = readBody<ApiItemResponse<{ id: string }>>(orderRes).data.id;
+
+      const trigRes = await request(server.app)
+        .post('/system/triggers')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          name: 'Watch Status Only',
+          kind: 'data',
+          table_name: 'orders',
+          actions: ['update'],
+          watch_columns: ['status'],
+          run_as: 'none',
+          target_url: receiverUrl('/hooks/watch-status'),
+          signing_secret: SIGNING_SECRET,
+        })
+        .expect(201);
+      const triggerId = readBody<ApiItemResponse<{ id: string }>>(trigRes).data.id;
+
+      // Updating unwatched column "notes" (and even setting status to identical value 'draft') must NOT enqueue a job
+      await request(server.app)
+        .patch(`/orders/${orderId}`)
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({ notes: 'updated unwatched note', status: 'draft' })
+        .expect(200);
+
+      await runServerTickNow();
+
+      const afterUnwatchedJobs = await request(server.app)
+        .get('/system/jobs')
+        .query({ filter: JSON.stringify({ trigger_id: { _equals: triggerId } }) })
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(200);
+      expect(readBody<ApiListResponse>(afterUnwatchedJobs).data).toHaveLength(0);
+      expect(getReceiver().deliveriesForPath('/hooks/watch-status')).toHaveLength(0);
+
+      // Updating watched column "status" enqueues job with both record and previous_record
+      await request(server.app)
+        .patch(`/orders/${orderId}`)
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({ status: 'shipped' })
+        .expect(200);
+
+      const watchedDelivery = await getReceiver().waitForDelivery(
+        (d) => d.path === '/hooks/watch-status',
+      );
+      expect(watchedDelivery.envelope.event).toBe('data.update');
+      expect(watchedDelivery.envelope.data).toMatchObject({
+        table: 'orders',
+        action: 'update',
+        record: {
+          id: orderId,
+          status: 'shipped',
+          notes: 'updated unwatched note',
+        },
+        previous_record: {
+          id: orderId,
+          status: 'draft',
+          notes: 'updated unwatched note',
+        },
+      });
+
+      await request(server.app)
+        .delete(`/system/triggers/${triggerId}`)
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(200);
+    });
+
+    it('enforces dynamic permissions (column concealment, conditional null masking, relational SQL rowFilter, unreadable skip) and live callback tokens over REST and MCP', async () => {
+      // Create one public project and one private project
+      const pubProjRes = await request(server.app)
+        .post('/projects')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({ name: 'Public Roadmap', is_public: true })
+        .expect(201);
+      const privProjRes = await request(server.app)
+        .post('/projects')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({ name: 'Stealth R&D', is_public: false })
+        .expect(201);
+
+      const publicProjectId =
+        readBody<ApiItemResponse<{ id: string }>>(pubProjRes).data.id;
+      const privateProjectId =
+        readBody<ApiItemResponse<{ id: string }>>(privProjRes).data.id;
+
+      // Configure AI bot policy:
+      // - Read projects
+      // - Read tasks ONLY when relational project.is_public == true, concealing secret_audit_code,
+      //   and masking internal_estimate to null unless status == 'approved'
+      // - Update tasks ONLY on notes & status (with checkFilter status in ['open', 'triaged', 'approved'])
+      const aiPolRes = await request(server.app)
+        .post('/system/policies')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          name: 'ai-bot-tasks-dynamic-policy',
+          rules: [
+            {
+              table: 'projects',
+              action: 'read',
+              fields: ['id', 'name', 'is_public'],
+            },
+            {
+              table: 'tasks',
+              action: 'read',
+              fields: ['id', 'project_id', 'title', 'status', 'notes'],
+              rowFilter: { project: { is_public: { _equals: true } } },
+            },
+            {
+              table: 'tasks',
+              action: 'read',
+              fields: ['internal_estimate'],
+              rowFilter: {
+                _and: [
+                  { project: { is_public: { _equals: true } } },
+                  { status: { _equals: 'approved' } },
+                ],
+              },
+            },
+            {
+              table: 'tasks',
+              action: 'update',
+              fields: ['notes', 'status'],
+              rowFilter: { project: { is_public: { _equals: true } } },
+              checkFilter: { status: { _in: ['open', 'triaged', 'approved'] } },
+            },
+          ],
+        })
+        .expect(201);
+      const aiPolicyId = readBody<ApiItemResponse<{ id: string }>>(aiPolRes).data.id;
+
+      await request(server.app)
+        .post('/system/user_policies')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({ user_id: aiBotUserId, policy_id: aiPolicyId })
+        .expect(201);
+
+      // Configure human user policy for run_as: 'actor' test:
+      // - Can create/read/update own tasks (owner_id == $CURRENT_USER), concealing secret_audit_code
+      const humanPolRes = await request(server.app)
+        .post('/system/policies')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          name: 'human-actor-tasks-policy',
+          rules: [
+            {
+              table: 'tasks',
+              action: 'create',
+              fields: ['project_id', 'title', 'status', 'notes', 'owner_id'],
+              checkFilter: { owner_id: { _equals: '$CURRENT_USER' } },
+            },
+            {
+              table: 'tasks',
+              action: 'read',
+              fields: ['id', 'project_id', 'title', 'status', 'notes', 'owner_id'],
+              rowFilter: { owner_id: { _equals: '$CURRENT_USER' } },
+            },
+            {
+              table: 'tasks',
+              action: 'update',
+              fields: ['notes'],
+              rowFilter: { owner_id: { _equals: '$CURRENT_USER' } },
+            },
+          ],
+        })
+        .expect(201);
+      const humanPolicyId =
+        readBody<ApiItemResponse<{ id: string }>>(humanPolRes).data.id;
+
+      await request(server.app)
+        .post('/system/user_policies')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({ user_id: humanUserId, policy_id: humanPolicyId })
+        .expect(201);
+
+      // Create AI bot trigger (run_as: 'user' -> aiBotUserId)
+      const aiTrigRes = await request(server.app)
+        .post('/system/triggers')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          name: 'AI Bot Scoped Tasks Trigger',
+          kind: 'data',
+          table_name: 'tasks',
+          actions: ['create', 'update', 'delete'],
+          run_as: 'user',
+          run_as_user_id: aiBotUserId,
+          target_url: receiverUrl('/hooks/ai-bot-tasks'),
+          signing_secret: SIGNING_SECRET,
+        })
+        .expect(201);
+      const aiTriggerId = readBody<ApiItemResponse<{ id: string }>>(aiTrigRes).data.id;
+
+      // Create Actor trigger (run_as: 'actor')
+      const actorTrigRes = await request(server.app)
+        .post('/system/triggers')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          name: 'Actor Scoped Tasks Trigger',
+          kind: 'data',
+          table_name: 'tasks',
+          actions: ['create'],
+          run_as: 'actor',
+          target_url: receiverUrl('/hooks/actor-tasks'),
+          signing_secret: SIGNING_SECRET,
+        })
+        .expect(201);
+      const actorTriggerId =
+        readBody<ApiItemResponse<{ id: string }>>(actorTrigRes).data.id;
+
+      // Receiver callback for AI Bot: uses envelope.auth.token over POST /system/mcp (tools/call update_record)
+      const mcpCallbackResults: Array<{
+        allowedCallError: boolean;
+        deniedFieldCallError: boolean;
+      }> = [];
+
+      getReceiver().setHandler('/hooks/ai-bot-tasks', async (captured) => {
+        if (captured.envelope.event !== 'data.create') {
+          return { status: 200, body: { skippedCallback: true } };
+        }
+        const auth = captured.envelope.auth;
+        if (!auth) {
+          throw new Error('Expected auth block on run_as=user envelope');
+        }
+        const taskId = String(readRecordField(captured.envelope, 'id'));
+
+        // 1. Permitted MCP update_record call using callback JWT
+        const okResp = await fetch(`${auth.baas_url}/system/mcp`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${auth.token}`,
+          },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 'cb-1',
+            method: 'tools/call',
+            params: {
+              name: 'update_record',
+              arguments: {
+                table: 'tasks',
+                id: taskId,
+                data: { notes: 'triaged-via-mcp-callback' },
+              },
+            },
+          }),
+        });
+        const okJson =
+          (await okResp.json()) as JsonRpcEnvelope<McpToolCallEnvelopeResult>;
+        const okParsed = parseToolText(okJson);
+
+        // 2. Unpermitted field update via MCP must fail live policy check
+        const deniedResp = await fetch(`${auth.baas_url}/system/mcp`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${auth.token}`,
+          },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 'cb-2',
+            method: 'tools/call',
+            params: {
+              name: 'update_record',
+              arguments: {
+                table: 'tasks',
+                id: taskId,
+                data: { secret_audit_code: 'UNAUTHORIZED_WRITE' },
+              },
+            },
+          }),
+        });
+        const deniedJson =
+          (await deniedResp.json()) as JsonRpcEnvelope<McpToolCallEnvelopeResult>;
+        const deniedParsed = parseToolText(deniedJson);
+
+        mcpCallbackResults.push({
+          allowedCallError: okParsed.isError,
+          deniedFieldCallError: deniedParsed.isError,
+        });
+
+        return { status: 200, body: { mcpCallbackDone: true } };
+      });
+
+      // Receiver callback for Human Actor: uses envelope.auth.token over REST PATCH /tasks/:id
+      const restCallbackStatuses: Array<{ allowedStatus: number; deniedStatus: number }> =
+        [];
+
+      getReceiver().setHandler('/hooks/actor-tasks', async (captured) => {
+        const auth = captured.envelope.auth;
+        if (!auth || captured.envelope.actor.id !== humanUserId) {
+          return { status: 200, body: { ignoredAdminEvent: true } };
+        }
+        const taskId = String(readRecordField(captured.envelope, 'id'));
+
+        const okResp = await fetch(`${auth.baas_url}/tasks/${taskId}`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${auth.token}`,
+          },
+          body: JSON.stringify({ notes: 'updated-via-rest-actor-callback' }),
+        });
+
+        const deniedResp = await fetch(`${auth.baas_url}/tasks/${taskId}`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${auth.token}`,
+          },
+          body: JSON.stringify({ status: 'approved' }), // human only allowed to update 'notes'
+        });
+
+        restCallbackStatuses.push({
+          allowedStatus: okResp.status,
+          deniedStatus: deniedResp.status,
+        });
+
+        return { status: 200, body: { restCallbackDone: true } };
+      });
+
+      // A. Create task in PRIVATE project -> aiBotUserId cannot read via relational rowFilter -> skipped!
+      const privTaskRes = await request(server.app)
+        .post('/tasks')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          project_id: privateProjectId,
+          title: 'Confidential Spec',
+          status: 'approved',
+          internal_estimate: 999,
+          secret_audit_code: 'EYES-ONLY',
+        })
+        .expect(201);
+      const privTaskId = readBody<ApiItemResponse<{ id: string }>>(privTaskRes).data.id;
+
+      await runServerTickNow();
+      expect(getReceiver().deliveriesForPath('/hooks/ai-bot-tasks')).toHaveLength(0);
+
+      // B. Admin creates task in PUBLIC project with status='open' ->
+      //    aiBotUserId CAN read via relational rowFilter, secret_audit_code is concealed,
+      //    internal_estimate is masked to null (status != 'approved'), and MCP callback runs!
+      const pubTaskRes = await request(server.app)
+        .post('/tasks')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          project_id: publicProjectId,
+          title: 'Ship Triggers',
+          status: 'open',
+          notes: 'initial',
+          internal_estimate: 42,
+          secret_audit_code: 'AUDIT-777',
+        })
+        .expect(201);
+      const pubTaskId = readBody<ApiItemResponse<{ id: string }>>(pubTaskRes).data.id;
+
+      const aiCreateDelivery = await getReceiver().waitForDelivery(
+        (d) =>
+          d.path === '/hooks/ai-bot-tasks' &&
+          d.envelope.event === 'data.create' &&
+          readRecordField(d.envelope, 'id') === pubTaskId,
+      );
+
+      const aiCreateRecord = aiCreateDelivery.envelope.data.record as Record<
+        string,
+        unknown
+      >;
+      expect(aiCreateRecord).not.toHaveProperty('secret_audit_code');
+      expect(aiCreateRecord.internal_estimate).toBeNull();
+      expect(aiCreateRecord.title).toBe('Ship Triggers');
+      expect(aiCreateDelivery.envelope.auth?.user_id).toBe(aiBotUserId);
+
+      expect(mcpCallbackResults).toEqual([
+        { allowedCallError: false, deniedFieldCallError: true },
+      ]);
+
+      // Verify MCP callback updated notes on pubTaskId in Postgres
+      const checkTaskAfterMcp = await request(server.app)
+        .get(`/tasks/${pubTaskId}`)
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(200);
+      expect(
+        readBody<ApiItemResponse<{ notes: string }>>(checkTaskAfterMcp).data.notes,
+      ).toBe('triaged-via-mcp-callback');
+
+      // C. Admin updates pubTaskId to status='approved' -> internal_estimate unmasked (42) on record, null on previous_record!
+      await request(server.app)
+        .patch(`/tasks/${pubTaskId}`)
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({ status: 'approved' })
+        .expect(200);
+
+      const aiUpdateDelivery = await getReceiver().waitForDelivery(
+        (d) =>
+          d.path === '/hooks/ai-bot-tasks' &&
+          d.envelope.event === 'data.update' &&
+          readRecordField(d.envelope, 'status') === 'approved',
+      );
+      const updRec = aiUpdateDelivery.envelope.data.record as Record<string, unknown>;
+      const prevRec = aiUpdateDelivery.envelope.data.previous_record as Record<
+        string,
+        unknown
+      >;
+      expect(updRec).not.toHaveProperty('secret_audit_code');
+      expect(prevRec).not.toHaveProperty('secret_audit_code');
+      expect(updRec.internal_estimate).toBe(42);
+      expect(prevRec.internal_estimate).toBeNull();
+
+      // C2. Deleting private task is skipped; deleting approved public task evaluates relational snapshot & masks/conceals properly!
+      await request(server.app)
+        .delete(`/tasks/${privTaskId}`)
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(200);
+      await runServerTickNow();
+      expect(
+        getReceiver()
+          .deliveriesForPath('/hooks/ai-bot-tasks')
+          .filter((d) => d.envelope.event === 'data.delete'),
+      ).toHaveLength(0);
+
+      await request(server.app)
+        .delete(`/tasks/${pubTaskId}`)
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(200);
+      const aiDeleteDelivery = await getReceiver().waitForDelivery(
+        (d) =>
+          d.path === '/hooks/ai-bot-tasks' &&
+          d.envelope.event === 'data.delete' &&
+          readRecordField(d.envelope, 'id') === pubTaskId,
+      );
+      const delRec = aiDeleteDelivery.envelope.data.record as Record<string, unknown>;
+      expect(delRec).not.toHaveProperty('secret_audit_code');
+      expect(delRec.internal_estimate).toBe(42);
+      expect(aiDeleteDelivery.envelope.data.previous_record).toBeNull();
+
+      // D. Human user creates own task -> run_as='actor' conceals secret_audit_code & internal_estimate and writes back via REST
+      const humanTaskRes = await request(server.app)
+        .post('/tasks')
+        .set('Authorization', `Bearer ${humanAccessToken}`)
+        .send({
+          project_id: privateProjectId,
+          title: 'Human Owned Task',
+          status: 'open',
+          notes: 'before-rest-cb',
+          owner_id: humanUserId,
+        })
+        .expect(201);
+      const humanTaskId = readBody<ApiItemResponse<{ id: string }>>(humanTaskRes).data.id;
+
+      const actorDelivery = await getReceiver().waitForDelivery(
+        (d) =>
+          d.path === '/hooks/actor-tasks' &&
+          readRecordField(d.envelope, 'id') === humanTaskId,
+      );
+      const actorRecord = actorDelivery.envelope.data.record as Record<string, unknown>;
+      expect(actorRecord).not.toHaveProperty('secret_audit_code');
+      expect(actorRecord).not.toHaveProperty('internal_estimate');
+      expect(actorDelivery.envelope.actor).toEqual({
+        id: humanUserId,
+        kind: 'human',
+      });
+      expect(actorDelivery.envelope.auth?.user_id).toBe(humanUserId);
+      expect(restCallbackStatuses).toEqual([{ allowedStatus: 200, deniedStatus: 422 }]);
+
+      const verifyHumanTask = await request(server.app)
+        .get(`/tasks/${humanTaskId}`)
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(200);
+      expect(
+        readBody<ApiItemResponse<{ notes: string }>>(verifyHumanTask).data.notes,
+      ).toBe('updated-via-rest-actor-callback');
+
+      // Cleanup triggers & policies
+      await request(server.app)
+        .delete('/system/triggers')
+        .query({
+          filter: JSON.stringify({ id: { _in: [aiTriggerId, actorTriggerId] } }),
+        })
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(200);
+      await request(server.app)
+        .delete('/system/policies')
+        .query({
+          filter: JSON.stringify({ id: { _in: [aiPolicyId, humanPolicyId] } }),
+        })
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(200);
+    });
+  });
+
+  describe('3. Three-Layer Infinite Loop Protection', () => {
+    it('prevents self-reentry via trg_ids when a webhook callback writes back to its own watched table', async () => {
+      const trigRes = await request(server.app)
+        .post('/system/triggers')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          name: 'Self Loop Guard Trigger',
+          kind: 'data',
+          table_name: 'orders',
+          actions: ['create', 'update'],
+          run_as: 'user',
+          run_as_user_id: adminUserId,
+          target_url: receiverUrl('/hooks/self-loop'),
+          signing_secret: SIGNING_SECRET,
+        })
+        .expect(201);
+      const triggerId = readBody<ApiItemResponse<{ id: string }>>(trigRes).data.id;
+
+      let callbackPatchStatus = 0;
+      getReceiver().setHandler('/hooks/self-loop', async (captured) => {
+        const auth = captured.envelope.auth;
+        if (!auth) {
+          throw new Error('Expected callback auth token');
+        }
+        const recId = String(readRecordField(captured.envelope, 'id'));
+        const patchResp = await fetch(`${auth.baas_url}/orders/${recId}`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${auth.token}`,
+          },
+          body: JSON.stringify({ notes: 'stamped-by-self-callback' }),
+        });
+        callbackPatchStatus = patchResp.status;
+        return { status: 200, body: { stamped: true } };
+      });
+
+      const createOrderRes = await request(server.app)
+        .post('/orders')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({ title: 'Loop Test Order', status: 'pending', amount: 75 })
+        .expect(201);
+      const orderId = readBody<ApiItemResponse<{ id: string }>>(createOrderRes).data.id;
+
+      await getReceiver().waitForDelivery((d) => d.path === '/hooks/self-loop');
+      await runServerTickNow();
+
+      expect(callbackPatchStatus).toBe(200);
+
+      // Verify row was updated by the callback
+      const orderCheck = await request(server.app)
+        .get(`/orders/${orderId}`)
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(200);
+      expect(readBody<ApiItemResponse<{ notes: string }>>(orderCheck).data.notes).toBe(
+        'stamped-by-self-callback',
+      );
+
+      // Verify ONLY the initial data.create job was enqueued (zero re-triggered data.update jobs!)
+      const jobsRes = await request(server.app)
+        .get('/system/jobs')
+        .query({ filter: JSON.stringify({ trigger_id: { _equals: triggerId } }) })
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(200);
+      const jobs = readBody<ApiListResponse<SystemJobRow>>(jobsRes).data;
+      expect(jobs).toHaveLength(1);
+      expect(jobs[0]?.event_type).toBe('data.create');
+      expect(getReceiver().deliveriesForPath('/hooks/self-loop')).toHaveLength(1);
+
+      await request(server.app)
+        .delete(`/system/triggers/${triggerId}`)
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(200);
+    });
+
+    it('stops chained triggers A -> B -> C cleanly once triggersMaxChainDepth (2) is reached (trg_depth guard)', async () => {
+      if (!pg) {
+        throw new Error('Expected Postgres instance');
+      }
+      await sql`CREATE SCHEMA IF NOT EXISTS chain_depth_test`.execute(server.dbClient.db);
+
+      const chainStorageDir = await mkdtemp(
+        path.join(os.tmpdir(), 'baas-triggers-chain-'),
+      );
+      const chainServer = await createBaasServer({
+        config: {
+          databaseUrl: pg.connectionString,
+          databaseSchema: 'chain_depth_test',
+          jwtSecret: 'chain-depth-test-jwt-secret-key-32chars!!',
+          cursorSecret: 'chain-depth-test-cursor-secret-32chars!!',
+          enableSystemTables: true,
+          bootstrapOpenAccess: false,
+          adminEmail: ADMIN_EMAIL,
+          adminPassword: ADMIN_PASSWORD,
+          storageDriver: 'local',
+          storageLocalDir: chainStorageDir,
+          triggersWorkerEnabled: true,
+          triggersPollIntervalMs: 100,
+          triggersMaxChainDepth: 2,
+          logRequests: false,
+        },
+      });
+
+      try {
+        await chainServer.start(0);
+
+        const loginRes = await request(chainServer.app)
+          .post('/system/login')
+          .send({ email: ADMIN_EMAIL, password: ADMIN_PASSWORD })
+          .expect(200);
+        const chainAdmin = readBody<ApiItemResponse<LoginPayload>>(loginRes).data;
+
+        for (const tbl of ['chain_a', 'chain_b', 'chain_c']) {
+          await request(chainServer.app)
+            .post('/system/schema/tables')
+            .set('Authorization', `Bearer ${chainAdmin.access_token}`)
+            .send({
+              name: tbl,
+              primaryKey: 'bigint',
+              timestamps: false,
+              fields: [{ name: 'label', type: 'text', nullable: false }],
+            })
+            .expect(201);
+        }
+
+        // Trigger A (chain_a -> chain_b), Trigger B (chain_b -> chain_c), Trigger C (watches chain_c)
+        await request(chainServer.app)
+          .post('/system/triggers')
+          .set('Authorization', `Bearer ${chainAdmin.access_token}`)
+          .send({
+            name: 'Chain A',
+            kind: 'data',
+            table_name: 'chain_a',
+            actions: ['create'],
+            run_as: 'user',
+            run_as_user_id: chainAdmin.user.id,
+            target_url: receiverUrl('/hooks/chain-a'),
+            signing_secret: SIGNING_SECRET,
+          })
+          .expect(201);
+        await request(chainServer.app)
+          .post('/system/triggers')
+          .set('Authorization', `Bearer ${chainAdmin.access_token}`)
+          .send({
+            name: 'Chain B',
+            kind: 'data',
+            table_name: 'chain_b',
+            actions: ['create'],
+            run_as: 'user',
+            run_as_user_id: chainAdmin.user.id,
+            target_url: receiverUrl('/hooks/chain-b'),
+            signing_secret: SIGNING_SECRET,
+          })
+          .expect(201);
+        const trigCRes = await request(chainServer.app)
+          .post('/system/triggers')
+          .set('Authorization', `Bearer ${chainAdmin.access_token}`)
+          .send({
+            name: 'Chain C',
+            kind: 'data',
+            table_name: 'chain_c',
+            actions: ['create'],
+            run_as: 'user',
+            run_as_user_id: chainAdmin.user.id,
+            target_url: receiverUrl('/hooks/chain-c'),
+            signing_secret: SIGNING_SECRET,
+          })
+          .expect(201);
+
+        const trigCId = readBody<ApiItemResponse<{ id: string }>>(trigCRes).data.id;
+
+        let chainCCreateStatus = 0;
+
+        getReceiver().setHandler('/hooks/chain-a', async (captured) => {
+          const auth = captured.envelope.auth;
+          if (!auth) {
+            throw new Error('Expected auth block on Chain A');
+          }
+          await fetch(`${auth.baas_url}/chain_b`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${auth.token}`,
+            },
+            body: JSON.stringify({ label: 'hop-1-from-a' }),
+          });
+          return { status: 200, body: { hop: 1 } };
+        });
+
+        getReceiver().setHandler('/hooks/chain-b', async (captured) => {
+          const auth = captured.envelope.auth;
+          if (!auth) {
+            throw new Error('Expected auth block on Chain B');
+          }
+          const resp = await fetch(`${auth.baas_url}/chain_c`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${auth.token}`,
+            },
+            body: JSON.stringify({ label: 'hop-2-from-b' }),
+          });
+          chainCCreateStatus = resp.status;
+          return { status: 200, body: { hop: 2 } };
+        });
+
+        // Kick off chain at depth 0
+        await request(chainServer.app)
+          .post('/chain_a')
+          .set('Authorization', `Bearer ${chainAdmin.access_token}`)
+          .send({ label: 'origin' })
+          .expect(201);
+
+        // Wait for Chain B webhook (depth 2) to finish writing to chain_c
+        await getReceiver().waitForDelivery((d) => d.path === '/hooks/chain-b');
+        await runServerTickNow(undefined, chainServer);
+
+        expect(chainCCreateStatus).toBe(201);
+
+        // Verify chain_c row was written, while Trigger C was suppressed at depth == 2!
+        const chainCRows = await request(chainServer.app)
+          .get('/chain_c')
+          .set('Authorization', `Bearer ${chainAdmin.access_token}`)
+          .expect(200);
+        expect(readBody<ApiListResponse>(chainCRows).data).toHaveLength(1);
+
+        const trigCJobs = await request(chainServer.app)
+          .get('/system/jobs')
+          .query({ filter: JSON.stringify({ trigger_id: { _equals: trigCId } }) })
+          .set('Authorization', `Bearer ${chainAdmin.access_token}`)
+          .expect(200);
+        expect(readBody<ApiListResponse>(trigCJobs).data).toHaveLength(0);
+        expect(getReceiver().deliveriesForPath('/hooks/chain-c')).toHaveLength(0);
+      } finally {
+        await chainServer.stop();
+        await rm(chainStorageDir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  describe('4. auth Triggers & schedule Cron Triggers', () => {
+    it('fires auth.login, auth.logout (only when a valid refresh session is deleted), and auth.password_reset', async () => {
+      const authTrigRes = await request(server.app)
+        .post('/system/triggers')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          name: 'Auth Lifecycle Trigger',
+          kind: 'auth',
+          actions: ['login', 'logout', 'password_reset'],
+          run_as: 'actor',
+          target_url: receiverUrl('/hooks/auth-events'),
+          signing_secret: SIGNING_SECRET,
+        })
+        .expect(201);
+      const authTrigId = readBody<ApiItemResponse<{ id: string }>>(authTrigRes).data.id;
+
+      // Create dedicated human user for auth flow
+      const authUserEmail = 'auth-trigger-user@example.com';
+      const initialPassword = 'InitialPassword!123';
+      const updatedPassword = 'ResetPassword!456';
+
+      const userCreateRes = await request(server.app)
+        .post('/system/users')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          email: authUserEmail,
+          password: initialPassword,
+          kind: 'human',
+          is_admin: false,
+          status: 'active',
+        })
+        .expect(201);
+      const authUserId = readBody<ApiItemResponse<{ id: string }>>(userCreateRes).data.id;
+
+      // 1. Login -> fires auth.login
+      const loginRes = await request(server.app)
+        .post('/system/login')
+        .send({ email: authUserEmail, password: initialPassword })
+        .expect(200);
+      const refreshToken =
+        readBody<ApiItemResponse<LoginPayload>>(loginRes).data.refresh_token;
+
+      const loginDelivery = await getReceiver().waitForDelivery(
+        (d) =>
+          d.path === '/hooks/auth-events' &&
+          d.envelope.event === 'auth.login' &&
+          d.envelope.data.user_id === authUserId,
+      );
+      expect(loginDelivery.envelope.actor).toEqual({ id: authUserId, kind: 'human' });
+      expect(loginDelivery.envelope.auth?.user_id).toBe(authUserId);
+
+      // 2. Logout with valid refresh token -> fires auth.logout
+      await request(server.app)
+        .post('/system/logout')
+        .send({ refresh_token: refreshToken })
+        .expect(200);
+
+      await getReceiver().waitForDelivery(
+        (d) =>
+          d.path === '/hooks/auth-events' &&
+          d.envelope.event === 'auth.logout' &&
+          d.envelope.data.user_id === authUserId,
+      );
+
+      const logoutCountAfterValid = getReceiver()
+        .deliveriesForPath('/hooks/auth-events')
+        .filter((d) => d.envelope.event === 'auth.logout').length;
+      expect(logoutCountAfterValid).toBe(1);
+
+      // Calling logout again with already-deleted / bogus refresh token does NOT fire auth.logout
+      await request(server.app)
+        .post('/system/logout')
+        .send({ refresh_token: refreshToken })
+        .expect(200);
+      await request(server.app)
+        .post('/system/logout')
+        .send({ refresh_token: 'nonexistent-refresh-token-value' })
+        .expect(200);
+      await runServerTickNow();
+
+      const logoutCountAfterBogus = getReceiver()
+        .deliveriesForPath('/hooks/auth-events')
+        .filter((d) => d.envelope.event === 'auth.logout').length;
+      expect(logoutCountAfterBogus).toBe(1);
+
+      // 3. Password reset request + confirm -> fires auth.password_reset
+      sentEmails.length = 0;
+      await request(server.app)
+        .post('/system/password-reset/request')
+        .send({ email: authUserEmail })
+        .expect(200);
+      expect(sentEmails).toHaveLength(1);
+      const tokenMatch = /[?&]token=([^&\s]+)/.exec(sentEmails[0]?.text ?? '');
+      const rawResetToken = decodeURIComponent(tokenMatch?.[1] ?? '');
+      expect(rawResetToken.length).toBeGreaterThan(10);
+
+      await request(server.app)
+        .post('/system/password-reset/confirm')
+        .send({ token: rawResetToken, new_password: updatedPassword })
+        .expect(200);
+
+      const resetDelivery = await getReceiver().waitForDelivery(
+        (d) =>
+          d.path === '/hooks/auth-events' &&
+          d.envelope.event === 'auth.password_reset' &&
+          d.envelope.data.user_id === authUserId,
+      );
+      expect(resetDelivery.envelope.data).toEqual({
+        action: 'password_reset',
+        user_id: authUserId,
+      });
+
+      await request(server.app)
+        .delete(`/system/triggers/${authTrigId}`)
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(200);
+    });
+
+    it('fires schedule cron triggers via runTickNow, deduplicates within the same UTC minute, and fires again on the next matching minute/day', async () => {
+      const everyMinRes = await request(server.app)
+        .post('/system/triggers')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          name: 'Every Minute Cron',
+          kind: 'schedule',
+          cron: '* * * * *',
+          run_as: 'user',
+          run_as_user_id: aiBotUserId,
+          target_url: receiverUrl('/hooks/cron-every-minute'),
+          signing_secret: SIGNING_SECRET,
+        })
+        .expect(201);
+      const dailyTwoAmRes = await request(server.app)
+        .post('/system/triggers')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          name: 'Daily 02:00 UTC Cron',
+          kind: 'schedule',
+          cron: '0 2 * * *',
+          run_as: 'none',
+          target_url: receiverUrl('/hooks/cron-daily-2am'),
+          signing_secret: SIGNING_SECRET,
+        })
+        .expect(201);
+
+      const everyMinId = readBody<ApiItemResponse<{ id: string }>>(everyMinRes).data.id;
+      const dailyTwoAmId =
+        readBody<ApiItemResponse<{ id: string }>>(dailyTwoAmRes).data.id;
+
+      // Tick 1: 2026-12-01T02:00:15.000Z -> both '* * * * *' and '0 2 * * *' match!
+      await runServerTickNow(new Date('2026-12-01T02:00:15.000Z'));
+
+      const minDeliveries1 = getReceiver().deliveriesForPath('/hooks/cron-every-minute');
+      const dailyDeliveries1 = getReceiver().deliveriesForPath('/hooks/cron-daily-2am');
+      expect(minDeliveries1).toHaveLength(1);
+      expect(dailyDeliveries1).toHaveLength(1);
+      expect(minDeliveries1[0]?.envelope.data).toEqual({
+        cron: '* * * * *',
+        scheduled_for: '2026-12-01T02:00:00.000Z',
+      });
+      expect(minDeliveries1[0]?.envelope.auth?.user_id).toBe(aiBotUserId);
+      expect(dailyDeliveries1[0]?.envelope.data).toEqual({
+        cron: '0 2 * * *',
+        scheduled_for: '2026-12-01T02:00:00.000Z',
+      });
+      expect(dailyDeliveries1[0]?.envelope.auth).toBeNull();
+
+      // Tick 2: Same UTC minute (02:00:45Z) -> must NOT double-enqueue either trigger!
+      await runServerTickNow(new Date('2026-12-01T02:00:45.000Z'));
+      expect(getReceiver().deliveriesForPath('/hooks/cron-every-minute')).toHaveLength(1);
+      expect(getReceiver().deliveriesForPath('/hooks/cron-daily-2am')).toHaveLength(1);
+
+      // Tick 3: Next minute (02:01:00Z) -> '* * * * *' fires again, '0 2 * * *' does NOT!
+      await runServerTickNow(new Date('2026-12-01T02:01:00.000Z'));
+      expect(getReceiver().deliveriesForPath('/hooks/cron-every-minute')).toHaveLength(2);
+      expect(
+        getReceiver().deliveriesForPath('/hooks/cron-every-minute')[1]?.envelope.data,
+      ).toEqual({
+        cron: '* * * * *',
+        scheduled_for: '2026-12-01T02:01:00.000Z',
+      });
+      expect(getReceiver().deliveriesForPath('/hooks/cron-daily-2am')).toHaveLength(1);
+
+      // Tick 4: Next day at 02:00:00Z -> both fire!
+      await runServerTickNow(new Date('2026-12-02T02:00:00.000Z'));
+      expect(getReceiver().deliveriesForPath('/hooks/cron-every-minute')).toHaveLength(3);
+      expect(getReceiver().deliveriesForPath('/hooks/cron-daily-2am')).toHaveLength(2);
+      expect(
+        getReceiver().deliveriesForPath('/hooks/cron-daily-2am')[1]?.envelope.data,
+      ).toEqual({
+        cron: '0 2 * * *',
+        scheduled_for: '2026-12-02T02:00:00.000Z',
+      });
+
+      await request(server.app)
+        .delete('/system/triggers')
+        .query({
+          filter: JSON.stringify({ id: { _in: [everyMinId, dailyTwoAmId] } }),
+        })
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(200);
+    });
+  });
+
+  describe('5. Custom Endpoints (POST /system/automations/:idOrSlug + MCP invoke_automation)', () => {
+    it('supports UUID & slug invocation, all 4 endpoint_auth modes, async/sync/502/504 behaviors, and MCP invoke_automation', async () => {
+      const incomingSecret = 'automation_shared_secret_2026';
+
+      // Configure receiver handlers for endpoint tests
+      getReceiver().setHandler('/hooks/ep-sync-echo', (captured) => ({
+        status: 200,
+        body: {
+          ok: true,
+          echoBody: captured.envelope.data.body,
+          echoQuery: captured.envelope.data.query,
+          actorId: captured.envelope.actor.id,
+        },
+      }));
+
+      getReceiver().setHandler('/hooks/ep-upstream-500', () => ({
+        status: 500,
+        body: { upstreamError: 'boom' },
+      }));
+
+      getReceiver().setHandler(
+        '/hooks/ep-upstream-hang',
+        (_captured, req) =>
+          new Promise<CustomRouteResponse>((resolve) => {
+            const timer = setTimeout(() => {
+              resolve({ status: 200, body: { late: true } });
+            }, 900);
+            req.socket.once('close', () => {
+              clearTimeout(timer);
+              resolve({ status: 504 });
+            });
+          }),
+      );
+
+      // 1. 'public' sync endpoint
+      const pubEpRes = await request(server.app)
+        .post('/system/triggers')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          name: 'Public Echo Endpoint',
+          slug: 'public-echo',
+          kind: 'endpoint',
+          endpoint_auth: 'public',
+          endpoint_mode: 'sync',
+          run_as: 'none',
+          target_url: receiverUrl('/hooks/ep-sync-echo'),
+          signing_secret: SIGNING_SECRET,
+        })
+        .expect(201);
+      const pubEpId = readBody<ApiItemResponse<{ id: string }>>(pubEpRes).data.id;
+
+      // Invoke anonymously by UUID and by slug
+      const bySlugRes = await request(server.app)
+        .post('/system/automations/public-echo?source=slug-test')
+        .send({ order_id: '42' })
+        .expect(200);
+      expect(readBody<ApiItemResponse>(bySlugRes).data).toMatchObject({
+        status: 'completed',
+        result: {
+          ok: true,
+          echoBody: { order_id: '42' },
+          echoQuery: { source: 'slug-test' },
+          actorId: null,
+        },
+      });
+
+      const byIdRes = await request(server.app)
+        .post(`/system/automations/${pubEpId}`)
+        .send({ via: 'uuid' })
+        .expect(200);
+      expect(readBody<ApiItemResponse>(byIdRes).data).toMatchObject({
+        status: 'completed',
+        result: { ok: true, echoBody: { via: 'uuid' } },
+      });
+
+      // 2. 'authenticated' async endpoint
+      const authEpRes = await request(server.app)
+        .post('/system/triggers')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          name: 'Authenticated Async Endpoint',
+          slug: 'auth-async-ep',
+          kind: 'endpoint',
+          endpoint_auth: 'authenticated',
+          endpoint_mode: 'async',
+          run_as: 'actor',
+          target_url: receiverUrl('/hooks/ep-async'),
+          signing_secret: SIGNING_SECRET,
+        })
+        .expect(201);
+      const authEpId = readBody<ApiItemResponse<{ id: string }>>(authEpRes).data.id;
+
+      // Anonymous caller receives 404 NOT_FOUND
+      await request(server.app)
+        .post('/system/automations/auth-async-ep')
+        .send({ hello: 'world' })
+        .expect(404);
+
+      // Signed-in human caller receives 202 + background delivery completes
+      const asyncInvokeRes = await request(server.app)
+        .post('/system/automations/auth-async-ep')
+        .set('Authorization', `Bearer ${humanAccessToken}`)
+        .send({ ticket: 'T-100' })
+        .expect(202);
+      const asyncInvokeData =
+        readBody<ApiItemResponse<{ job_id: string; status: string }>>(
+          asyncInvokeRes,
+        ).data;
+      expect(asyncInvokeData.status).toBe('pending');
+
+      const asyncDelivered = await getReceiver().waitForDelivery(
+        (d) => d.path === '/hooks/ep-async' && d.envelope.id === asyncInvokeData.job_id,
+      );
+      expect(asyncDelivered.envelope.data).toEqual({
+        body: { ticket: 'T-100' },
+        query: {},
+      });
+      await waitForJobStatus(asyncInvokeData.job_id, 'completed');
+
+      // 3. 'secret' sync endpoint via X-Automation-Secret (and Authorization: Bearer <secret>)
+      const secEpRes = await request(server.app)
+        .post('/system/triggers')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          name: 'Secret Protected Endpoint',
+          slug: 'secret-hook-ep',
+          kind: 'endpoint',
+          endpoint_auth: 'secret',
+          endpoint_mode: 'sync',
+          webhook_secret: incomingSecret,
+          run_as: 'none',
+          target_url: receiverUrl('/hooks/ep-sync-echo'),
+          signing_secret: SIGNING_SECRET,
+        })
+        .expect(201);
+      const secEpId = readBody<ApiItemResponse<{ id: string }>>(secEpRes).data.id;
+
+      // Missing or wrong secret -> 404 NOT_FOUND
+      await request(server.app)
+        .post('/system/automations/secret-hook-ep')
+        .send({})
+        .expect(404);
+      await request(server.app)
+        .post('/system/automations/secret-hook-ep')
+        .set('X-Automation-Secret', 'wrong-secret-value')
+        .send({})
+        .expect(404);
+
+      // Correct X-Automation-Secret -> 200
+      await request(server.app)
+        .post('/system/automations/secret-hook-ep')
+        .set('X-Automation-Secret', incomingSecret)
+        .send({ verifiedVia: 'header' })
+        .expect(200);
+
+      // Correct Authorization: Bearer <secret> -> 200
+      await request(server.app)
+        .post('/system/automations/secret-hook-ep')
+        .set('Authorization', `Bearer ${incomingSecret}`)
+        .send({ verifiedVia: 'bearer' })
+        .expect(200);
+
+      // 4. 'policy' sync endpoints + MCP invoke_automation for authorized "ai" user
+      const allowedPolEpRes = await request(server.app)
+        .post('/system/triggers')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          name: 'Refund Order Endpoint',
+          slug: 'refund-order',
+          kind: 'endpoint',
+          endpoint_auth: 'policy',
+          endpoint_mode: 'sync',
+          run_as: 'actor',
+          target_url: receiverUrl('/hooks/ep-sync-echo'),
+          signing_secret: SIGNING_SECRET,
+        })
+        .expect(201);
+      const forbiddenPolEpRes = await request(server.app)
+        .post('/system/triggers')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          name: 'Wipe Ledger Endpoint',
+          slug: 'wipe-ledger',
+          kind: 'endpoint',
+          endpoint_auth: 'policy',
+          endpoint_mode: 'sync',
+          run_as: 'actor',
+          target_url: receiverUrl('/hooks/ep-sync-echo'),
+          signing_secret: SIGNING_SECRET,
+        })
+        .expect(201);
+
+      const allowedPolEpId =
+        readBody<ApiItemResponse<{ id: string }>>(allowedPolEpRes).data.id;
+      const forbiddenPolEpId =
+        readBody<ApiItemResponse<{ id: string }>>(forbiddenPolEpRes).data.id;
+
+      // Grant policy on system_automations create with rowFilter slug == 'refund-order' to both humanUserId and aiBotUserId
+      const autoPolRes = await request(server.app)
+        .post('/system/policies')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          name: 'allow-refund-order-automation',
+          rules: [
+            {
+              table: 'system_automations',
+              action: 'create',
+              fields: '*',
+              rowFilter: { slug: { _equals: 'refund-order' } },
+            },
+          ],
+        })
+        .expect(201);
+      const autoPolicyId = readBody<ApiItemResponse<{ id: string }>>(autoPolRes).data.id;
+
+      for (const uid of [humanUserId, aiBotUserId]) {
+        await request(server.app)
+          .post('/system/user_policies')
+          .set('Authorization', `Bearer ${adminAccessToken}`)
+          .send({ user_id: uid, policy_id: autoPolicyId })
+          .expect(201);
+      }
+
+      // Human user can invoke 'refund-order', receives 404 on 'wipe-ledger'
+      await request(server.app)
+        .post('/system/automations/refund-order')
+        .set('Authorization', `Bearer ${humanAccessToken}`)
+        .send({ orderId: 77 })
+        .expect(200);
+      await request(server.app)
+        .post('/system/automations/wipe-ledger')
+        .set('Authorization', `Bearer ${humanAccessToken}`)
+        .send({})
+        .expect(404);
+
+      // Authorized AI user sees invoke_automation in tools/list and invokes via MCP
+      const mcpToolsRes = await request(server.app)
+        .post('/system/mcp')
+        .set('Authorization', `Bearer ${aiBotApiToken}`)
+        .send({ jsonrpc: '2.0', id: 'tl-1', method: 'tools/list' })
+        .expect(200);
+      const toolNames = readBody<JsonRpcSuccessEnvelope<McpToolListingResult>>(
+        mcpToolsRes,
+      ).result.tools.map((t) => t.name);
+      expect(toolNames).toContain('invoke_automation');
+
+      const mcpInvokeOkRes = await request(server.app)
+        .post('/system/mcp')
+        .set('Authorization', `Bearer ${aiBotApiToken}`)
+        .send({
+          jsonrpc: '2.0',
+          id: 'ia-1',
+          method: 'tools/call',
+          params: {
+            name: 'invoke_automation',
+            arguments: {
+              idOrSlug: 'refund-order',
+              payload: { orderId: 88, reason: 'duplicate' },
+            },
+          },
+        })
+        .expect(200);
+      const mcpInvokeOk = parseToolText<{
+        data: { status: string; result: { ok: boolean; actorId: string } };
+      }>(readBody<JsonRpcEnvelope<McpToolCallEnvelopeResult>>(mcpInvokeOkRes));
+      expect(mcpInvokeOk.isError).toBe(false);
+      expect(mcpInvokeOk.data.data).toMatchObject({
+        status: 'completed',
+        result: { ok: true, actorId: aiBotUserId },
+      });
+
+      const mcpInvokeDeniedRes = await request(server.app)
+        .post('/system/mcp')
+        .set('Authorization', `Bearer ${aiBotApiToken}`)
+        .send({
+          jsonrpc: '2.0',
+          id: 'ia-2',
+          method: 'tools/call',
+          params: {
+            name: 'invoke_automation',
+            arguments: { idOrSlug: 'wipe-ledger', payload: {} },
+          },
+        })
+        .expect(200);
+      const mcpInvokeDenied = parseToolText<{ error: { code: string } }>(
+        readBody<JsonRpcEnvelope<McpToolCallEnvelopeResult>>(mcpInvokeDeniedRes),
+      );
+      expect(mcpInvokeDenied.isError).toBe(true);
+      expect(mcpInvokeDenied.data.error.code).toBe('NOT_FOUND');
+
+      // Disabled endpoint and non-endpoint trigger return 404 NOT_FOUND
+      await request(server.app)
+        .patch(`/system/triggers/${pubEpId}`)
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({ enabled: false })
+        .expect(200);
+      await request(server.app)
+        .post('/system/automations/public-echo')
+        .send({})
+        .expect(404);
+
+      const nonEndpointRes = await request(server.app)
+        .post('/system/triggers')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          name: 'Data Trigger Not Endpoint',
+          kind: 'data',
+          table_name: 'orders',
+          actions: ['create'],
+          run_as: 'none',
+          target_url: receiverUrl('/hooks/noop'),
+          signing_secret: SIGNING_SECRET,
+        })
+        .expect(201);
+      const nonEndpointId =
+        readBody<ApiItemResponse<{ id: string }>>(nonEndpointRes).data.id;
+      await request(server.app)
+        .post(`/system/automations/${nonEndpointId}`)
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({})
+        .expect(404);
+
+      // 5. Sync upstream 500 -> 502 UPSTREAM_ERROR & upstream timeout -> 504 QUERY_TIMEOUT
+      const err500EpRes = await request(server.app)
+        .post('/system/triggers')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          name: 'Upstream 500 Endpoint',
+          slug: 'upstream-500-ep',
+          kind: 'endpoint',
+          endpoint_auth: 'public',
+          endpoint_mode: 'sync',
+          run_as: 'none',
+          target_url: receiverUrl('/hooks/ep-upstream-500'),
+          signing_secret: SIGNING_SECRET,
+        })
+        .expect(201);
+      const timeoutEpRes = await request(server.app)
+        .post('/system/triggers')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          name: 'Upstream Timeout Endpoint',
+          slug: 'upstream-timeout-ep',
+          kind: 'endpoint',
+          endpoint_auth: 'public',
+          endpoint_mode: 'sync',
+          timeout_ms: 500,
+          run_as: 'none',
+          target_url: receiverUrl('/hooks/ep-upstream-hang'),
+          signing_secret: SIGNING_SECRET,
+        })
+        .expect(201);
+
+      const err500EpId = readBody<ApiItemResponse<{ id: string }>>(err500EpRes).data.id;
+      const timeoutEpId = readBody<ApiItemResponse<{ id: string }>>(timeoutEpRes).data.id;
+
+      const res502 = await request(server.app)
+        .post('/system/automations/upstream-500-ep')
+        .send({})
+        .expect(502);
+      expect(readBody<ApiErrorResponse>(res502).error.code).toBe('UPSTREAM_ERROR');
+
+      const res504 = await request(server.app)
+        .post('/system/automations/upstream-timeout-ep')
+        .send({})
+        .expect(504);
+      expect(readBody<ApiErrorResponse>(res504).error.code).toBe('QUERY_TIMEOUT');
+
+      // Cleanup
+      await request(server.app)
+        .delete('/system/triggers')
+        .query({
+          filter: JSON.stringify({
+            id: {
+              _in: [
+                pubEpId,
+                authEpId,
+                secEpId,
+                allowedPolEpId,
+                forbiddenPolEpId,
+                nonEndpointId,
+                err500EpId,
+                timeoutEpId,
+              ],
+            },
+          }),
+        })
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(200);
+      await request(server.app)
+        .delete(`/system/policies/${autoPolicyId}`)
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(200);
+    });
+  });
+
+  describe('6. Retries, Crash Recovery, Suspended User Cutoff & /system/jobs Lifecycle', () => {
+    it('retries 503 -> 200 with the exact same X-Baas-Event-Id and completes', async () => {
+      let flakyCalls = 0;
+      getReceiver().setHandler('/hooks/flaky-503', () => {
+        flakyCalls += 1;
+        if (flakyCalls === 1) {
+          return { status: 503, body: { temporary: true } };
+        }
+        return { status: 200, body: { recovered: true } };
+      });
+
+      const trigRes = await request(server.app)
+        .post('/system/triggers')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          name: 'Flaky 503 Trigger',
+          slug: 'flaky-503-ep',
+          kind: 'endpoint',
+          endpoint_auth: 'public',
+          endpoint_mode: 'async',
+          max_attempts: 3,
+          run_as: 'none',
+          target_url: receiverUrl('/hooks/flaky-503'),
+          signing_secret: SIGNING_SECRET,
+        })
+        .expect(201);
+      const triggerId = readBody<ApiItemResponse<{ id: string }>>(trigRes).data.id;
+
+      const invokeRes = await request(server.app)
+        .post('/system/automations/flaky-503-ep')
+        .send({ retryTest: 1 })
+        .expect(202);
+      const jobId = readBody<ApiItemResponse<{ job_id: string }>>(invokeRes).data.job_id;
+
+      // Wait for attempt 1 (503) to be recorded
+      const firstAttemptReq = await getReceiver().waitForDelivery(
+        (d) => d.path === '/hooks/flaky-503',
+      );
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        const check = await request(server.app)
+          .get(`/system/jobs/${jobId}`)
+          .set('Authorization', `Bearer ${adminAccessToken}`)
+          .expect(200);
+        const job = readBody<ApiItemResponse<SystemJobRow>>(check).data;
+        if (job.status === 'pending' && job.attempt === 1) {
+          break;
+        }
+        await waitMs(20);
+      }
+
+      // Advance next_run_at in SQL instead of sleeping for exponential backoff!
+      await sql`
+        UPDATE system_jobs
+        SET next_run_at = now() - interval '1 second'
+        WHERE id = ${jobId}::uuid
+      `.execute(server.dbClient.db);
+
+      await runServerTickNow();
+
+      const completedJob = await waitForJobStatus(jobId, 'completed');
+      expect(completedJob.attempt).toBe(2);
+      expect(completedJob.last_status_code).toBe(200);
+      expect(completedJob.last_error).toBeNull();
+      expect(completedJob.response_body).toEqual({ recovered: true });
+
+      const flakyDeliveries = getReceiver().deliveriesForPath('/hooks/flaky-503');
+      expect(flakyDeliveries).toHaveLength(2);
+      expect(flakyDeliveries[0]?.headers['x-baas-event-id']).toBe(jobId);
+      expect(flakyDeliveries[1]?.headers['x-baas-event-id']).toBe(
+        firstAttemptReq.headers['x-baas-event-id'],
+      );
+      expect(flakyDeliveries[1]?.envelope.id).toBe(jobId);
+
+      await request(server.app)
+        .delete(`/system/triggers/${triggerId}`)
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(200);
+    });
+
+    it('marks job failed after exhausting max_attempts, replays via POST /system/jobs/:id/retry and MCP retry_job, and returns 409 CONFLICT on completed jobs', async () => {
+      let shouldSucceed = false;
+      getReceiver().setHandler('/hooks/exhaust-then-replay', () => {
+        if (!shouldSucceed) {
+          return { status: 500, body: { error: 'still down' } };
+        }
+        return { status: 200, body: { replayed: true } };
+      });
+
+      const trigRes = await request(server.app)
+        .post('/system/triggers')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          name: 'Exhaust Attempts Trigger',
+          slug: 'exhaust-attempts-ep',
+          kind: 'endpoint',
+          endpoint_auth: 'public',
+          endpoint_mode: 'async',
+          max_attempts: 2,
+          run_as: 'none',
+          target_url: receiverUrl('/hooks/exhaust-then-replay'),
+          signing_secret: SIGNING_SECRET,
+        })
+        .expect(201);
+      const triggerId = readBody<ApiItemResponse<{ id: string }>>(trigRes).data.id;
+
+      // Enqueue Job 1 (for HTTP /retry)
+      const inv1Res = await request(server.app)
+        .post('/system/automations/exhaust-attempts-ep')
+        .send({ seq: 1 })
+        .expect(202);
+      const job1Id = readBody<ApiItemResponse<{ job_id: string }>>(inv1Res).data.job_id;
+
+      // Wait for attempt 1 to return to pending, then advance next_run_at to exhaust attempt 2 -> 'failed'
+      const waitAttempt1 = async (targetJobId: string): Promise<void> => {
+        const dl = Date.now() + 5000;
+        while (Date.now() < dl) {
+          const check = await request(server.app)
+            .get(`/system/jobs/${targetJobId}`)
+            .set('Authorization', `Bearer ${adminAccessToken}`)
+            .expect(200);
+          const j = readBody<ApiItemResponse<SystemJobRow>>(check).data;
+          if (j.attempt >= 1 && j.status === 'pending') {
+            return;
+          }
+          await waitMs(20);
+        }
+      };
+
+      await waitAttempt1(job1Id);
+      await sql`
+        UPDATE system_jobs
+        SET next_run_at = now() - interval '1 second'
+        WHERE id = ${job1Id}::uuid
+      `.execute(server.dbClient.db);
+      await runServerTickNow();
+
+      const failedJob1 = await waitForJobStatus(job1Id, 'failed');
+      expect(failedJob1.attempt).toBe(2);
+      expect(failedJob1.last_status_code).toBe(500);
+
+      // Enqueue Job 2 (for MCP retry_job) while receiver still returns 500
+      const inv2Res = await request(server.app)
+        .post('/system/automations/exhaust-attempts-ep')
+        .send({ seq: 2 })
+        .expect(202);
+      const job2Id = readBody<ApiItemResponse<{ job_id: string }>>(inv2Res).data.job_id;
+      await waitAttempt1(job2Id);
+      await sql`
+        UPDATE system_jobs
+        SET next_run_at = now() - interval '1 second'
+        WHERE id = ${job2Id}::uuid
+      `.execute(server.dbClient.db);
+      await runServerTickNow();
+      await waitForJobStatus(job2Id, 'failed');
+
+      // Flip upstream receiver healthy
+      shouldSucceed = true;
+
+      // 1. Replay Job 1 via HTTP POST /system/jobs/:id/retry -> completed
+      const retry1Res = await request(server.app)
+        .post(`/system/jobs/${job1Id}/retry`)
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(200);
+      expect(readBody<ApiItemResponse<SystemJobRow>>(retry1Res).data.attempt).toBe(0);
+
+      const replayedJob1 = await waitForJobStatus(job1Id, 'completed');
+      expect(replayedJob1.attempt).toBe(1);
+      expect(replayedJob1.response_body).toEqual({ replayed: true });
+
+      // Calling /retry on a 'completed' job returns 409 CONFLICT
+      const conflictRes = await request(server.app)
+        .post(`/system/jobs/${job1Id}/retry`)
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(409);
+      expect(readBody<ApiErrorResponse>(conflictRes).error.code).toBe('CONFLICT');
+
+      // 2. Grant aiBotUserId read + update on system_jobs and replay Job 2 via MCP retry_job
+      const jobsPolRes = await request(server.app)
+        .post('/system/policies')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          name: 'ai-bot-jobs-retry-policy',
+          rules: [
+            { table: 'system_jobs', action: 'read', fields: '*' },
+            { table: 'system_jobs', action: 'update', fields: '*' },
+          ],
+        })
+        .expect(201);
+      const jobsPolId = readBody<ApiItemResponse<{ id: string }>>(jobsPolRes).data.id;
+      await request(server.app)
+        .post('/system/user_policies')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({ user_id: aiBotUserId, policy_id: jobsPolId })
+        .expect(201);
+
+      const mcpRetryRes = await request(server.app)
+        .post('/system/mcp')
+        .set('Authorization', `Bearer ${aiBotApiToken}`)
+        .send({
+          jsonrpc: '2.0',
+          id: 'rj-1',
+          method: 'tools/call',
+          params: {
+            name: 'retry_job',
+            arguments: { id: job2Id },
+          },
+        })
+        .expect(200);
+      const mcpRetryParsed = parseToolText<{ data: SystemJobRow }>(
+        readBody<JsonRpcEnvelope<McpToolCallEnvelopeResult>>(mcpRetryRes),
+      );
+      expect(mcpRetryParsed.isError).toBe(false);
+      await waitForJobStatus(job2Id, 'completed');
+
+      // Calling MCP retry_job on already-'completed' Job 2 returns CONFLICT isError: true
+      const mcpConflictRes = await request(server.app)
+        .post('/system/mcp')
+        .set('Authorization', `Bearer ${aiBotApiToken}`)
+        .send({
+          jsonrpc: '2.0',
+          id: 'rj-2',
+          method: 'tools/call',
+          params: {
+            name: 'retry_job',
+            arguments: { id: job2Id },
+          },
+        })
+        .expect(200);
+      const mcpConflictParsed = parseToolText<{ error: { code: string } }>(
+        readBody<JsonRpcEnvelope<McpToolCallEnvelopeResult>>(mcpConflictRes),
+      );
+      expect(mcpConflictParsed.isError).toBe(true);
+      expect(mcpConflictParsed.data.error.code).toBe('CONFLICT');
+
+      await request(server.app)
+        .delete(`/system/triggers/${triggerId}`)
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(200);
+      await request(server.app)
+        .delete(`/system/policies/${jobsPolId}`)
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(200);
+    });
+
+    it('reclaims stale running jobs older than triggersStaleLockMs (crash recovery) and fails suspended target user jobs without calling target_url', async () => {
+      // 1. Crash recovery: stale 'running' job with locked_at older than triggersStaleLockMs (5000ms)
+      const crashTrigRes = await request(server.app)
+        .post('/system/triggers')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          name: 'Crash Recovery Trigger',
+          kind: 'endpoint',
+          endpoint_auth: 'public',
+          endpoint_mode: 'async',
+          run_as: 'none',
+          target_url: receiverUrl('/hooks/crash-recovery'),
+          signing_secret: SIGNING_SECRET,
+        })
+        .expect(201);
+      const crashTriggerId =
+        readBody<ApiItemResponse<{ id: string }>>(crashTrigRes).data.id;
+
+      const staleInsertRes = await sql<{ id: string }>`
+        INSERT INTO system_jobs (
+          trigger_id,
+          status,
+          event_type,
+          trigger_depth,
+          trigger_chain,
+          payload,
+          attempt,
+          max_attempts,
+          next_run_at,
+          locked_at
+        )
+        VALUES (
+          ${crashTriggerId}::uuid,
+          'running',
+          'endpoint.invoke',
+          1,
+          ARRAY[${crashTriggerId}]::text[],
+          '{"body":{"crashedWorker":true},"query":{}}'::jsonb,
+          1,
+          5,
+          now() - interval '60 seconds',
+          now() - interval '30 seconds'
+        )
+        RETURNING id
+      `.execute(server.dbClient.db);
+      const staleJobId = String(staleInsertRes.rows[0]?.id);
+
+      await runServerTickNow();
+
+      const recoveredDelivery = await getReceiver().waitForDelivery(
+        (d) => d.path === '/hooks/crash-recovery' && d.envelope.id === staleJobId,
+      );
+      expect(recoveredDelivery.envelope.data).toEqual({
+        body: { crashedWorker: true },
+        query: {},
+      });
+      const recoveredJob = await waitForJobStatus(staleJobId, 'completed');
+      expect(recoveredJob.attempt).toBe(2);
+
+      // 2. Suspending run_as_user_id before delivery marks job 'failed' without calling target_url
+      const tempUserRes = await request(server.app)
+        .post('/system/users')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          email: 'suspend-before-delivery@example.com',
+          kind: 'ai',
+          is_admin: false,
+          status: 'active',
+        })
+        .expect(201);
+      const tempUserId = readBody<ApiItemResponse<{ id: string }>>(tempUserRes).data.id;
+
+      const suspendTrigRes = await request(server.app)
+        .post('/system/triggers')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          name: 'Suspend Cutoff Schedule Trigger',
+          kind: 'schedule',
+          cron: '0 6 * * *',
+          run_as: 'user',
+          run_as_user_id: tempUserId,
+          target_url: receiverUrl('/hooks/never-called-suspended'),
+          signing_secret: SIGNING_SECRET,
+        })
+        .expect(201);
+      const suspendTriggerId =
+        readBody<ApiItemResponse<{ id: string }>>(suspendTrigRes).data.id;
+
+      // Suspend user BEFORE the scheduled tick delivers
+      await request(server.app)
+        .patch(`/system/users/${tempUserId}`)
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({ status: 'suspended' })
+        .expect(200);
+
+      await runServerTickNow(new Date('2026-12-01T06:00:10.000Z'));
+
+      const cutoffJobsRes = await request(server.app)
+        .get('/system/jobs')
+        .query({ filter: JSON.stringify({ trigger_id: { _equals: suspendTriggerId } }) })
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(200);
+      const cutoffJobs = readBody<ApiListResponse<SystemJobRow>>(cutoffJobsRes).data;
+      expect(cutoffJobs).toHaveLength(1);
+      expect(cutoffJobs[0]?.status).toBe('failed');
+      expect(cutoffJobs[0]?.last_error).toContain('inactive');
+      expect(
+        getReceiver().deliveriesForPath('/hooks/never-called-suspended'),
+      ).toHaveLength(0);
+
+      await request(server.app)
+        .delete('/system/triggers')
+        .query({
+          filter: JSON.stringify({ id: { _in: [crashTriggerId, suspendTriggerId] } }),
+        })
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(200);
+    });
+
+    it('rejects direct POST/PATCH on /system/jobs with 400 BAD_REQUEST and enforces 409 CONFLICT on deleting running jobs while deleting finished jobs', async () => {
+      const trigRes = await request(server.app)
+        .post('/system/triggers')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          name: 'Jobs Lifecycle Trigger',
+          kind: 'endpoint',
+          endpoint_auth: 'public',
+          endpoint_mode: 'sync',
+          run_as: 'none',
+          target_url: receiverUrl('/hooks/jobs-lifecycle'),
+          signing_secret: SIGNING_SECRET,
+        })
+        .expect(201);
+      const triggerId = readBody<ApiItemResponse<{ id: string }>>(trigRes).data.id;
+
+      // Direct POST /system/jobs and PATCH /system/jobs* return 400 BAD_REQUEST
+      const postJobsRes = await request(server.app)
+        .post('/system/jobs')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({ trigger_id: triggerId, event_type: 'endpoint.invoke', payload: {} })
+        .expect(400);
+      expect(readBody<ApiErrorResponse>(postJobsRes).error.code).toBe('BAD_REQUEST');
+
+      const patchJobsCollectionRes = await request(server.app)
+        .patch('/system/jobs')
+        .query({ filter: JSON.stringify({ status: { _equals: 'completed' } }) })
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({ status: 'pending' })
+        .expect(400);
+      expect(readBody<ApiErrorResponse>(patchJobsCollectionRes).error.code).toBe(
+        'BAD_REQUEST',
+      );
+
+      // Seed 1 running job (fresh lock so worker won't reclaim it) and 2 finished jobs ('completed' & 'failed')
+      const seededJobsRes = await sql<{ id: string; status: string }>`
+        INSERT INTO system_jobs (
+          trigger_id,
+          status,
+          event_type,
+          payload,
+          locked_at,
+          completed_at
+        )
+        VALUES
+          (${triggerId}::uuid, 'running', 'endpoint.invoke', '{}'::jsonb, now() + interval '5 minutes', NULL),
+          (${triggerId}::uuid, 'completed', 'endpoint.invoke', '{}'::jsonb, NULL, now()),
+          (${triggerId}::uuid, 'failed', 'endpoint.invoke', '{}'::jsonb, NULL, now())
+        RETURNING id, status
+      `.execute(server.dbClient.db);
+
+      const runningJobId = String(
+        seededJobsRes.rows.find((r) => r.status === 'running')?.id,
+      );
+      const completedJobId = String(
+        seededJobsRes.rows.find((r) => r.status === 'completed')?.id,
+      );
+      const failedJobId = String(
+        seededJobsRes.rows.find((r) => r.status === 'failed')?.id,
+      );
+
+      const patchJobByIdRes = await request(server.app)
+        .patch(`/system/jobs/${completedJobId}`)
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({ status: 'pending' })
+        .expect(400);
+      expect(readBody<ApiErrorResponse>(patchJobByIdRes).error.code).toBe('BAD_REQUEST');
+
+      // DELETE /system/jobs/:id and DELETE /system/jobs?filter=... on 'running' job return 409 CONFLICT
+      const delRunningSingle = await request(server.app)
+        .delete(`/system/jobs/${runningJobId}`)
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(409);
+      expect(readBody<ApiErrorResponse>(delRunningSingle).error.code).toBe('CONFLICT');
+
+      const delRunningFilter = await request(server.app)
+        .delete('/system/jobs')
+        .query({ filter: JSON.stringify({ trigger_id: { _equals: triggerId } }) })
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(409);
+      expect(readBody<ApiErrorResponse>(delRunningFilter).error.code).toBe('CONFLICT');
+
+      // DELETE /system/jobs/:id deletes 'completed' job cleanly
+      await request(server.app)
+        .delete(`/system/jobs/${completedJobId}`)
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(200);
+
+      // DELETE /system/jobs?filter=... deletes remaining finished ('failed') job cleanly
+      const bulkDeleteFinished = await request(server.app)
+        .delete('/system/jobs')
+        .query({
+          filter: JSON.stringify({
+            _and: [
+              { trigger_id: { _equals: triggerId } },
+              { status: { _in: ['completed', 'failed'] } },
+            ],
+          }),
+        })
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(200);
+      expect(
+        readBody<ApiListResponse<{ id: string }>>(bulkDeleteFinished).data.map(
+          (r) => r.id,
+        ),
+      ).toEqual([failedJobId]);
+
+      await request(server.app)
+        .delete(`/system/triggers/${triggerId}`)
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .expect(200);
+    });
+  });
+});

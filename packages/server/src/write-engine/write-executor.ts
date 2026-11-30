@@ -2272,10 +2272,16 @@ async function validateAndPrepareWriteData(
         continue;
       }
 
+      if (rawValue === null) {
+        setSafeProperty(preparedData, 'webhook_secret_hash', null);
+        permissionKeys.push('webhook_secret');
+        continue;
+      }
+
       if (typeof rawValue !== 'string') {
         throw new AppError(
           'VALIDATION_ERROR',
-          'webhook_secret must be a string between 8 and 512 bytes',
+          'webhook_secret must be a string between 8 and 512 bytes, or null',
           { table: 'system_triggers', field: 'webhook_secret' },
         );
       }
@@ -2475,7 +2481,7 @@ async function validateAndPrepareWriteData(
           { table: 'system_triggers', field: 'webhook_secret_hash' },
         );
       }
-      if (action === 'update' && IMMUTABLE_SYSTEM_TRIGGER_COLUMNS.has(key)) {
+      if (IMMUTABLE_SYSTEM_TRIGGER_COLUMNS.has(key)) {
         throw new AppError(
           'VALIDATION_ERROR',
           `Column "${key}" on table "system_triggers" is immutable and cannot be modified`,

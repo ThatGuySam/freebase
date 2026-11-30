@@ -324,6 +324,7 @@ export async function createBaasServer(
           httpServer = srv;
           const address = srv.address();
           const boundPort = address && typeof address === 'object' ? address.port : port;
+          config.port = boundPort;
           resolve(boundPort);
         });
         websocketHub.attachServer(srv);
