@@ -12,9 +12,10 @@
 - [x] Write triggers & events spec (`docs/triggers.md`)
   - [x] Trigger types (data changes, auth events, cron schedules, and access-scoped sync/async automation endpoints)
   - [x] Outbound event contract, short-lived user/bot tokens, and infinite loop protection
-- [ ] Write simple "Hello World" setup guides for AWS Lambda and Hatchet, plus a note on archiving old jobs via cron
-- [ ] Build trigger management, Postgres delivery queue with retries and crash recovery, and failed-job replay
-- [ ] Wire up data, auth, schedule, and automation endpoint triggers with live permission filtering and loop protection
+- [x] Write simple "Hello World" setup guides for AWS Lambda and Hatchet, plus a note on archiving old jobs via cron
+- [x] Build trigger management, Postgres delivery queue with retries and crash recovery, and failed-job replay
+- [x] Wire up data, auth, schedule, and automation endpoint triggers with live permission filtering and loop protection
+- [ ] Test it in sandbox
       Definition of Done: Events, schedules, and automation endpoints reliably kick off external tools across server restarts, enforce user/bot policies on every run, and ship with Hello World guides for AWS Lambda and Hatchet.
 
 ### Schema Metadata Tables (`system_columns` & `system_relations`)

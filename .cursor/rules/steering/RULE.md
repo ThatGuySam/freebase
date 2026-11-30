@@ -38,8 +38,8 @@ Fully open-source backend in a box: point it at an existing Postgres, get an ins
 
 - User tables at the root: `posts` → `/posts`
 - Platform tables and actions under `/system`, `system_` prefix stripped, underscores kept: `system_user_roles` → `/system/user_roles`
-- Platform actions built in V1: `/system/health`, `/system/docs`, `/system/openapi.json`, `/system/schema`, `/system/schema/*`, `/system/schema/refresh`, `/system/settings`, `/system/tables`, `/system/websockets`, `/system/batch`, `/system/files/upload`, `/system/files/:id/content`, `/system/api-tokens`, `/system/mcp`, `/system/login`, `/system/refresh`, `/system/logout`, `/system/password-reset/request`, `/system/password-reset/confirm`
-- Internal tables with no route: `system_sessions`, `system_password_resets`, `system_relations` (note: `system_jobs` will expose read/retry/cleanup routes once Triggers & Automations ships)
+- Platform actions built in V1: `/system/health`, `/system/docs`, `/system/openapi.json`, `/system/schema`, `/system/schema/*`, `/system/schema/refresh`, `/system/settings`, `/system/tables`, `/system/websockets`, `/system/triggers`, `/system/jobs`, `/system/jobs/:id/retry`, `/system/automations/:idOrSlug`, `/system/batch`, `/system/files/upload`, `/system/files/:id/content`, `/system/api-tokens`, `/system/mcp`, `/system/login`, `/system/refresh`, `/system/logout`, `/system/password-reset/request`, `/system/password-reset/confirm`
+- Internal tables with no route: `system_sessions`, `system_password_resets`, `system_relations`
 - Exact system tables per future feature are picked when that feature is built
 
 ## Landmines
@@ -48,7 +48,7 @@ Fully open-source backend in a box: point it at an existing Postgres, get an ins
 - **Bookmark pagination** must append the ID as the last sort tiebreaker, handle mixed directions and nulls, and be signed; tampered or mismatched bookmarks are rejected.
 - **Deep pages** need the first-sort-column hint (~2.5 ms vs ~149 ms on 200k rows).
 - **Many-to-any IDs** must guard format and range before casting so dirty rows return `null` instead of crashing queries while keeping primary-key index scans.
-- **Verified baseline:** 209 unit and real-Postgres integration tests across Postgres 14, 16, and 17 (including WebSockets, AI/MCP, file storage, concurrent nested writes, and polymorphic edge cases).
+- **Verified baseline:** 237 unit and real-Postgres integration tests across Postgres 14, 16, and 17 (including Triggers & Automations, WebSockets, AI/MCP, file storage, concurrent nested writes, and polymorphic edge cases).
 
 ## Open decisions
 

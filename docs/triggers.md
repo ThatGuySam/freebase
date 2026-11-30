@@ -262,3 +262,210 @@ interface OutboundTriggerEnvelope {
 | `TRIGGERS_CONCURRENCY`      | `5`                       | Maximum concurrent outbound HTTP deliveries per server process.                          |
 | `TRIGGERS_STALE_LOCK_MS`    | `60000`                   | Milliseconds before a `"running"` job from a crashed process is reclaimed.               |
 | `TRIGGERS_MAX_CHAIN_DEPTH`  | `3`                       | Maximum nested trigger-to-trigger callback depth before suppressing downstream triggers. |
+
+---
+
+## Hello World Guide 1 (Lightweight): AWS Lambda Function URL
+
+When a new row lands in `tasks`, AWS Lambda catches our signed `POST`, verifies `X-Baas-Signature` with built-in `node:crypto` (zero npm installs), and writes `"Processed by Lambda"` back to that row's `notes` column using the 10-minute `auth.token` on the event.
+
+### 1. Deploy the Lambda Function URL handler (`index.mjs` / TypeScript)
+
+Create a Node 20+ Lambda with **Function URL** enabled (`Auth type: NONE` — your signing secret handles auth) and set `SIGNING_SECRET` in its environment variables:
+
+```typescript
+import { createHmac, timingSafeEqual } from 'node:crypto';
+
+export const handler = async (event: {
+  headers: Record<string, string>;
+  body?: string;
+}) => {
+  const rawBody = event.body ?? '';
+  const sigHeader = event.headers['x-baas-signature'] ?? '';
+  const [, ts = '', v1 = ''] = sigHeader.match(/^t=(\d+),v1=([0-9a-f]{64})$/i) ?? [];
+  const expected = createHmac('sha256', process.env.SIGNING_SECRET!)
+    .update(`${ts}.${rawBody}`)
+    .digest();
+
+  if (
+    !v1 ||
+    Math.abs(Date.now() / 1000 - Number(ts)) > 300 ||
+    !timingSafeEqual(Buffer.from(v1, 'hex'), expected)
+  ) {
+    return { statusCode: 401, body: 'Invalid signature' };
+  }
+
+  const { auth, data } = JSON.parse(rawBody);
+  const res = await fetch(`${auth.baas_url}/tasks/${data.record.id}`, {
+    method: 'PATCH',
+    headers: {
+      Authorization: `Bearer ${auth.token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ notes: 'Processed by Lambda' }),
+  });
+  if (!res.ok) throw new Error(`Callback failed: ${res.status}`);
+  return { statusCode: 200, body: JSON.stringify({ ok: true }) };
+};
+```
+
+### 2. Register the `data` trigger
+
+Point `BAAS_PUBLIC_URL` at an address Lambda can reach (your public URL or a local tunnel during dev), then register the trigger:
+
+```bash
+curl -s -X POST http://localhost:3000/system/triggers \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "Process new tasks in Lambda",
+    "kind": "data",
+    "table_name": "tasks",
+    "actions": ["create"],
+    "run_as": "actor",
+    "target_url": "https://<your-url-id>.lambda-url.us-east-1.on.aws/",
+    "signing_secret": "whsec_replace_with_32_char_secret"
+  }'
+```
+
+### 3. Test it
+
+Create a task and read it back a moment later — `notes` is filled in automatically, and even if `actions` included `"update"`, loop protection prevents the callback `PATCH` from re-firing this trigger:
+
+```bash
+curl -s -X POST http://localhost:3000/tasks -H "Authorization: Bearer $USER_TOKEN" -H "Content-Type: application/json" -d '{"title":"Try Lambda trigger"}'
+```
+
+---
+
+## Hello World Guide 2 (Heavyweight): Hatchet
+
+For multi-step or durable jobs that sleep, fan out, or wait on external APIs, Hatchet verifies `X-Baas-Signature-256` natively — so you don't even have to run your own webhook HTTP server.
+
+### 1. Create a Generic Webhook in Hatchet
+
+In the Hatchet dashboard under **Webhooks → Create Webhook → Generic**:
+
+- **Event Key Expression:** `event` (matches `"endpoint.invoke"` on our JSON envelope)
+- **Auth Method:** HMAC · **Signature Header:** `X-Baas-Signature-256` · **Algorithm:** `SHA256` · **Encoding:** `HEX`
+- **Signing Secret:** Same secret you pass as `signing_secret` on `/system/triggers`
+
+Copy the generated Hatchet webhook URL.
+
+### 2. Run the Hatchet worker (`hello-hatchet.ts`)
+
+```typescript
+import Hatchet from '@hatchet-dev/typescript-sdk';
+
+const hatchet = Hatchet.init();
+
+type TriggerInput = {
+  auth: { baas_url: string; token: string };
+  data: { body?: { title?: string } };
+};
+
+export const helloHatchet = hatchet.task({
+  name: 'hello-hatchet',
+  onEvents: ['endpoint.invoke'],
+  fn: async (input: TriggerInput, ctx) => {
+    await ctx.sleepFor('10s');
+    const res = await fetch(`${input.auth.baas_url}/tasks`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${input.auth.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        title: input.data.body?.title ?? 'Hello from Hatchet',
+        notes: 'Created after a 10s durable sleep',
+      }),
+    });
+    if (!res.ok) throw new Error(`BaaS write failed: ${res.status}`);
+    return await res.json();
+  },
+});
+```
+
+> **Tip for multi-day sleeps:** `input.auth.token` stays valid for `token_ttl_sec` (default 10 minutes, max 24 hours). If a Hatchet workflow sleeps for days before writing back, give that workflow worker a revocable `baas_...` bot token from `POST /system/api-tokens` for the late follow-up step.
+
+### 3. Create & call `POST /system/automations/hello-hatchet`
+
+```bash
+# Register the custom automation endpoint
+curl -s -X POST http://localhost:3000/system/triggers \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "Hello Hatchet",
+    "slug": "hello-hatchet",
+    "kind": "endpoint",
+    "endpoint_auth": "authenticated",
+    "endpoint_mode": "async",
+    "run_as": "actor",
+    "target_url": "https://<your-hatchet-host>/api/v1/stable/tenants/<tenant>/webhooks/<name>",
+    "signing_secret": "whsec_replace_with_32_char_secret"
+  }'
+
+# Fire it — queues immediately (202), sleeps 10s in Hatchet, then creates the task as the caller
+curl -s -X POST http://localhost:3000/system/automations/hello-hatchet \
+  -H "Authorization: Bearer $USER_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"title":"Follow up after 10 seconds"}'
+```
+
+> **Using n8n, Zapier, or Make instead?**
+> Create an incoming **Webhook** node in n8n, Zapier, or Make and paste its URL into `target_url` on `/system/triggers`.
+> Every event arrives as plain JSON with `auth.baas_url`, `auth.token`, and `data` ready to map in the visual builder.
+> Drop in an **HTTP Request** step with header `Authorization: Bearer {{ $json.auth.token }}` to read or write back to BaaS under that user's or bot's live permissions.
+
+---
+
+## Cleaning Up & Archiving Old `system_jobs` Rows
+
+BaaS doesn't hardcode a hidden retention cutoff on `system_jobs` because some teams want 24 hours of delivery history while others keep 90 days of audit logs. Instead, `system_jobs` is a normal policy-governed table you prune (and optionally archive) with a nightly `schedule` trigger.
+
+Set up a `0 3 * * *` (`3:00 AM UTC`) cron trigger running as an ops bot (`run_as: "user"`) with `read` + `delete` on `system_jobs` and `create` on `system_files`:
+
+```typescript
+// Inside your nightly 0 3 * * * schedule handler:
+const cutoff = new Date(Date.now() - 7 * 86400_000).toISOString();
+const filter = encodeURIComponent(
+  JSON.stringify({
+    _and: [
+      { status: { _in: ['completed', 'failed'] } },
+      { created_at: { _lessThan: cutoff } },
+    ],
+  }),
+);
+const headers = { Authorization: `Bearer ${auth.token}` };
+
+// 1. Fetch finished jobs older than 7 days
+const { data: oldJobs } = await fetch(
+  `${auth.baas_url}/system/jobs?filter=${filter}&limit=1000`,
+  {
+    headers,
+  },
+).then((r) => r.json());
+
+if (oldJobs.length > 0) {
+  // 2. Optional: upload a .jsonl archive straight to S3 or local disk via /system/files/upload
+  const jsonl = oldJobs.map((job: unknown) => JSON.stringify(job)).join('\n');
+  const form = new FormData();
+  form.append(
+    'file',
+    new Blob([jsonl], { type: 'application/x-ndjson' }),
+    `jobs-${cutoff.slice(0, 10)}.jsonl`,
+  );
+  await fetch(`${auth.baas_url}/system/files/upload`, {
+    method: 'POST',
+    headers,
+    body: form,
+  });
+
+  // 3. Prune those finished rows from Postgres (running jobs are never touched)
+  await fetch(`${auth.baas_url}/system/jobs?filter=${filter}`, {
+    method: 'DELETE',
+    headers,
+  });
+}
+```
