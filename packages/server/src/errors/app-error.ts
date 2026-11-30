@@ -27,6 +27,55 @@ export const ERROR_CATALOG = {
 
 export type ErrorCode = keyof typeof ERROR_CATALOG;
 
+export interface ErrorCatalogEntry {
+  readonly code: ErrorCode;
+  readonly status: number;
+  readonly defaultMessage: string;
+  readonly whenSeen: string;
+}
+
+const ERROR_WHEN_SEEN: Readonly<Record<ErrorCode, string>> = {
+  BAD_REQUEST:
+    'Malformed JSON body, invalid query parameter syntax, invalid identifier, empty update payload, missing required collection delete filter, or invalid batch `$ref`.',
+  UNKNOWN_FIELD:
+    'Query `fields`, `sort`, `groupBy`, `aggregate`, `filter`, or write payload references a column/relation that does not exist or is concealed by field-level permissions.',
+  INVALID_FILTER:
+    'Query `filter` or `deep._filter` fails JSON filter AST parsing or uses an unsupported operator/operand type.',
+  INVALID_CURSOR:
+    'Keyset pagination `after` cursor is malformed, signed with a different `CURSOR_SECRET`, or does not match the current `table`/`sort` specification.',
+  LIMIT_EXCEEDED:
+    'Requested `limit`, `deep._limit`, `fields` count, or relation nesting depth exceeds configured server limits (`MAX_PAGE_LIMIT`, `MAX_FIELDS_PER_REQUEST`, `MAX_NESTING_DEPTH`).',
+  UNAUTHORIZED:
+    'Missing/invalid/expired Bearer JWT when authenticating, invalid login credentials, or expired/revoked refresh token.',
+  READ_ONLY_VIEW:
+    'Caller attempted a `POST`, `PATCH`, `DELETE`, or Schema Builder mutation against a PostgreSQL view.',
+  RESERVED_TABLE:
+    'Schema Builder request attempted to create, rename, alter, or drop a reserved `system_*`, `system`, or `admin` table.',
+  INSUFFICIENT_DB_PRIVILEGES:
+    'Connected PostgreSQL role lacks DDL privileges for the requested Schema Builder operation (PostgreSQL `42501`).',
+  NOT_FOUND:
+    'Target table, record, or constraint does not exist, OR caller lacks permission for the table/row/system route (concealed as 404 to prevent enumeration).',
+  CONFLICT:
+    'Unique constraint violation (`23505`), duplicate table/column/relationship name, non-empty table/column delete without `confirmDelete: true`, dependent DB objects, or lock/serialization contention.',
+  VALIDATION_ERROR:
+    'Foreign key violation (`23503`), `NOT NULL` violation (`23502`), check constraint failure (`23514`), invalid column value/default format, or post-write `checkFilter` policy failure.',
+  DATABASE_UNAVAILABLE:
+    'PostgreSQL connection failed or was terminated (`08xxx` / `57Pxx`), or `/system/health` could not reach the database.',
+  QUERY_TIMEOUT:
+    'Transaction exceeded `QUERY_TIMEOUT_MS` (`statement_timeout`, PostgreSQL `57014`).',
+  INTERNAL_ERROR:
+    'Unhandled server or unexpected database error that could not be mapped to a domain error code.',
+};
+
+export const ERROR_CATALOG_ENTRIES: readonly ErrorCatalogEntry[] = (
+  Object.keys(ERROR_CATALOG) as ErrorCode[]
+).map((code) => ({
+  code,
+  status: ERROR_CATALOG[code].status,
+  defaultMessage: ERROR_CATALOG[code].defaultMessage,
+  whenSeen: ERROR_WHEN_SEEN[code],
+}));
+
 export class AppError extends Error {
   public readonly code: ErrorCode;
   public readonly status: number;

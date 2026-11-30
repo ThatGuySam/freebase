@@ -6,15 +6,15 @@ No setup on your database. No code generation. Permissions and settings live as 
 
 ## What You Can Do
 
-- **Read and write any table right away:** Instant CRUD over HTTP. Views stay read-only.
-- **Build and change schema over HTTP:** Create, rename, edit, and drop tables, fields, and relationships — with automatic link indexes, safety brakes on non-empty drops, and live route reloads.
-- **Fetch related data in one trip:** Parent, child, and join-table records come back in one request and one database query.
+- **Read and write any table right away:** Instant CRUD and all-or-nothing nested writes over HTTP. Views stay read-only.
+- **Build and change schema over HTTP:** Create, rename, edit, and drop tables, fields, and relationships (`many-to-one`, `many-to-many`, and `many-to-any`) — with automatic link indexes, safety brakes on non-empty drops, and live route reloads.
+- **Fetch related data in one trip:** Parent, child, join-table, and multi-table polymorphic records come back in one request and one database query.
 - **Filter, sort, and summarize:** One plain JSON filter format across columns, linked tables, and the current user or time — plus built-in counts, totals, averages, and grouped breakdowns.
 - **Page any table size:** Offset paging for small lists, or signed bookmarks for fast, tamper-proof deep pages.
-- **Save multi-step work safely:** Batch creates, updates, and deletes run all-or-nothing, passing new IDs forward between steps.
+- **Save multi-step work safely:** Nested relation payloads and batch creates, updates, and deletes run all-or-nothing, passing new IDs forward between steps.
 - **Lock down rows and fields:** Allow-only rules per table, action, row, and field — stored in Postgres and checked live on every request.
 - **Sign users in:** Email and password login, short access tokens, revocable refresh sessions, and password reset emails.
-- **Stay synced with schema changes:** Live, permission-filtered OpenAPI docs and zero-restart schema reloads when your tables change.
+- **Stay synced with schema changes:** Live interactive API explorer (`/system/docs`), permission-filtered OpenAPI docs, and zero-restart schema reloads when your tables change.
 
 ## How It Works
 
@@ -39,7 +39,14 @@ Client / Admin / AI → HTTP → Sign-in Check → Access Check → Query or Wri
 ├── testing/
 │   └── postgres/              # Disposable real-Postgres container runner for tests
 ├── docs/
-│   ├── specs/                 # Architecture rules and API / access specs
+│   ├── quickstart.md          # 5-minute end-to-end build guide
+│   ├── architecture.md        # Core rules, tradeoffs, routing, and roadmap
+│   ├── tables-and-links.md    # Existing Postgres discovery & HTTP schema builder
+│   ├── reading-data.md        # Fields, joins, filters, bookmarks, and summaries
+│   ├── writing-data.md        # CRUD, transactional nested writes, and batches
+│   ├── auth-and-permissions.md # Users, sessions, roles, policies, and masking
+│   ├── deploying.md           # Docker, secrets, SSL, poolers, CORS, and email
+│   ├── reference.md           # Complete API, operator, env var, and error reference
 │   ├── CHANGELOG.md           # Release history
 │   └── TODO-DONE.md           # Completed milestones
 ├── TODO.md                    # Public release checklist & upcoming milestones
@@ -114,6 +121,7 @@ curl http://localhost:3000/system/health
 | `POST /system/refresh`          | Swap a refresh token for a fresh token pair                             |
 | `POST /system/logout`           | End a session right away                                                |
 | `POST /system/password-reset/*` | Send a reset email (`/request`) or set a new password (`/confirm`)      |
+| `GET /system/docs`              | Browse interactive API docs in the browser                              |
 | `GET /system/openapi.json`      | Fetch live OpenAPI 3.1 docs scoped to what the caller is allowed to see |
 | `GET /system/schema`            | Inspect live tables, fields, indexes, and relationships (admin-only)    |
 | `/system/schema/*`              | Create, edit, and delete tables, fields, and relationships (admin-only) |
@@ -141,12 +149,15 @@ docker run --rm -p 3000:3000 \
 
 ## Docs & Next Steps
 
-- **Check what's next to ship:** [`TODO.md`](TODO.md) — public release checklist and upcoming milestones
-- **Understand the architecture & tradeoffs:** [`docs/specs/design-decisions.md`](docs/specs/design-decisions.md)
-- **Look up API query, filter, and batch rules:** [`docs/specs/rest-api-and-foundation.md`](docs/specs/rest-api-and-foundation.md)
-- **Look up polymorphic links and nested writes:** [`docs/specs/polymorphic-and-nested-writes.md`](docs/specs/polymorphic-and-nested-writes.md)
-- **Look up table, field, and relationship management:** [`docs/specs/schema-management.md`](docs/specs/schema-management.md)
-- **Look up auth, policies, and deploy rules:** [`docs/specs/access-and-platform.md`](docs/specs/access-and-platform.md)
+- **Build a working app in 5 minutes:** [`docs/quickstart.md`](docs/quickstart.md)
+- **Understand the architecture & tradeoffs:** [`docs/architecture.md`](docs/architecture.md)
+- **Manage tables, fields, and relationships:** [`docs/tables-and-links.md`](docs/tables-and-links.md)
+- **Filter, join, page, and summarize data:** [`docs/reading-data.md`](docs/reading-data.md)
+- **Save nested records, batches, and filtered deletes:** [`docs/writing-data.md`](docs/writing-data.md)
+- **Configure sign-in, roles, and row/field rules:** [`docs/auth-and-permissions.md`](docs/auth-and-permissions.md)
+- **Deploy with Docker, SSL, and poolers:** [`docs/deploying.md`](docs/deploying.md)
+- **Look up every route, operator, env var, and error code:** [`docs/reference.md`](docs/reference.md)
+- **Check what's next to ship:** [`TODO.md`](TODO.md)
 
 ## License
 

@@ -33,7 +33,7 @@ alwaysApply: true
 ## Workflow Steps
 
 **1. Review & Plan:**
-- Read `TODO.md`, `docs/specs/design-decisions.md`, related specs
+- Read `TODO.md`, `docs/architecture.md`, and relevant guides in `docs/`
 - Ask if unclear, confirm edge cases
 
 **2. Propose:**

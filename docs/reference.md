@@ -1,0 +1,281 @@
+<!-- AUTO-GENERATED FILE — DO NOT EDIT DIRECTLY. Run "pnpm docs:generate" to regenerate from source. -->
+
+# API & Configuration Reference
+
+Complete technical reference for **Backend-in-a-Box**, generated directly from the live TypeScript source code (`@baas/server` and `@baas/filters`).
+
+## Table of Contents
+
+1. [Interactive API Explorer & OpenAPI](#1-interactive-api-explorer--openapi)
+2. [Filter Operators & Server Placeholders](#2-filter-operators--server-placeholders)
+3. [Schema Builder Field Types & Relationship Actions](#3-schema-builder-field-types--relationship-actions)
+4. [Environment Variables](#4-environment-variables)
+5. [Error Codes](#5-error-codes)
+
+---
+
+## 1. Interactive API Explorer & OpenAPI
+
+Every running server instance exposes both a live, permission-scoped OpenAPI 3.1.0 specification and a self-hosted MIT Scalar interactive API explorer:
+
+- **`GET /system/docs`** — Self-hosted Scalar interactive API UI (`text/html; charset=utf-8`). Serves the local `@scalar/api-reference` standalone bundle from **`GET /system/docs/scalar.js`** with **zero** external CDN links, **zero** external proxy URLs (`proxyUrl` omitted so browser requests execute directly against your server), and telemetry disabled (`telemetry: false`). Pre-selects `bearerAuth` so pasting a JWT from `POST /system/login` into **Authentication -> bearerAuth** sends `Authorization: Bearer <token>` on interactive Try-It requests.
+- **`GET /system/openapi.json`** — Live OpenAPI 3.1.0 JSON document (`application/json`) generated from the introspected PostgreSQL catalog and filtered through `AccessGate` for the requesting caller. Unpermitted tables, views, columns, nested write relations, and administrative system routes are omitted automatically.
+- Both endpoints are gated by the `openapi` system action (`AccessGate.authorizeSystemAction(actor, "openapi")`) and return `404 NOT_FOUND` when concealed by policy.
+
+### Built-in `/system/*` Endpoints
+
+| Category       | Method   | Path                                                    | Summary                                                                               |
+| -------------- | -------- | ------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| Platform       | `GET`    | `/system/health`                                        | Database and server health check                                                      |
+| Platform       | `GET`    | `/system/openapi.json`                                  | Live OpenAPI 3.1.0 specification                                                      |
+| Platform       | `GET`    | `/system/docs`                                          | Interactive API reference UI (self-hosted Scalar)                                     |
+| Platform       | `POST`   | `/system/schema/refresh`                                | Re-introspect PostgreSQL schema and refresh routes/OpenAPI                            |
+| Schema Builder | `GET`    | `/system/schema`                                        | Inspect live tables, columns, defaults, indexes, foreign keys, and relations          |
+| Schema Builder | `POST`   | `/system/schema/tables`                                 | Create a new user table with primary key, timestamps, and initial fields              |
+| Schema Builder | `PATCH`  | `/system/schema/tables/{table}`                         | Rename an existing user table                                                         |
+| Schema Builder | `DELETE` | `/system/schema/tables/{table}`                         | Delete a user table with non-empty row-count guard                                    |
+| Schema Builder | `POST`   | `/system/schema/tables/{table}/fields`                  | Add a field to an existing user table                                                 |
+| Schema Builder | `PATCH`  | `/system/schema/tables/{table}/fields/{field}`          | Update a non-primary-key field on a user table                                        |
+| Schema Builder | `DELETE` | `/system/schema/tables/{table}/fields/{field}`          | Delete a non-primary-key field from a user table                                      |
+| Schema Builder | `POST`   | `/system/schema/relationships`                          | Create a many-to-one, many-to-many, or many-to-any relationship with covering indexes |
+| Schema Builder | `DELETE` | `/system/schema/relationships/{table}/{constraintName}` | Delete a foreign key constraint and optionally drop its underlying column             |
+| Platform       | `POST`   | `/system/batch`                                         | Execute multiple writes atomically in one transaction with step output references     |
+| Auth           | `POST`   | `/system/login`                                         | Authenticate with email and password                                                  |
+| Auth           | `POST`   | `/system/refresh`                                       | Rotate refresh token and issue a new access token                                     |
+| Auth           | `POST`   | `/system/logout`                                        | Revoke refresh token session                                                          |
+| Auth           | `POST`   | `/system/password-reset/request`                        | Request a password reset link by email                                                |
+| Auth           | `POST`   | `/system/password-reset/confirm`                        | Reset password using a valid reset token                                              |
+
+> **Asset helper route:** `GET /system/docs/scalar.js` serves the cached local `@scalar/api-reference` browser bundle (`application/javascript; charset=utf-8`) under the same `openapi` permission check as `GET /system/docs`.
+
+### Dynamic Table & View CRUD Route Patterns
+
+Every non-internal PostgreSQL table and view in `DATABASE_SCHEMA` is automatically mounted as REST endpoints:
+
+| Target                        | Method                           | Path Pattern                         | Description                                                                                                                                                                                                                                                                                    |
+| ----------------------------- | -------------------------------- | ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| User table                    | `GET`                            | `/:table`                            | List rows (pagination, filtering, sorting, nested relational reads) or run grouped aggregations (`aggregate` / `groupBy`).                                                                                                                                                                     |
+| User table                    | `POST`                           | `/:table`                            | Create a record (supports transactional nested M2O, O2M, and M2M writes). Returns `201 Created`.                                                                                                                                                                                               |
+| User table                    | `DELETE`                         | `/:table?filter=...`                 | Bulk-delete rows matching a required non-empty JSON `filter` expression. Returns `{ data, meta: { deleted_count } }`.                                                                                                                                                                          |
+| User table (single-column PK) | `GET`                            | `/:table/:id`                        | Fetch one record by primary key with optional `fields` and `deep` nested projections.                                                                                                                                                                                                          |
+| User table (single-column PK) | `PATCH`                          | `/:table/:id`                        | Partially update a record (and optional nested relations) in a single transaction.                                                                                                                                                                                                             |
+| User table (single-column PK) | `DELETE`                         | `/:table/:id`                        | Delete a single record by primary key and return the permitted deleted projection.                                                                                                                                                                                                             |
+| PostgreSQL view               | `GET`                            | `/:view`, `/:view/:id`               | Read-only collection and single-row queries (`POST`, `PATCH`, and `DELETE` return `403 READ_ONLY_VIEW`).                                                                                                                                                                                       |
+| Exposed system table          | `GET`, `POST`, `PATCH`, `DELETE` | `/system/:slug`, `/system/:slug/:id` | Same CRUD contract for exposed `system_*` tables (such as `/system/users`, `/system/roles`, `/system/permissions`, `/system/user_roles`) when `ENABLE_SYSTEM_TABLES=true`. Internal tables (`system_sessions`, `system_jobs`, `system_password_resets`, `system_relations`) are never exposed. |
+
+### Collection Query Parameters (`GET /:table` & `GET /system/:slug`)
+
+| Parameter   | Type      | Description                                                                         |
+| ----------- | --------- | ----------------------------------------------------------------------------------- |
+| `fields`    | `string`  | Comma-separated scalar fields and nested relation paths (e.g. id,title,author.name) |
+| `filter`    | `string`  | JSON-encoded filter expression (e.g. {"status":{"_equals":"published"}})            |
+| `sort`      | `string`  | Comma-separated sort fields; prefix with "-" for DESC                               |
+| `limit`     | `integer` | Maximum number of rows to return                                                    |
+| `offset`    | `integer` | Row offset for offset pagination                                                    |
+| `after`     | `string`  | Signed cursor bookmark from meta.next_cursor                                        |
+| `deep`      | `string`  | JSON-encoded per-relation query options (_filter, _sort, _limit)                    |
+| `meta`      | `string`  | Comma-separated metadata flags (total_count, cursor)                                |
+| `aggregate` | `string`  | JSON-encoded aggregate specification (count, sum, avg, min, max)                    |
+| `groupBy`   | `string`  | Comma-separated fields for grouped aggregations                                     |
+
+---
+
+## 2. Filter Operators & Server Placeholders
+
+The JSON filter AST (`@baas/filters`) is shared identically across REST `filter` / `deep._filter` query parameters, collection `DELETE ?filter=...` guards, `/system/batch` filter deletes, and `system_permissions` row/check policies.
+
+### Logical Operators
+
+| Operator | Syntax                                    | Description                                                                                                                                                |
+| -------- | ----------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `_and`   | `{ "_and": [ <filter>, <filter>, ... ] }` | Requires every child filter expression in the non-empty array to match (`AND`). Multiple keys in the same filter object also combine with implicit `_and`. |
+| `_or`    | `{ "_or": [ <filter>, <filter>, ... ] }`  | Matches when at least one child filter expression in the non-empty array matches (`OR`).                                                                   |
+| `_not`   | `{ "_not": <filter> }`                    | Negates the nested filter object (`NOT (...)`).                                                                                                            |
+
+### Comparison Operators
+
+| Operator               | Operand Type                          | SQL Semantics                                       | Example                                                                | Description                                                                                         |
+| ---------------------- | ------------------------------------- | --------------------------------------------------- | ---------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `_equals`              | `scalar \| "$CURRENT_USER" \| "$NOW"` | `= $1`                                              | `{ "status": { "_equals": "published" } }`                             | Exact equality comparison. Use `_isNull` rather than `null` to test SQL `NULL`.                     |
+| `_notEquals`           | `scalar \| "$CURRENT_USER" \| "$NOW"` | `<> $1`                                             | `{ "status": { "_notEquals": "archived" } }`                           | Inequality comparison on non-null column values.                                                    |
+| `_lessThan`            | `number \| string \| "$NOW"`          | `< $1`                                              | `{ "views": { "_lessThan": 100 } }`                                    | Strictly less than operand.                                                                         |
+| `_lessThanOrEquals`    | `number \| string \| "$NOW"`          | `<= $1`                                             | `{ "published_at": { "_lessThanOrEquals": "$NOW" } }`                  | Less than or equal to operand.                                                                      |
+| `_greaterThan`         | `number \| string \| "$NOW"`          | `> $1`                                              | `{ "score": { "_greaterThan": 50 } }`                                  | Strictly greater than operand.                                                                      |
+| `_greaterThanOrEquals` | `number \| string \| "$NOW"`          | `>= $1`                                             | `{ "created_at": { "_greaterThanOrEquals": "2026-01-01T00:00:00Z" } }` | Greater than or equal to operand.                                                                   |
+| `_in`                  | `array (max 5,000 items)`             | `IN ($1, $2, ...)`                                  | `{ "status": { "_in": ["draft", "published"] } }`                      | Matches when the column equals any value in the array (an empty array safely evaluates to `FALSE`). |
+| `_notIn`               | `array (max 5,000 items)`             | `NOT IN ($1, $2, ...)`                              | `{ "role": { "_notIn": ["banned", "suspended"] } }`                    | Matches when the column does not match any value in the array (an empty array evaluates to `TRUE`). |
+| `_isNull`              | `boolean`                             | `IS NULL / IS NOT NULL`                             | `{ "deleted_at": { "_isNull": true } }`                                | Checks whether the column is `NULL` (`true` -> `IS NULL`, `false` -> `IS NOT NULL`).                |
+| `_isNotNull`           | `boolean`                             | `IS NOT NULL / IS NULL`                             | `{ "published_at": { "_isNotNull": true } }`                           | Checks whether the column is non-null (`true` -> `IS NOT NULL`, `false` -> `IS NULL`).              |
+| `_contains`            | `string`                              | `LIKE '%' \|\| escaped($1) \|\| '%' ESCAPE '\'`     | `{ "title": { "_contains": "Postgres" } }`                             | Case-sensitive substring match with `%`, `_`, and `\` metacharacters escaped automatically.         |
+| `_notContains`         | `string`                              | `NOT LIKE '%' \|\| escaped($1) \|\| '%' ESCAPE '\'` | `{ "title": { "_notContains": "WIP" } }`                               | Case-sensitive negative substring match with wildcard metacharacters escaped automatically.         |
+| `_containsInsensitive` | `string`                              | `ILIKE '%' \|\| escaped($1) \|\| '%' ESCAPE '\'`    | `{ "email": { "_containsInsensitive": "@example.com" } }`              | Case-insensitive substring match (`ILIKE`) with wildcard metacharacters escaped automatically.      |
+| `_startsWith`          | `string`                              | `LIKE escaped($1) \|\| '%' ESCAPE '\'`              | `{ "slug": { "_startsWith": "2026-" } }`                               | Case-sensitive prefix match with wildcard metacharacters escaped.                                   |
+| `_endsWith`            | `string`                              | `LIKE '%' \|\| escaped($1) ESCAPE '\'`              | `{ "filename": { "_endsWith": ".pdf" } }`                              | Case-sensitive suffix match with wildcard metacharacters escaped.                                   |
+
+### Relational & Polymorphic Filtering
+
+- **Standard relations (`many-to-one`, `one-to-many`, `many-to-many`):** Nest a filter object under the relation name (for example, `{ "author": { "name": { "_equals": "Ada" } } }`). Compiled into permission-enforced `EXISTS (...)` subqueries up to `MAX_NESTING_DEPTH`.
+- **Polymorphic relations (`many-to-any`):** Filter across allowed target tables or narrow by target table using the reserved `_table` discriminator key (for example, `{ "subject": { "_table": { "_equals": "posts" }, "title": { "_containsInsensitive": "launch" } } }`).
+
+### Server-Side Filter Placeholders
+
+| Placeholder     | Resolved Value                                                                     | Anonymous / Edge Behavior                                                                                                                                                                                                                      |
+| --------------- | ---------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `$CURRENT_USER` | Authenticated `actor.userId` bound as a SQL parameter (`$1`).                      | Never interpolated into SQL text. When the caller is unauthenticated (`userId === null`), scalar comparisons safely evaluate to `FALSE` (never matching `IS NULL` rows) and `$CURRENT_USER` entries are stripped from `_in` / `_notIn` arrays. |
+| `$NOW`          | Server UTC timestamp (`new Date().toISOString()`) bound as a SQL parameter (`$1`). | Evaluated consistently across the query execution so date/timestamp comparisons remain deterministic.                                                                                                                                          |
+
+### `deep` Nested Relation Modifiers
+
+Pass a JSON object in `?deep=...` keyed by relation name to customize nested array/object Hydration (modifiers can also be nested recursively for deeper relations):
+
+| Modifier  | Type                          | Example                                                              | Description                                                                                  |
+| --------- | ----------------------------- | -------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| `_filter` | `Filter JSON object`          | `{ "comments": { "_filter": { "approved": { "_equals": true } } } }` | Applies a scoped filter expression to the nested relation without filtering out parent rows. |
+| `_sort`   | `string (comma-separated)`    | `{ "comments": { "_sort": "-created_at,id" } }`                      | Orders nested relation records; prefix a column name with `-` for `DESC` ordering.           |
+| `_limit`  | `integer (0..MAX_PAGE_LIMIT)` | `{ "comments": { "_limit": 5 } }`                                    | Caps the number of nested rows returned per parent row using SQL window partitioning.        |
+
+---
+
+## 3. Schema Builder Field Types & Relationship Actions
+
+Runtime DDL endpoints under `/system/schema/*` execute inside serialized transactions, validate all identifiers against `/^[a-zA-Z_][a-zA-Z0-9_]{0,62}$/`, and automatically refresh the live `SchemaRegistry` and OpenAPI document upon commit.
+
+### Managed Field Types
+
+| Field Type    | PostgreSQL DDL Type         | JSON / OpenAPI Type  | Special `defaultValue` Tokens | Description                                                                                          |
+| ------------- | --------------------------- | -------------------- | ----------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `text`        | `TEXT`                      | `string`             | —                             | Variable-length UTF-8 text string.                                                                   |
+| `integer`     | `INTEGER`                   | `integer`            | —                             | Signed 32-bit integer (-2,147,483,648 to 2,147,483,647).                                             |
+| `bigint`      | `BIGINT`                    | `string (int8)`      | —                             | Signed 64-bit integer serialized as a JSON string so JavaScript clients never lose precision.        |
+| `numeric`     | `NUMERIC`                   | `number`             | —                             | Arbitrary-precision exact decimal; accepts finite numbers or numeric strings in defaults and writes. |
+| `boolean`     | `BOOLEAN`                   | `boolean`            | —                             | Logical true or false value.                                                                         |
+| `uuid`        | `UUID`                      | `string (uuid)`      | `$UUID`                       | UUID identifier; setting defaultValue to "$UUID" compiles to PostgreSQL gen_random_uuid().           |
+| `timestamptz` | `TIMESTAMPTZ`               | `string (date-time)` | `$NOW`                        | UTC ISO-8601 timestamp with time zone; setting defaultValue to "$NOW" compiles to PostgreSQL now().  |
+| `date`        | `DATE`                      | `string (date)`      | `$NOW`                        | Calendar date (YYYY-MM-DD); setting defaultValue to "$NOW" compiles to PostgreSQL CURRENT_DATE.      |
+| `jsonb`       | `JSONB`                     | `object`             | —                             | Structured binary JSON value (object, array, string, number, boolean, or null).                      |
+| `enum`        | `ENUM (<table_field_enum>)` | `string (enum)`      | —                             | Managed PostgreSQL ENUM type created from a required non-empty enumValues string array.              |
+
+### Table Primary Key & Timestamp Options (`POST /system/schema/tables`)
+
+- **`primaryKey: "bigint"` (default):** Creates `id BIGSERIAL PRIMARY KEY` (returned as a JSON string to preserve 64-bit integer precision).
+- **`primaryKey: "uuid"`:** Creates `id UUID PRIMARY KEY DEFAULT gen_random_uuid()`.
+- **`timestamps: true` (default `true`):** Appends `created_at TIMESTAMPTZ NOT NULL DEFAULT now()` and `updated_at TIMESTAMPTZ NOT NULL DEFAULT now()`.
+
+### Relationship Kinds (`POST /system/schema/relationships`)
+
+| Kind           | Required Payload Fields                                                                                 | Database Objects Created                                                                                                                                                                         |
+| -------------- | ------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `many-to-one`  | `kind`, `sourceTable`, `sourceColumn`, `targetTable` (optional: `targetColumn`, `nullable`, `onDelete`) | Adds `sourceColumn` (if not already present) with matching target type, `FOREIGN KEY` constraint, and covering B-tree index; exposes both M2O on `sourceTable` and reverse O2M on `targetTable`. |
+| `many-to-many` | `kind`, `sourceTable`, `targetTable` (optional: `junctionTable`, `sourceColumn`, `targetColumn`)        | Creates the junction table with composite primary key, cascading foreign keys to both tables, and reverse covering index; exposes M2M relation on both tables.                                   |
+| `many-to-any`  | `kind`, `name`, `sourceTable`, `allowedTables` (optional: `typeColumn`, `keyColumn`, `nullable`)        | Adds `<name>_table` (`TEXT` + `CHECK` constraint for `allowedTables`), `<name>_id` (`TEXT`), composite index, and registers polymorphic metadata in `system_relations`.                          |
+
+### Foreign Key `onDelete` Actions
+
+| Action        | PostgreSQL Clause       | Accepted on Create (`onDelete`) | Behavior                                                                                                   |
+| ------------- | ----------------------- | ------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `restrict`    | `ON DELETE RESTRICT`    | Yes                             | Default for Schema Builder relationships; prevents deleting a referenced row while child rows point to it. |
+| `cascade`     | `ON DELETE CASCADE`     | Yes                             | Automatically deletes referencing child rows when the parent row is deleted.                               |
+| `set_null`    | `ON DELETE SET NULL`    | Yes                             | Sets the referencing foreign key column to NULL when the parent row is deleted (requires nullable: true).  |
+| `no_action`   | `ON DELETE NO ACTION`   | Introspection only              | Reported during schema introspection for existing PostgreSQL constraints using NO ACTION.                  |
+| `set_default` | `ON DELETE SET DEFAULT` | Introspection only              | Reported during schema introspection for existing PostgreSQL constraints using SET DEFAULT.                |
+
+---
+
+## 4. Environment Variables
+
+All **34** configuration variables loaded by `loadServerConfig()` in `packages/server/src/config/server-config.ts` are listed below. Setting `NODE_ENV=production` activates strict startup checks rejecting missing, short (< 32 chars), or default placeholder secrets.
+
+### HTTP Server
+
+| Variable       | Default | Production Requirement                      | Description                                                                                                       |
+| -------------- | ------- | ------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `PORT`         | `3000`  | Optional                                    | TCP port that the Express HTTP server listens on.                                                                 |
+| `CORS_ORIGINS` | `*`     | Optional (explicit origin list recommended) | Allowed CORS origins (`*` for wildcard without credentials, or comma-separated origins with credentials enabled). |
+| `LOG_REQUESTS` | `true`  | Optional                                    | Enables structured request logging for incoming HTTP calls.                                                       |
+
+### PostgreSQL Connection
+
+| Variable                   | Default           | Production Requirement | Description                                                                                             |
+| -------------------------- | ----------------- | ---------------------- | ------------------------------------------------------------------------------------------------------- |
+| `DATABASE_URL`             | `None (required)` | Always required        | PostgreSQL 14+ connection string (`postgres://user:pass@host:port/db`).                                 |
+| `DATABASE_SCHEMA`          | `public`          | Optional               | PostgreSQL schema introspected for dynamic CRUD routes, OpenAPI generation, and Schema Builder DDL.     |
+| `DATABASE_SSL`             | `false`           | Optional               | Enables TLS/SSL for PostgreSQL connection pool sockets.                                                 |
+| `DATABASE_SSL_CA`          | `Unset`           | Optional               | Filesystem path to a PEM CA certificate bundle verified when `DATABASE_SSL=true`.                       |
+| `DATABASE_POOL_MAX`        | `20`              | Optional               | Maximum concurrent clients held in the PostgreSQL connection pool.                                      |
+| `DATABASE_IDLE_TIMEOUT_MS` | `30000`           | Optional               | Milliseconds an idle PostgreSQL client stays open in the pool before closing.                           |
+| `QUERY_TIMEOUT_MS`         | `10000`           | Optional               | Per-transaction PostgreSQL `statement_timeout` in milliseconds before failing with `504 QUERY_TIMEOUT`. |
+| `STARTUP_MAX_RETRIES`      | `5`               | Optional               | Maximum PostgreSQL connection retry attempts during initial startup.                                    |
+| `STARTUP_RETRY_DELAY_MS`   | `500`             | Optional               | Delay in milliseconds between initial PostgreSQL startup retry attempts.                                |
+
+### API Limits & Signed Pagination
+
+| Variable                 | Default                                  | Production Requirement                                         | Description                                                                                  |
+| ------------------------ | ---------------------------------------- | -------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| `CURSOR_SECRET`          | `dev-cursor-secret-change-in-production` | Required (32+ chars, non-placeholder) when NODE_ENV=production | HMAC-SHA256 secret used to sign and tamper-check keyset pagination `after` cursors.          |
+| `DEFAULT_PAGE_LIMIT`     | `100`                                    | Optional                                                       | Default row count returned by collection `GET` endpoints when `limit` is omitted.            |
+| `MAX_PAGE_LIMIT`         | `1000`                                   | Optional                                                       | Upper bound for `limit` and nested `deep._limit` before rejecting with `400 LIMIT_EXCEEDED`. |
+| `MAX_NESTING_DEPTH`      | `5`                                      | Optional                                                       | Maximum relation traversal depth permitted in `fields`, `filter`, `deep`, and nested writes. |
+| `MAX_FIELDS_PER_REQUEST` | `100`                                    | Optional                                                       | Maximum total scalar and nested field selections allowed in `fields`.                        |
+
+### Auth, JWT & Bootstrap
+
+| Variable                     | Default                               | Production Requirement                                                                                              | Description                                                                                                             |
+| ---------------------------- | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `ENABLE_SYSTEM_TABLES`       | `true`                                | Optional                                                                                                            | Bootstraps `system_*` tables and enables built-in authentication, session, and RBAC routes.                             |
+| `BOOTSTRAP_OPEN_ACCESS`      | `false`                               | Optional (keep false in production)                                                                                 | Permits unauthenticated CRUD on user tables for local prototyping while keeping `system_*` and schema management gated. |
+| `JWT_SECRET`                 | `dev-jwt-secret-change-in-production` | Required (32+ chars, non-placeholder) when NODE_ENV=production and ENABLE_SYSTEM_TABLES=true (or JWT_SECRET is set) | HMAC-SHA256 secret used to sign and verify Bearer JWT access tokens.                                                    |
+| `ACCESS_TOKEN_TTL_SECONDS`   | `900`                                 | Optional                                                                                                            | Lifetime in seconds for issued Bearer JWT access tokens (15 minutes).                                                   |
+| `REFRESH_TOKEN_TTL_SECONDS`  | `2592000`                             | Optional                                                                                                            | Lifetime in seconds for rotating refresh token sessions (30 days).                                                      |
+| `PASSWORD_RESET_TTL_SECONDS` | `3600`                                | Optional                                                                                                            | Lifetime in seconds for one-time password reset tokens (1 hour).                                                        |
+| `ADMIN_EMAIL`                | `Unset`                               | Optional                                                                                                            | Email address for seeding an initial admin user on boot when paired with `ADMIN_PASSWORD`.                              |
+| `ADMIN_PASSWORD`             | `Unset`                               | Must not use default placeholder password when NODE_ENV=production                                                  | Plaintext password hashed at boot when seeding the initial `ADMIN_EMAIL` administrator.                                 |
+
+### Outbound Email
+
+| Variable                  | Default                                | Production Requirement                     | Description                                                                    |
+| ------------------------- | -------------------------------------- | ------------------------------------------ | ------------------------------------------------------------------------------ |
+| `EMAIL_TRANSPORT`         | `log`                                  | Optional (`smtp` or `webhook` recommended) | Outbound email transport mode (`log`, `smtp`, or `webhook`).                   |
+| `EMAIL_FROM`              | `noreply@localhost`                    | Optional                                   | Sender `From` address used on password reset and transactional emails.         |
+| `PASSWORD_RESET_URL_BASE` | `http://localhost:3000/reset-password` | Optional                                   | Base URL used to construct password reset links (`?token=<token>`).            |
+| `SMTP_HOST`               | `Unset`                                | Required when EMAIL_TRANSPORT=smtp         | SMTP relay hostname used when `EMAIL_TRANSPORT=smtp`.                          |
+| `SMTP_PORT`               | `587`                                  | Optional                                   | SMTP relay port used when `EMAIL_TRANSPORT=smtp`.                              |
+| `SMTP_SECURE`             | `false`                                | Optional                                   | Enables implicit TLS (`SMTPS`) when connecting to `SMTP_HOST`.                 |
+| `SMTP_USER`               | `Unset`                                | Optional                                   | Optional username for SMTP server authentication.                              |
+| `SMTP_PASS`               | `Unset`                                | Optional                                   | Optional password for SMTP server authentication.                              |
+| `EMAIL_WEBHOOK_URL`       | `Unset`                                | Required when EMAIL_TRANSPORT=webhook      | HTTP(S) endpoint receiving JSON email payloads when `EMAIL_TRANSPORT=webhook`. |
+
+---
+
+## 5. Error Codes
+
+Every error response uses a consistent JSON envelope:
+
+```json
+{
+  "error": {
+    "code": "VALIDATION_ERROR",
+    "message": "Column \"title\" cannot be null",
+    "details": {
+      "column": "title"
+    }
+  }
+}
+```
+
+| Error Code                   | HTTP Status | Default Message                                          | When Callers See It                                                                                                                                                                                   |
+| ---------------------------- | ----------- | -------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `BAD_REQUEST`                | `400`       | Invalid request                                          | Malformed JSON body, invalid query parameter syntax, invalid identifier, empty update payload, missing required collection delete filter, or invalid batch `$ref`.                                    |
+| `UNKNOWN_FIELD`              | `400`       | Unknown field or relation                                | Query `fields`, `sort`, `groupBy`, `aggregate`, `filter`, or write payload references a column/relation that does not exist or is concealed by field-level permissions.                               |
+| `INVALID_FILTER`             | `400`       | Invalid filter expression                                | Query `filter` or `deep._filter` fails JSON filter AST parsing or uses an unsupported operator/operand type.                                                                                          |
+| `INVALID_CURSOR`             | `400`       | Invalid or tampered pagination cursor                    | Keyset pagination `after` cursor is malformed, signed with a different `CURSOR_SECRET`, or does not match the current `table`/`sort` specification.                                                   |
+| `LIMIT_EXCEEDED`             | `400`       | Request exceeds server limits                            | Requested `limit`, `deep._limit`, `fields` count, or relation nesting depth exceeds configured server limits (`MAX_PAGE_LIMIT`, `MAX_FIELDS_PER_REQUEST`, `MAX_NESTING_DEPTH`).                       |
+| `UNAUTHORIZED`               | `401`       | Authentication required                                  | Missing/invalid/expired Bearer JWT when authenticating, invalid login credentials, or expired/revoked refresh token.                                                                                  |
+| `READ_ONLY_VIEW`             | `403`       | Views are read-only                                      | Caller attempted a `POST`, `PATCH`, `DELETE`, or Schema Builder mutation against a PostgreSQL view.                                                                                                   |
+| `RESERVED_TABLE`             | `403`       | Table name is reserved by the platform                   | Schema Builder request attempted to create, rename, alter, or drop a reserved `system_*`, `system`, or `admin` table.                                                                                 |
+| `INSUFFICIENT_DB_PRIVILEGES` | `403`       | Database user lacks privileges for this schema operation | Connected PostgreSQL role lacks DDL privileges for the requested Schema Builder operation (PostgreSQL `42501`).                                                                                       |
+| `NOT_FOUND`                  | `404`       | Resource not found                                       | Target table, record, or constraint does not exist, OR caller lacks permission for the table/row/system route (concealed as 404 to prevent enumeration).                                              |
+| `CONFLICT`                   | `409`       | Record conflicts with an existing value                  | Unique constraint violation (`23505`), duplicate table/column/relationship name, non-empty table/column delete without `confirmDelete: true`, dependent DB objects, or lock/serialization contention. |
+| `VALIDATION_ERROR`           | `422`       | Data failed validation constraints                       | Foreign key violation (`23503`), `NOT NULL` violation (`23502`), check constraint failure (`23514`), invalid column value/default format, or post-write `checkFilter` policy failure.                 |
+| `DATABASE_UNAVAILABLE`       | `503`       | Database is unavailable                                  | PostgreSQL connection failed or was terminated (`08xxx` / `57Pxx`), or `/system/health` could not reach the database.                                                                                 |
+| `QUERY_TIMEOUT`              | `504`       | Database query timed out                                 | Transaction exceeded `QUERY_TIMEOUT_MS` (`statement_timeout`, PostgreSQL `57014`).                                                                                                                    |
+| `INTERNAL_ERROR`             | `500`       | Internal server error                                    | Unhandled server or unexpected database error that could not be mapped to a domain error code.                                                                                                        |

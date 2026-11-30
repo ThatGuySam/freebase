@@ -202,3 +202,320 @@ export interface ServerConfig {
   bootstrapOpenAccess: boolean;
   logRequests: boolean;
 }
+
+export type ServerConfigCategory =
+  | 'HTTP Server'
+  | 'PostgreSQL Connection'
+  | 'API Limits & Signed Pagination'
+  | 'Auth, JWT & Bootstrap'
+  | 'Outbound Email';
+
+export interface ServerConfigSpec<K extends keyof ServerConfig = keyof ServerConfig> {
+  readonly envVar: string;
+  readonly configKey: K;
+  readonly category: ServerConfigCategory;
+  readonly defaultValue: string;
+  readonly productionRequirement: string;
+  readonly description: string;
+}
+
+const SERVER_CONFIG_SPEC_MAP: {
+  readonly [K in keyof ServerConfig]: ServerConfigSpec<K>;
+} = {
+  port: {
+    envVar: 'PORT',
+    configKey: 'port',
+    category: 'HTTP Server',
+    defaultValue: '3000',
+    productionRequirement: 'Optional',
+    description: 'TCP port that the Express HTTP server listens on.',
+  },
+  corsOrigins: {
+    envVar: 'CORS_ORIGINS',
+    configKey: 'corsOrigins',
+    category: 'HTTP Server',
+    defaultValue: '*',
+    productionRequirement: 'Optional (explicit origin list recommended)',
+    description:
+      'Allowed CORS origins (`*` for wildcard without credentials, or comma-separated origins with credentials enabled).',
+  },
+  logRequests: {
+    envVar: 'LOG_REQUESTS',
+    configKey: 'logRequests',
+    category: 'HTTP Server',
+    defaultValue: 'true',
+    productionRequirement: 'Optional',
+    description: 'Enables structured request logging for incoming HTTP calls.',
+  },
+  databaseUrl: {
+    envVar: 'DATABASE_URL',
+    configKey: 'databaseUrl',
+    category: 'PostgreSQL Connection',
+    defaultValue: 'None (required)',
+    productionRequirement: 'Always required',
+    description:
+      'PostgreSQL 14+ connection string (`postgres://user:pass@host:port/db`).',
+  },
+  databaseSchema: {
+    envVar: 'DATABASE_SCHEMA',
+    configKey: 'databaseSchema',
+    category: 'PostgreSQL Connection',
+    defaultValue: 'public',
+    productionRequirement: 'Optional',
+    description:
+      'PostgreSQL schema introspected for dynamic CRUD routes, OpenAPI generation, and Schema Builder DDL.',
+  },
+  databaseSsl: {
+    envVar: 'DATABASE_SSL',
+    configKey: 'databaseSsl',
+    category: 'PostgreSQL Connection',
+    defaultValue: 'false',
+    productionRequirement: 'Optional',
+    description: 'Enables TLS/SSL for PostgreSQL connection pool sockets.',
+  },
+  databaseSslCa: {
+    envVar: 'DATABASE_SSL_CA',
+    configKey: 'databaseSslCa',
+    category: 'PostgreSQL Connection',
+    defaultValue: 'Unset',
+    productionRequirement: 'Optional',
+    description:
+      'Filesystem path to a PEM CA certificate bundle verified when `DATABASE_SSL=true`.',
+  },
+  databasePoolMax: {
+    envVar: 'DATABASE_POOL_MAX',
+    configKey: 'databasePoolMax',
+    category: 'PostgreSQL Connection',
+    defaultValue: '20',
+    productionRequirement: 'Optional',
+    description: 'Maximum concurrent clients held in the PostgreSQL connection pool.',
+  },
+  databaseIdleTimeoutMs: {
+    envVar: 'DATABASE_IDLE_TIMEOUT_MS',
+    configKey: 'databaseIdleTimeoutMs',
+    category: 'PostgreSQL Connection',
+    defaultValue: '30000',
+    productionRequirement: 'Optional',
+    description:
+      'Milliseconds an idle PostgreSQL client stays open in the pool before closing.',
+  },
+  queryTimeoutMs: {
+    envVar: 'QUERY_TIMEOUT_MS',
+    configKey: 'queryTimeoutMs',
+    category: 'PostgreSQL Connection',
+    defaultValue: '10000',
+    productionRequirement: 'Optional',
+    description:
+      'Per-transaction PostgreSQL `statement_timeout` in milliseconds before failing with `504 QUERY_TIMEOUT`.',
+  },
+  startupMaxRetries: {
+    envVar: 'STARTUP_MAX_RETRIES',
+    configKey: 'startupMaxRetries',
+    category: 'PostgreSQL Connection',
+    defaultValue: '5',
+    productionRequirement: 'Optional',
+    description: 'Maximum PostgreSQL connection retry attempts during initial startup.',
+  },
+  startupRetryDelayMs: {
+    envVar: 'STARTUP_RETRY_DELAY_MS',
+    configKey: 'startupRetryDelayMs',
+    category: 'PostgreSQL Connection',
+    defaultValue: '500',
+    productionRequirement: 'Optional',
+    description:
+      'Delay in milliseconds between initial PostgreSQL startup retry attempts.',
+  },
+  cursorSecret: {
+    envVar: 'CURSOR_SECRET',
+    configKey: 'cursorSecret',
+    category: 'API Limits & Signed Pagination',
+    defaultValue: 'dev-cursor-secret-change-in-production',
+    productionRequirement:
+      'Required (32+ chars, non-placeholder) when NODE_ENV=production',
+    description:
+      'HMAC-SHA256 secret used to sign and tamper-check keyset pagination `after` cursors.',
+  },
+  defaultPageLimit: {
+    envVar: 'DEFAULT_PAGE_LIMIT',
+    configKey: 'defaultPageLimit',
+    category: 'API Limits & Signed Pagination',
+    defaultValue: '100',
+    productionRequirement: 'Optional',
+    description:
+      'Default row count returned by collection `GET` endpoints when `limit` is omitted.',
+  },
+  maxPageLimit: {
+    envVar: 'MAX_PAGE_LIMIT',
+    configKey: 'maxPageLimit',
+    category: 'API Limits & Signed Pagination',
+    defaultValue: '1000',
+    productionRequirement: 'Optional',
+    description:
+      'Upper bound for `limit` and nested `deep._limit` before rejecting with `400 LIMIT_EXCEEDED`.',
+  },
+  maxNestingDepth: {
+    envVar: 'MAX_NESTING_DEPTH',
+    configKey: 'maxNestingDepth',
+    category: 'API Limits & Signed Pagination',
+    defaultValue: '5',
+    productionRequirement: 'Optional',
+    description:
+      'Maximum relation traversal depth permitted in `fields`, `filter`, `deep`, and nested writes.',
+  },
+  maxFieldsPerRequest: {
+    envVar: 'MAX_FIELDS_PER_REQUEST',
+    configKey: 'maxFieldsPerRequest',
+    category: 'API Limits & Signed Pagination',
+    defaultValue: '100',
+    productionRequirement: 'Optional',
+    description: 'Maximum total scalar and nested field selections allowed in `fields`.',
+  },
+  enableSystemTables: {
+    envVar: 'ENABLE_SYSTEM_TABLES',
+    configKey: 'enableSystemTables',
+    category: 'Auth, JWT & Bootstrap',
+    defaultValue: 'true',
+    productionRequirement: 'Optional',
+    description:
+      'Bootstraps `system_*` tables and enables built-in authentication, session, and RBAC routes.',
+  },
+  bootstrapOpenAccess: {
+    envVar: 'BOOTSTRAP_OPEN_ACCESS',
+    configKey: 'bootstrapOpenAccess',
+    category: 'Auth, JWT & Bootstrap',
+    defaultValue: 'false',
+    productionRequirement: 'Optional (keep false in production)',
+    description:
+      'Permits unauthenticated CRUD on user tables for local prototyping while keeping `system_*` and schema management gated.',
+  },
+  jwtSecret: {
+    envVar: 'JWT_SECRET',
+    configKey: 'jwtSecret',
+    category: 'Auth, JWT & Bootstrap',
+    defaultValue: 'dev-jwt-secret-change-in-production',
+    productionRequirement:
+      'Required (32+ chars, non-placeholder) when NODE_ENV=production and ENABLE_SYSTEM_TABLES=true (or JWT_SECRET is set)',
+    description: 'HMAC-SHA256 secret used to sign and verify Bearer JWT access tokens.',
+  },
+  accessTokenTtlSeconds: {
+    envVar: 'ACCESS_TOKEN_TTL_SECONDS',
+    configKey: 'accessTokenTtlSeconds',
+    category: 'Auth, JWT & Bootstrap',
+    defaultValue: '900',
+    productionRequirement: 'Optional',
+    description: 'Lifetime in seconds for issued Bearer JWT access tokens (15 minutes).',
+  },
+  refreshTokenTtlSeconds: {
+    envVar: 'REFRESH_TOKEN_TTL_SECONDS',
+    configKey: 'refreshTokenTtlSeconds',
+    category: 'Auth, JWT & Bootstrap',
+    defaultValue: '2592000',
+    productionRequirement: 'Optional',
+    description: 'Lifetime in seconds for rotating refresh token sessions (30 days).',
+  },
+  passwordResetTtlSeconds: {
+    envVar: 'PASSWORD_RESET_TTL_SECONDS',
+    configKey: 'passwordResetTtlSeconds',
+    category: 'Auth, JWT & Bootstrap',
+    defaultValue: '3600',
+    productionRequirement: 'Optional',
+    description: 'Lifetime in seconds for one-time password reset tokens (1 hour).',
+  },
+  adminEmail: {
+    envVar: 'ADMIN_EMAIL',
+    configKey: 'adminEmail',
+    category: 'Auth, JWT & Bootstrap',
+    defaultValue: 'Unset',
+    productionRequirement: 'Optional',
+    description:
+      'Email address for seeding an initial admin user on boot when paired with `ADMIN_PASSWORD`.',
+  },
+  adminPassword: {
+    envVar: 'ADMIN_PASSWORD',
+    configKey: 'adminPassword',
+    category: 'Auth, JWT & Bootstrap',
+    defaultValue: 'Unset',
+    productionRequirement:
+      'Must not use default placeholder password when NODE_ENV=production',
+    description:
+      'Plaintext password hashed at boot when seeding the initial `ADMIN_EMAIL` administrator.',
+  },
+  emailTransport: {
+    envVar: 'EMAIL_TRANSPORT',
+    configKey: 'emailTransport',
+    category: 'Outbound Email',
+    defaultValue: 'log',
+    productionRequirement: 'Optional (`smtp` or `webhook` recommended)',
+    description: 'Outbound email transport mode (`log`, `smtp`, or `webhook`).',
+  },
+  emailFrom: {
+    envVar: 'EMAIL_FROM',
+    configKey: 'emailFrom',
+    category: 'Outbound Email',
+    defaultValue: 'noreply@localhost',
+    productionRequirement: 'Optional',
+    description: 'Sender `From` address used on password reset and transactional emails.',
+  },
+  passwordResetUrlBase: {
+    envVar: 'PASSWORD_RESET_URL_BASE',
+    configKey: 'passwordResetUrlBase',
+    category: 'Outbound Email',
+    defaultValue: 'http://localhost:3000/reset-password',
+    productionRequirement: 'Optional',
+    description: 'Base URL used to construct password reset links (`?token=<token>`).',
+  },
+  smtpHost: {
+    envVar: 'SMTP_HOST',
+    configKey: 'smtpHost',
+    category: 'Outbound Email',
+    defaultValue: 'Unset',
+    productionRequirement: 'Required when EMAIL_TRANSPORT=smtp',
+    description: 'SMTP relay hostname used when `EMAIL_TRANSPORT=smtp`.',
+  },
+  smtpPort: {
+    envVar: 'SMTP_PORT',
+    configKey: 'smtpPort',
+    category: 'Outbound Email',
+    defaultValue: '587',
+    productionRequirement: 'Optional',
+    description: 'SMTP relay port used when `EMAIL_TRANSPORT=smtp`.',
+  },
+  smtpSecure: {
+    envVar: 'SMTP_SECURE',
+    configKey: 'smtpSecure',
+    category: 'Outbound Email',
+    defaultValue: 'false',
+    productionRequirement: 'Optional',
+    description: 'Enables implicit TLS (`SMTPS`) when connecting to `SMTP_HOST`.',
+  },
+  smtpUser: {
+    envVar: 'SMTP_USER',
+    configKey: 'smtpUser',
+    category: 'Outbound Email',
+    defaultValue: 'Unset',
+    productionRequirement: 'Optional',
+    description: 'Optional username for SMTP server authentication.',
+  },
+  smtpPass: {
+    envVar: 'SMTP_PASS',
+    configKey: 'smtpPass',
+    category: 'Outbound Email',
+    defaultValue: 'Unset',
+    productionRequirement: 'Optional',
+    description: 'Optional password for SMTP server authentication.',
+  },
+  emailWebhookUrl: {
+    envVar: 'EMAIL_WEBHOOK_URL',
+    configKey: 'emailWebhookUrl',
+    category: 'Outbound Email',
+    defaultValue: 'Unset',
+    productionRequirement: 'Required when EMAIL_TRANSPORT=webhook',
+    description:
+      'HTTP(S) endpoint receiving JSON email payloads when `EMAIL_TRANSPORT=webhook`.',
+  },
+};
+
+export const SERVER_CONFIG_SPECS: readonly ServerConfigSpec[] =
+  Object.values(SERVER_CONFIG_SPEC_MAP);
+
+export const SERVER_CONFIG_VARIABLES: readonly ServerConfigSpec[] = SERVER_CONFIG_SPECS;

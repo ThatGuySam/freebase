@@ -61,6 +61,146 @@ export type MutableForeignKeyOnDelete = 'restrict' | 'cascade' | 'set_null';
 export type ForeignKeyDeleteAction =
   'restrict' | 'cascade' | 'set_null' | 'no_action' | 'set_default';
 
+export interface ManagedFieldTypeSpec {
+  readonly type: ManagedFieldType;
+  readonly postgresType: string;
+  readonly jsonType: string;
+  readonly specialDefaults: readonly string[];
+  readonly description: string;
+}
+
+export const MANAGED_FIELD_TYPE_SPECS: Readonly<
+  Record<ManagedFieldType, ManagedFieldTypeSpec>
+> = {
+  text: {
+    type: 'text',
+    postgresType: 'TEXT',
+    jsonType: 'string',
+    specialDefaults: [],
+    description: 'Variable-length UTF-8 text string.',
+  },
+  integer: {
+    type: 'integer',
+    postgresType: 'INTEGER',
+    jsonType: 'integer',
+    specialDefaults: [],
+    description: 'Signed 32-bit integer (-2,147,483,648 to 2,147,483,647).',
+  },
+  bigint: {
+    type: 'bigint',
+    postgresType: 'BIGINT',
+    jsonType: 'string (int8)',
+    specialDefaults: [],
+    description:
+      'Signed 64-bit integer serialized as a JSON string so JavaScript clients never lose precision.',
+  },
+  numeric: {
+    type: 'numeric',
+    postgresType: 'NUMERIC',
+    jsonType: 'number',
+    specialDefaults: [],
+    description:
+      'Arbitrary-precision exact decimal; accepts finite numbers or numeric strings in defaults and writes.',
+  },
+  boolean: {
+    type: 'boolean',
+    postgresType: 'BOOLEAN',
+    jsonType: 'boolean',
+    specialDefaults: [],
+    description: 'Logical true or false value.',
+  },
+  uuid: {
+    type: 'uuid',
+    postgresType: 'UUID',
+    jsonType: 'string (uuid)',
+    specialDefaults: ['$UUID'],
+    description:
+      'UUID identifier; setting defaultValue to "$UUID" compiles to PostgreSQL gen_random_uuid().',
+  },
+  timestamptz: {
+    type: 'timestamptz',
+    postgresType: 'TIMESTAMPTZ',
+    jsonType: 'string (date-time)',
+    specialDefaults: ['$NOW'],
+    description:
+      'UTC ISO-8601 timestamp with time zone; setting defaultValue to "$NOW" compiles to PostgreSQL now().',
+  },
+  date: {
+    type: 'date',
+    postgresType: 'DATE',
+    jsonType: 'string (date)',
+    specialDefaults: ['$NOW'],
+    description:
+      'Calendar date (YYYY-MM-DD); setting defaultValue to "$NOW" compiles to PostgreSQL CURRENT_DATE.',
+  },
+  jsonb: {
+    type: 'jsonb',
+    postgresType: 'JSONB',
+    jsonType: 'object',
+    specialDefaults: [],
+    description:
+      'Structured binary JSON value (object, array, string, number, boolean, or null).',
+  },
+  enum: {
+    type: 'enum',
+    postgresType: 'ENUM (<table_field_enum>)',
+    jsonType: 'string (enum)',
+    specialDefaults: [],
+    description:
+      'Managed PostgreSQL ENUM type created from a required non-empty enumValues string array.',
+  },
+};
+
+export interface ForeignKeyDeleteActionSpec {
+  readonly action: ForeignKeyDeleteAction;
+  readonly postgresSql: string;
+  readonly creatableViaApi: boolean;
+  readonly description: string;
+}
+
+const FOREIGN_KEY_DELETE_ACTION_SPEC_MAP: Readonly<
+  Record<ForeignKeyDeleteAction, ForeignKeyDeleteActionSpec>
+> = {
+  restrict: {
+    action: 'restrict',
+    postgresSql: 'RESTRICT',
+    creatableViaApi: true,
+    description:
+      'Default for Schema Builder relationships; prevents deleting a referenced row while child rows point to it.',
+  },
+  cascade: {
+    action: 'cascade',
+    postgresSql: 'CASCADE',
+    creatableViaApi: true,
+    description:
+      'Automatically deletes referencing child rows when the parent row is deleted.',
+  },
+  set_null: {
+    action: 'set_null',
+    postgresSql: 'SET NULL',
+    creatableViaApi: true,
+    description:
+      'Sets the referencing foreign key column to NULL when the parent row is deleted (requires nullable: true).',
+  },
+  no_action: {
+    action: 'no_action',
+    postgresSql: 'NO ACTION',
+    creatableViaApi: false,
+    description:
+      'Reported during schema introspection for existing PostgreSQL constraints using NO ACTION.',
+  },
+  set_default: {
+    action: 'set_default',
+    postgresSql: 'SET DEFAULT',
+    creatableViaApi: false,
+    description:
+      'Reported during schema introspection for existing PostgreSQL constraints using SET DEFAULT.',
+  },
+};
+
+export const FOREIGN_KEY_DELETE_ACTIONS: readonly ForeignKeyDeleteActionSpec[] =
+  Object.values(FOREIGN_KEY_DELETE_ACTION_SPEC_MAP);
+
 const pgEscapeLiteral = pg.Client.prototype.escapeLiteral.bind(pg.Client.prototype);
 
 /**

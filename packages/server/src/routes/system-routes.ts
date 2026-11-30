@@ -4,6 +4,10 @@ import type { RequestActor } from '../auth/request-actor.js';
 import type { ServerConfig } from '../config/server-config.js';
 import type { DatabaseClient } from '../db/database-types.js';
 import { AppError } from '../errors/app-error.js';
+import {
+  buildScalarDocsHtml,
+  resolveScalarStandaloneBundle,
+} from '../openapi/scalar-docs.js';
 import type { ServerPlugin } from '../plugins/server-plugin.js';
 import { compileFilterToSql } from '../query-engine/index.js';
 import {
@@ -26,6 +30,7 @@ import type { TableHandlers } from './table-routes.js';
 const RESERVED_SYSTEM_SLUGS: ReadonlySet<string> = new Set([
   'health',
   'openapi.json',
+  'docs',
   'schema',
   'batch',
   'login',
@@ -75,6 +80,31 @@ export function createSystemRouter(deps: SystemRouteDependencies): Router {
 
     const doc = await deps.getOpenApiDocument(req.actor);
     res.status(200).json(doc);
+  });
+
+  router.get('/docs', async (req, res) => {
+    const allowed = await deps.accessGate.authorizeSystemAction(req.actor, 'openapi');
+    if (!allowed) {
+      throw new AppError('NOT_FOUND');
+    }
+
+    res
+      .status(200)
+      .setHeader('Content-Type', 'text/html; charset=utf-8')
+      .send(buildScalarDocsHtml());
+  });
+
+  router.get('/docs/scalar.js', async (req, res) => {
+    const allowed = await deps.accessGate.authorizeSystemAction(req.actor, 'openapi');
+    if (!allowed) {
+      throw new AppError('NOT_FOUND');
+    }
+
+    const bundle = await resolveScalarStandaloneBundle();
+    res
+      .status(200)
+      .setHeader('Content-Type', 'application/javascript; charset=utf-8')
+      .send(bundle);
   });
 
   router.post('/schema/refresh', async (req, res) => {

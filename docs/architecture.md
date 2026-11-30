@@ -1,0 +1,137 @@
+# Architecture & Design Rules
+
+Point one Node + TypeScript server at an existing Postgres 14+ database and get a complete, permission-checked backend right away. No Redis, no sidecar workers, no code generation, and nothing proprietary installed inside your database. Permissions and relationship metadata live as plain rows in `system_*` tables so people, scripts, and AI tools all work through the same front door.
+
+## How a Request Flows
+
+Every HTTP call runs through one straight pipeline before touching Postgres:
+
+```text
+Caller → HTTP → Sign-In → Access Check → Query or Write → Postgres
+```
+
+1. **Request log & CORS:** Logs method, route, status, duration, request ID, and user ID (never tokens, passwords, or query values) and checks `CORS_ORIGINS`.
+2. **Sign-in check:** Verifies any `Authorization: Bearer <token>` in memory and checks active user status, or marks the caller anonymous.
+3. **Access check:** Loads the caller's live allow-only rules for the target table and action. No bypass routes exist anywhere in the server.
+4. **Query or write engine:** Compiles parameterized SQL on the fly with Kysely inside a per-request timeout (`QUERY_TIMEOUT_MS`, default `10s`).
+5. **Post-write hooks & error mapper:** Fires post-commit hooks (for future realtime, workflows, and file storage) and maps server or Postgres failures into one predictable `{ error: { code, message, details } }` JSON shape.
+
+---
+
+## The 10 Core Rules (and Why)
+
+### 1. One access gate in the server — no Postgres RLS
+
+Permissions run in TypeScript right before the query or write engine instead of using Postgres Row-Level Security or database roles.
+
+- **Real-world impact:** Works out of the box with transaction poolers like PgBouncer and Supabase Pooler (zero `SET ROLE` session state), leaves your database clean, and lets future realtime streams, workflows, and AI tools share the exact same permission check.
+
+### 2. Allow-only permissions
+
+Access starts denied. A caller receives the union of their assigned roles (`system_user_roles`), direct grants (`system_user_policies`), and any `"public"` role policies.
+
+- **Real-world impact:** Adding a role or direct policy only ever opens access. You never have to debug competing "allow vs deny" precedence chains, and removing a temporary direct grant leaves a user's roles untouched.
+
+### 3. "Not allowed" looks identical to "not found" (`404`)
+
+When a caller lacks table access or fails a row's `rowFilter` on `GET`, `PATCH`, or `DELETE /:table/:id`, the server returns `404 NOT_FOUND`. List queries quietly skip disallowed rows.
+
+- **Real-world impact:** Attackers and curious users can't loop through IDs to learn whether private records or admin-only tables exist.
+
+### 4. Live policy lookup on every request
+
+User status, roles, and policies are queried live per request (reusing the request's database transaction so heavy load never deadlocks the pool).
+
+- **Real-world impact:** Suspending a user or revoking a role takes effect on the very next HTTP call — no waiting for cached permissions to expire.
+
+### 5. One camelCase JSON filter format everywhere
+
+REST queries, row-level permission rules, filtered deletes, and future admin grids or AI tools all share `@baas/filters`: full-word camelCase operators (`_equals`, `_notEquals`, `_lessThanOrEquals`, `_containsInsensitive`) plus server placeholders (`$CURRENT_USER`, `$NOW`).
+
+- **Real-world impact:** Learn one readable filter syntax once. Every value and placeholder is bound as a SQL parameter — never pasted into SQL strings.
+
+### 6. Single-query nested and polymorphic joins
+
+Parent (`many-to-one`), child (`one-to-many`), join-table (`many-to-many`), and polymorphic (`many-to-any`) reads compile into correlated JSON subqueries inside a single SQL statement, chunking wide 60+ column tables automatically.
+
+- **Real-world impact:** Fetching 50 projects with their authors, tags, and top 3 comments takes **1 database round-trip** instead of 151 queries, with exact per-link sorting, limits, and row/column permissions enforced at every hop.
+
+### 7. Signed bookmarks with a leading-column hint
+
+Cursor pagination (`meta=cursor` / `after=...`) appends the primary key as a deterministic tiebreaker, signs the bookmark with `CURSOR_SECRET`, and emits a leading-column range hint alongside the tuple comparison.
+
+- **Real-world impact:** Deep pages stay fast (~2.5 ms vs ~149 ms `OFFSET` scans on 200k rows), Postgres uses composite B-tree indexes cleanly even with mixed `ASC`/`DESC` sorts, and tampered or sort-mismatched cursors fail immediately (`400 INVALID_CURSOR`).
+
+### 8. One shared write path for single, nested, and batch saves
+
+Single-row `POST`/`PATCH`/`DELETE`, nested relation payloads, and multi-step `POST /system/batch` requests all run through the same core write executor inside a single transaction.
+
+- **Real-world impact:** Column allowlists, foreign-key checks, write-only secret stripping, and after-save `checkFilter` rollbacks behave identically everywhere. If step 4 or a nested child fails, the entire save rolls back cleanly.
+
+### 9. 15-minute access tokens + DB refresh sessions
+
+Access tokens (`JWT_SECRET`, `15 min` default) carry only `{ sub: userId, iat, exp }` and verify in memory without hitting a session table. Refresh tokens (`30 days` default) store only a SHA-256 hash in `system_sessions` and rotate on every refresh.
+
+- **Real-world impact:** Fast token verification on hot paths, while deleting a `system_sessions` row — or changing a password or suspending a user — kills refresh sessions right away.
+
+### 10. Pooler-safe timeouts and string 64-bit IDs
+
+Per-request SQL timeouts (`QUERY_TIMEOUT_MS`) stay scoped inside transactions rather than altering connection state, timestamps return as UTC ISO 8601 strings, and 64-bit `bigint` values serialize as strings.
+
+- **Real-world impact:** Runaway queries get cut off (`504 QUERY_TIMEOUT`) without poisoning pooled connections, and JavaScript clients never corrupt IDs above `Number.MAX_SAFE_INTEGER`.
+
+---
+
+## URL Routing
+
+- **User tables live at root:** `posts` → `/posts` and `/posts/:id`
+- **Exposed `system_*` tables live under `/system` (`system_` stripped, underscores kept):** `system_user_roles` → `/system/user_roles`
+- **Internal `system_*` tables have no HTTP route:** `system_sessions`, `system_password_resets`, and `system_relations` stay completely off the wire
+- **User routes block `system_*` names:** Attempting to write or create `system_*` at root returns `403 RESERVED_TABLE`
+
+| Resource or Action        | HTTP Route                                                                                 |
+| ------------------------- | ------------------------------------------------------------------------------------------ |
+| User table (`posts`)      | `GET`, `POST`, `DELETE /posts` · `GET`, `PATCH`, `DELETE /posts/:id`                       |
+| Users (`system_users`)    | `/system/users`, `/system/users/:id`                                                       |
+| Roles (`system_roles`)    | `/system/roles`, `/system/roles/:id`                                                       |
+| Policies & grants         | `/system/policies`, `/system/role_policies`, `/system/user_roles`, `/system/user_policies` |
+| Interactive API explorer  | `GET /system/docs`                                                                         |
+| Live caller OpenAPI 3.1   | `GET /system/openapi.json`                                                                 |
+| Health check              | `GET /system/health`                                                                       |
+| Schema inspect & builder  | `GET /system/schema`, `/system/schema/tables/*`, `/system/schema/relationships/*`          |
+| Live schema reload        | `POST /system/schema/refresh`                                                              |
+| Multi-step batch writes   | `POST /system/batch`                                                                       |
+| Sign-in & session refresh | `POST /system/login`, `POST /system/refresh`, `POST /system/logout`                        |
+| Password reset            | `POST /system/password-reset/request`, `POST /system/password-reset/confirm`               |
+
+---
+
+## Built Today vs Planned Roadmap
+
+### Built and Verified Today (V1)
+
+Tested across Postgres 14, 16, and 17 with 158+ automated unit and real-Postgres integration tests:
+
+- **Database & schema discovery:** Live table/view/key/enum/link introspection, missing FK index warnings, SSL + custom CA support, boot retries, pooler-safe timeouts, and zero-restart `POST /system/schema/refresh`.
+- **Schema Builder API (`/system/schema/*`):** Admin-only HTTP creation, renaming, editing, and deletion of tables, fields, and `many-to-one`, `many-to-many`, and `many-to-any` relationships — with automatic FK indexes and row-count delete brakes.
+- **Instant REST API:** Full CRUD, filter-based deletes (including two-key join tables), single-query nested & polymorphic reads, full-word camelCase filtering, multi-column sorting, signed `after` bookmarks, grouped math summaries, transactional nested writes with exact error paths, and `$ref` batch writes.
+- **Auth, permissions & deploy:** `system_*` users (`human` and `ai`), roles, and allow-only policies with per-rule column masking and after-save `checkFilter` rollback; first-boot admin; email + password login, rotating refresh sessions, and password reset emails (`smtp`, `webhook`, `log`); caller-scoped OpenAPI + `/system/docs`; production Alpine `Dockerfile`.
+
+### Planned Next ([`TODO.md`](../TODO.md))
+
+These plug into the existing access gate and post-write hooks without changing how tables or policies work:
+
+- **File Storage:** S3 and local-disk uploads tracked in `system_files` under standard policies.
+- **AI / MCP Server:** Dedicated MCP endpoint authenticating as `"ai"` users under standard roles and policies.
+- **Admin UI & Docs Site:** Spreadsheet data grid, visual schema editor, and browser policy management.
+- **Realtime Subscriptions:** WebSockets / SSE streaming live row changes filtered by each subscriber's read policies.
+- **Workflows:** Postgres-backed `system_jobs` automations triggered by data changes, schedules, or webhooks (still zero Redis).
+- **Extended Access:** Revocable long-lived API tokens, magic links, Google/GitHub OAuth, Clerk/SSO, and expiring grants.
+
+## Next Steps
+
+- **Model or introspect your database:** [`tables-and-links.md`](tables-and-links.md)
+- **Query, filter, and page records:** [`reading-data.md`](reading-data.md)
+- **Save nested and batched data:** [`writing-data.md`](writing-data.md)
+- **Configure roles and row rules:** [`auth-and-permissions.md`](auth-and-permissions.md)
+- **Check full env vars, operators, and error codes:** [`reference.md`](reference.md) or `GET /system/docs`

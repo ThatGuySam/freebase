@@ -1,6 +1,17 @@
+import express from 'express';
+import request from 'supertest';
 import { describe, expect, it } from 'vitest';
 import { createAccessGate } from '../access/access-gate.js';
-import { createAnonymousActor, type RequestActor } from '../auth/request-actor.js';
+import {
+  createAnonymousActor,
+  createAuthMiddleware,
+  type RequestActor,
+} from '../auth/request-actor.js';
+import { loadServerConfig } from '../config/server-config.js';
+import type { DatabaseClient } from '../db/database-types.js';
+import { errorHandler, notFoundHandler } from '../middleware/error-handler.js';
+import { createSystemRouter } from '../routes/system-routes.js';
+import type { TableHandlers } from '../routes/table-routes.js';
 import type {
   ColumnSchema,
   SchemaRegistry,
@@ -10,6 +21,11 @@ import {
   generateOpenApiDocument,
   generateScopedOpenApiDocument,
 } from './openapi-generator.js';
+import {
+  buildScalarDocsHtml,
+  resolveScalarStandaloneBundle,
+  resolveScalarStandaloneBundlePath,
+} from './scalar-docs.js';
 
 function createColumn(
   overrides: Partial<ColumnSchema> & Pick<ColumnSchema, 'name'>,
@@ -283,6 +299,7 @@ describe('generateOpenApiDocument', () => {
     expect(paths['/system/schema/refresh']?.post).toBeDefined();
     expect(paths['/system/batch']?.post).toBeDefined();
     expect(paths['/system/openapi.json']?.get).toBeDefined();
+    expect(paths['/system/docs']?.get).toBeDefined();
     expect(paths['/system/login']?.post).toBeDefined();
     expect(paths['/system/refresh']?.post).toBeDefined();
     expect(paths['/system/logout']?.post).toBeDefined();
@@ -1202,5 +1219,162 @@ describe('generateScopedOpenApiDocument', () => {
     expect(
       memberPaths['/system/schema/relationships/{table}/{constraintName}'],
     ).toBeUndefined();
+  });
+});
+
+describe('Self-hosted Scalar API reference (GET /system/docs)', () => {
+  it('builds clean self-hosted HTML5 with zero external https:// CDN/proxy URLs, telemetry disabled, and bearerAuth preselected', () => {
+    const html = buildScalarDocsHtml();
+
+    expect(html.startsWith('<!doctype html>')).toBe(true);
+    expect(html).toContain('id="api-reference"');
+    expect(html).toContain('data-url="/system/openapi.json"');
+    expect(html).toContain('<script src="/system/docs/scalar.js"></script>');
+    expect(html).toContain('Authorization: Bearer');
+
+    // Strictly zero external CDN, font, or Scalar proxy URLs
+    expect(html).not.toMatch(/https?:\/\//i);
+    expect(html).not.toContain('cdn.jsdelivr.net');
+    expect(html).not.toContain('proxy.scalar.com');
+    expect(html).not.toContain('api.scalar.com');
+
+    const configMatch = /data-configuration='([^']+)'/.exec(html);
+    expect(configMatch?.[1]).toBeDefined();
+    const parsedConfig = JSON.parse(configMatch?.[1] ?? '{}') as Record<string, unknown>;
+    expect(parsedConfig).toMatchObject({
+      showSidebar: true,
+      hideClientButton: true,
+      telemetry: false,
+      showDeveloperTools: 'never',
+      authentication: {
+        preferredSecurityScheme: 'bearerAuth',
+        securitySchemes: {
+          bearerAuth: {
+            token: '',
+          },
+        },
+      },
+    });
+    expect(parsedConfig.proxyUrl).toBeUndefined();
+  });
+
+  it('resolves and caches a non-empty standalone.js bundle from @scalar/api-reference', async () => {
+    const bundlePath = resolveScalarStandaloneBundlePath();
+    expect(bundlePath.endsWith('standalone.js')).toBe(true);
+
+    const firstBuffer = await resolveScalarStandaloneBundle();
+    const secondBuffer = await resolveScalarStandaloneBundle();
+
+    expect(Buffer.isBuffer(firstBuffer)).toBe(true);
+    expect(firstBuffer.byteLength).toBeGreaterThan(100_000);
+    expect(secondBuffer).toBe(firstBuffer);
+    expect(firstBuffer.subarray(0, 512).toString('utf8').length).toBeGreaterThan(0);
+  });
+
+  it('documents GET /system/docs in OpenAPI and reserves /system/docs against table collisions', () => {
+    const registry = createFixtureRegistry();
+    const collidingSystemDocs = createTable(
+      {
+        name: 'system_docs',
+        routePath: '/system/docs',
+        routeSlug: 'docs',
+        isSystem: true,
+        primaryKey: ['id'],
+      },
+      [createColumn({ name: 'id', isPrimaryKey: true })],
+    );
+    const nextTables = new Map(registry.tables);
+    nextTables.set('system_docs', collidingSystemDocs);
+    const nextSystemRoutes = new Map(registry.systemRouteMap);
+    nextSystemRoutes.set('docs', collidingSystemDocs);
+
+    const doc = generateOpenApiDocument({
+      ...registry,
+      tables: nextTables,
+      systemRouteMap: nextSystemRoutes,
+    });
+    const paths = doc.paths as Record<string, Record<string, unknown>>;
+    const docsPath = paths['/system/docs'];
+
+    expect(docsPath?.get).toMatchObject({
+      tags: ['Platform'],
+      responses: {
+        '200': {
+          content: {
+            'text/html': {
+              schema: { type: 'string' },
+            },
+          },
+        },
+      },
+    });
+    expect(docsPath?.post).toBeUndefined();
+    expect(docsPath?.delete).toBeUndefined();
+  });
+
+  it('serves GET /system/docs and GET /system/docs/scalar.js when authorized and conceals both with 404 when openapi action is denied', async () => {
+    const registry = createFixtureRegistry();
+    const config = loadServerConfig({
+      DATABASE_URL: 'postgres://localhost:5432/baas_test',
+    });
+
+    const stubDbClient = {
+      ping: () => Promise.resolve(),
+    } as unknown as DatabaseClient;
+    const stubTableHandlers = {} as unknown as TableHandlers;
+
+    const createDocsTestApp = (allowOpenApi: boolean) => {
+      const app = express();
+      app.use(express.json());
+      app.use(createAuthMiddleware());
+      const gate = createAccessGate({
+        bootstrapOpenAccess: false,
+        policyProvider: {
+          getRulesForActor: () => [],
+          canPerformSystemAction: (_actor, action) =>
+            action === 'openapi' ? allowOpenApi : false,
+        },
+      });
+      app.use(
+        '/system',
+        createSystemRouter({
+          dbClient: stubDbClient,
+          accessGate: gate,
+          config,
+          getSchemaRegistry: () => registry,
+          getOpenApiDocument: () => generateOpenApiDocument(registry),
+          refreshSchema: () => Promise.resolve(registry),
+          tableHandlers: stubTableHandlers,
+          plugins: [],
+        }),
+      );
+      app.use(notFoundHandler);
+      app.use(errorHandler);
+      return app;
+    };
+
+    const allowedApp = createDocsTestApp(true);
+    const docsRes = await request(allowedApp).get('/system/docs');
+    expect(docsRes.status).toBe(200);
+    expect(docsRes.headers['content-type']).toContain('text/html');
+    expect(docsRes.text).toContain('id="api-reference"');
+    expect(docsRes.text).toContain('src="/system/docs/scalar.js"');
+
+    const bundleRes = await request(allowedApp).get('/system/docs/scalar.js');
+    expect(bundleRes.status).toBe(200);
+    expect(bundleRes.headers['content-type']).toContain('application/javascript');
+    expect(Buffer.byteLength(bundleRes.text, 'utf8')).toBeGreaterThan(100_000);
+
+    // Reserved slug 'docs' rejects CRUD mutations even when system tables are enabled
+    const postDocsRes = await request(allowedApp).post('/system/docs').send({});
+    expect(postDocsRes.status).toBe(404);
+
+    // Denied openapi permission conceals both routes with 404 NOT_FOUND
+    const deniedApp = createDocsTestApp(false);
+    const deniedDocsRes = await request(deniedApp).get('/system/docs');
+    expect(deniedDocsRes.status).toBe(404);
+
+    const deniedBundleRes = await request(deniedApp).get('/system/docs/scalar.js');
+    expect(deniedBundleRes.status).toBe(404);
   });
 });

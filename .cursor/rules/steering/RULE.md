@@ -5,7 +5,7 @@ alwaysApply: true
 
 # Backend-in-a-Box steering context
 
-Durable ground truth loaded into every agent's context. Full detail lives in `docs/specs/design-decisions.md`. When an architectural decision changes, update this file (or add an ADR under `docs/architecture/adr/`) — do NOT let truth drift across docs.
+Durable ground truth loaded into every agent's context. Full detail lives in `docs/architecture.md`. When an architectural decision changes, update this file (or add an ADR under `docs/architecture/adr/`) — do NOT let truth drift across docs.
 
 ## What it is
 
@@ -38,7 +38,7 @@ Fully open-source backend in a box: point it at an existing Postgres, get an ins
 
 - User tables at the root: `posts` → `/posts`
 - Platform tables and actions under `/system`, `system_` prefix stripped, underscores kept: `system_user_roles` → `/system/user_roles`
-- Platform actions built in V1: `/system/health`, `/system/openapi.json`, `/system/schema`, `/system/schema/*`, `/system/schema/refresh`, `/system/batch`, `/system/login`, `/system/refresh`, `/system/logout`, `/system/password-reset/request`, `/system/password-reset/confirm` (plus planned `/system/mcp`)
+- Platform actions built in V1: `/system/health`, `/system/docs`, `/system/openapi.json`, `/system/schema`, `/system/schema/*`, `/system/schema/refresh`, `/system/batch`, `/system/login`, `/system/refresh`, `/system/logout`, `/system/password-reset/request`, `/system/password-reset/confirm` (plus planned `/system/mcp`)
 - Internal tables with no route: `system_sessions`, `system_password_resets`, `system_relations`, `system_jobs`
 - Exact system tables per future feature are picked when that feature is built
 

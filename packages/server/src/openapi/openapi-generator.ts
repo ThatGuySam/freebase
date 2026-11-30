@@ -49,6 +49,8 @@ const DENIED_ACTION_PERMISSION: OpenApiActionPermission = {
 const RESERVED_PLATFORM_PATHS: ReadonlySet<string> = new Set([
   '/system/health',
   '/system/openapi.json',
+  '/system/docs',
+  '/system/docs/scalar.js',
   '/system/schema',
   '/system/schema/refresh',
   '/system/schema/tables',
@@ -1070,6 +1072,25 @@ function buildPlatformPaths(
                 schema: {
                   type: 'object',
                   additionalProperties: true,
+                },
+              },
+            },
+          },
+          '404': errorResponseRef('Access denied'),
+        },
+      },
+    },
+    '/system/docs': {
+      get: {
+        tags: ['Platform'],
+        summary: 'Interactive API reference UI (self-hosted Scalar)',
+        responses: {
+          '200': {
+            description: 'Self-hosted Scalar interactive API explorer HTML page',
+            content: {
+              'text/html': {
+                schema: {
+                  type: 'string',
                 },
               },
             },

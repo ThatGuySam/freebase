@@ -1,14 +1,14 @@
 # Completed TODOs
 
-> Finished milestones moved from [`TODO.md`](../TODO.md). Architecture & roadmap: [`specs/design-decisions.md`](specs/design-decisions.md)
+> Finished milestones moved from [`TODO.md`](../TODO.md). Architecture & roadmap: [`architecture.md`](architecture.md)
 
 ### Project Setup & Architecture Specs (Completed 2026-11-25)
 
 > goal: Set up license, architecture rules, monorepo build, code checks, and real-Postgres test runner.
 
 - [x] Pick working name (`Backend-in-a-Box`) and add Apache-2.0 `LICENSE`
-- [x] Capture core design decisions in `docs/specs/design-decisions.md` and defer magic links to Future Milestones
-- [x] Write `README.md` plus API and access specs under `docs/specs/`
+- [x] Capture core design decisions in `docs/architecture.md` and defer magic links to Future Milestones
+- [x] Write `README.md` plus API and access guides under `docs/`
 - [x] Set up `pnpm` workspace, TypeScript build, linter, formatter, and real-Postgres test runner
       Definition of Done: Repo builds cleanly, passes lint, and runs integration tests against real Postgres.
 
@@ -16,7 +16,7 @@
 
 > goal: Run every request through one safe front door — logged, signed-in, access-checked, and returning clean errors.
 
-- [x] Write request path & error spec (`docs/specs/rest-api-and-foundation.md`)
+- [x] Write request path & error rules (`docs/architecture.md`, `docs/reference.md`)
 - [x] Build request pipeline: HTTP → sign-in check → access check → query/write → Postgres
 - [x] Add post-write hooks so realtime, workflows, and file storage can plug in later
 - [x] Log method, route, status, duration, and user ID on every request (never secrets)
@@ -29,7 +29,7 @@
 
 > goal: Point at any Postgres 14+ database and learn its tables, views, keys, and links automatically.
 
-- [x] Write database & schema discovery spec (`docs/specs/rest-api-and-foundation.md`)
+- [x] Write database & schema discovery guide (`docs/tables-and-links.md`)
 - [x] Connect with configurable pool size, SSL + custom CA cert, startup retries, and clean shutdown
 - [x] Enforce per-request query timeouts safely with connection poolers
 - [x] Block user routes from touching platform tables and check create rights on startup
@@ -42,7 +42,7 @@
 
 > goal: Give every table working list, read, create, update, and delete HTTP routes right away.
 
-- [x] Write CRUD & write rules spec (`docs/specs/rest-api-and-foundation.md`)
+- [x] Write CRUD & write rules guide (`docs/writing-data.md`)
 - [x] Route user tables at root and exposed platform tables under `/system`, hiding internal tables
 - [x] Build parameterized SQL on the fly for list, read, create, update, and delete (by ID or filter)
 - [x] Reject unknown columns, keep views read-only, and return the saved row on writes
@@ -54,7 +54,7 @@
 
 > goal: Filter, sort, pull related records in one query, page deep tables fast, and compute summaries.
 
-- [x] Write filtering, relation, and paging spec (`docs/specs/rest-api-and-foundation.md`)
+- [x] Write filtering, relation, and paging guide (`docs/reading-data.md`)
 - [x] Compile full-word camelCase JSON filters and live user/time placeholders into safe SQL parameters
 - [x] Filter across linked tables (such as filtering posts by their author's name)
 - [x] Discover parent, child, and join-table links and fetch nested records in one SQL query with per-link sort/limit and 60+ column wide-table support
@@ -67,7 +67,7 @@
 
 > goal: Save multi-step changes all-or-nothing and keep API docs synced with the live database.
 
-- [x] Write batch & OpenAPI spec (`docs/specs/rest-api-and-foundation.md`)
+- [x] Write batch & OpenAPI guide (`docs/writing-data.md`, `docs/reference.md`)
 - [x] Run multi-step creates, updates, and deletes together in one transaction
 - [x] Let later steps reference IDs created in earlier steps and report the exact failing step on rollback
 - [x] Serve caller-scoped OpenAPI 3.1 docs and update them automatically when the schema refreshes
@@ -77,7 +77,7 @@
 
 > goal: Control which rows and fields each user can see or edit using live allow-only rules in Postgres.
 
-- [x] Write users, roles & policies spec (`docs/specs/access-and-platform.md`)
+- [x] Write users, roles & policies guide (`docs/auth-and-permissions.md`)
 - [x] Create platform tables for users, roles, policies, and assignments with indexed foreign keys
 - [x] Check allow-only additive rules (role policies + direct user policies) live on every request
 - [x] Enforce allowed fields, row filters, and after-save checks (rolling back disallowed writes) at every nesting level
@@ -89,7 +89,7 @@
 
 > goal: Sign users in with email + password, keep requests fast with short tokens, allow instant logout, and handle password resets.
 
-- [x] Write sign-in & session spec (`docs/specs/access-and-platform.md`)
+- [x] Write sign-in & session guide (`docs/auth-and-permissions.md`)
 - [x] Build pluggable sign-in interface starting with email and password (plus server-hashed passwords when admins create or update users)
 - [x] Issue 15-minute access tokens (carrying only user ID) paired with hashed refresh sessions in Postgres
 - [x] Support login, token refresh, and instant logout by deleting the session row
@@ -100,7 +100,7 @@
 
 > goal: Configure browser origins and email via env vars and ship one production-ready Docker image.
 
-- [x] Write platform & deploy spec (`docs/specs/access-and-platform.md`)
+- [x] Write platform & deploy guide (`docs/deploying.md`)
 - [x] Support outbound email (SMTP, webhook, or local console log) via env vars
 - [x] Configure allowed browser origins via env vars
 - [x] Build multi-stage `Dockerfile` with a built-in health check and document every setting in `.env.example`
@@ -110,7 +110,7 @@
 
 > goal: Let admins create, edit, and delete tables, fields, and relationships over HTTP — with live routes and OpenAPI updating right away.
 
-- [x] Write V1 Schema Builder API spec (`docs/specs/schema-management.md`)
+- [x] Write V1 Schema Builder API guide (`docs/tables-and-links.md`)
 - [x] Build `/system/schema/*` endpoints for inspecting schema and creating, renaming, updating, and deleting tables, fields, indexes, and relationships (many-to-one & many-to-many join tables) with row-count delete guards
 - [x] Verify table, field, and relationship mutations end-to-end against real Postgres (including automatic foreign-key indexing, `system_*` protection, and live OpenAPI sync)
       Definition of Done: Admins can create/edit/delete tables, fields, and relationships over `/system/schema/*`, `system_*` tables stay protected, non-empty drops require confirmation, and real-Postgres tests pass.
@@ -119,7 +119,7 @@
 
 > goal: Support fields that point to multiple tables (many-to-any) and nested create/update payloads in a single request.
 
-- [x] Write polymorphic relations & nested writes spec (`docs/specs/polymorphic-and-nested-writes.md`)
+- [x] Write polymorphic relations & nested writes guides (`docs/tables-and-links.md`, `docs/reading-data.md`, `docs/writing-data.md`)
 - [x] Support many-to-any relations with per-table permissions and guards against malformed IDs
 - [x] Convert nested write payloads into transactional batches and report nested error paths (`posts.author`)
       Definition of Done: Many-to-any reads and nested create/read/update/delete payloads pass integration tests on real Postgres.

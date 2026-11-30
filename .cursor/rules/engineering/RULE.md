@@ -38,9 +38,9 @@ alwaysApply: true
 - No database roles or row-level security — permissions are enforced by the server
 - Index every column used for relations or lookups in `system_` tables
 
-## Specifications
+## Documentation & Specs
 
-- Design source of truth: `docs/specs/design-decisions.md`
+- Design source of truth: `docs/architecture.md` (with guides in `docs/` and generated reference in `docs/reference.md`)
 - Keep specs concise - remove sections that don't apply
 - Clear separation: "Current Implementation (✅ Built)" vs "Planned / Brainstorm"
 - Data models as TypeScript interfaces

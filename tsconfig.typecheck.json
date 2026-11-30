@@ -12,6 +12,7 @@
     "vitest.config.ts",
     "packages/filters/src/**/*.ts",
     "packages/server/src/**/*.ts",
-    "testing/postgres/src/**/*.ts"
+    "testing/postgres/src/**/*.ts",
+    "scripts/**/*.ts"
   ]
 }

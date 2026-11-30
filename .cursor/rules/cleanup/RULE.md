@@ -19,7 +19,7 @@ Do a final pass...
 - If you encounter any core design flaws/gaps, report them to me to resolve together.
 
 ^Take over screen control if needed, debug, fix any of these issues that arise.
-If you hit design-level issues (conflicting design logic in docs/specs/plans or ambiguous/missing design specs), stop dev and talk to me.
+If you hit design-level issues (conflicting design logic in `docs/` or plans, or ambiguous/missing design behavior), stop dev and talk to me.
 
 AND THEN...
 - Run `pnpm build` and `pnpm test` to make sure it all builds and passes.

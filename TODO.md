@@ -1,6 +1,6 @@
 # TODO
 
-> Session rules: `.cursor/rules/TODO.md` · Vision & specs: `docs/specs/design-decisions.md` · Done: `docs/TODO-DONE.md`
+> Session rules: `.cursor/rules/TODO.md` · Vision & specs: `docs/architecture.md` · Done: `docs/TODO-DONE.md`
 
 # V1: Public Release Checklist
 
@@ -21,8 +21,7 @@
 
 > goal: Handle file uploads to S3-compatible storage (or local disk in dev) tracked in a `system_` table under standard policies.
 
-- [ ] Write file storage spec
-- [ ] Confirm feature behavior and system table schema. Propose in chat.
+- [ ] Write file storage spec. Confirm feature behavior and system table schema. Propose in chat.
 - [ ] Build S3 / local-disk storage adapter and `system_files` metadata & upload/download endpoints
       Definition of Done: Authenticated users can upload and fetch files governed by `system_files` policies against S3 or local disk.
 
@@ -41,14 +40,16 @@
       Definition of Done: An MCP client can inspect schema and read/write permitted tables strictly within its AI user's policies.
       (NOTE: if this is straightforard, cool! if we are missing anything for this to be a1st class feature, then let me know.)
 
-### Admin UI
+### Admin UI & Docs Site
 
-> goal: Provide a fast spreadsheet-style data grid, visual React Flow schema editor, and policy management UI.
+> goal: Pick our frontend stack (React vs Svelte), build the Admin UI (data grid, visual schema editor, policy screens), and ship the public docs site from `docs/`.
 
+- [ ] Pick frontend framework (React vs Svelte) for Admin UI and docs site
 - [ ] Write Admin UI spec. Use AI Canvas / SDLC as Code to wireframe it.
 - [ ] Key features: - [ ] Login page - [ ] Tabular browsing - [ ] Settings panel
-- [ ] Build React data grid, React Flow schema viewer/editor, content editing views, and policy assignment screens
-      Definition of Done: Admins can browse/edit data in a grid, manage tables/fields/relationships visually, and manage users/roles/policies in the browser.
+- [ ] Build data grid, visual schema viewer/editor, content editing views, and policy assignment screens
+- [ ] Build public docs site rendering our Diataxis `docs/` Markdown + interactive OpenAPI reference
+      Definition of Done: Admins can browse/edit data in a grid, manage tables/fields/relationships visually, manage users/roles/policies in the browser, and browse the hosted docs site.
 
 ### Websockets / Realtime Subscriptions
 

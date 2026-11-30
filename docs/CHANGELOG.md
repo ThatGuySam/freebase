@@ -2,6 +2,11 @@
 
 ## 2026-11-29
 
+### Conversational Documentation & Live API Reference
+
+- **Unified plain-English guides (`docs/`):** Replaced `docs/specs/` with 7 task-focused guides — [`quickstart.md`](quickstart.md), [`architecture.md`](architecture.md), [`tables-and-links.md`](tables-and-links.md), [`reading-data.md`](reading-data.md), [`writing-data.md`](writing-data.md), [`auth-and-permissions.md`](auth-and-permissions.md), and [`deploying.md`](deploying.md) — with copy-pasteable `curl` workflows and zero duplicated reference tables.
+- **Auto-generated reference & interactive docs:** Added [`reference.md`](reference.md) and live `GET /system/docs` interactive Scalar API explorer synced directly to the server's caller-scoped OpenAPI 3.1 spec.
+
 ### Polymorphic Relations & Nested Writes
 
 - **Many-to-any polymorphic links:** One link field can now point to rows across multiple tables in a single SQL query — enforcing each target table's read rules and column masking, and safely returning `null` instead of crashing when dirty rows hold malformed IDs.
@@ -62,6 +67,6 @@
 
 ### Project Setup & Initial Specs
 
-- Added Apache-2.0 `LICENSE` and captured core architecture rules in `docs/specs/design-decisions.md` (deferring magic links to Future Milestones).
-- Wrote initial `README.md` and feature specs (`rest-api-and-foundation.md`, `access-and-platform.md`).
+- Added Apache-2.0 `LICENSE` and captured core architecture rules in `docs/architecture.md` (deferring magic links to Future Milestones).
+- Wrote initial `README.md` and feature documentation under `docs/`.
 - Set up `pnpm` workspace, strict TypeScript, linting, formatting, GitHub Actions CI (Postgres 14 + 17), filter package, and real-Postgres test runner.

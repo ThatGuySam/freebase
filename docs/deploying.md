@@ -1,0 +1,106 @@
+# Deploying to Production
+
+Deployment is one stateless Node 20 Alpine container in front of one Postgres 14+ connection URL. There is no Redis cluster, worker fleet, or config file to bake into the image — every operator setting comes from environment variables, and multiple container replicas can scale horizontally behind any load balancer or connection pooler.
+
+---
+
+## Production Checklist
+
+Before exposing the server to real traffic, verify these four settings:
+
+1. **`NODE_ENV=production`:** Turns on strict startup checks. The server refuses to boot if `JWT_SECRET` or `CURSOR_SECRET` is missing, shorter than 32 characters, or left at a dev/example placeholder, or if `ADMIN_PASSWORD` is left as `change-me-admin-password`.
+2. **Unique 32+ character `JWT_SECRET` and `CURSOR_SECRET`:** Generate two separate random secrets (for example `openssl rand -base64 36`). `JWT_SECRET` signs access tokens; `CURSOR_SECRET` signs `after` pagination bookmarks.
+3. **`BOOTSTRAP_OPEN_ACCESS=false`:** Keep disabled in production (the default) so access is governed strictly by `system_*` roles and policies.
+4. **Explicit `CORS_ORIGINS` and `EMAIL_TRANSPORT`:** Lock `CORS_ORIGINS` to your real frontend origins instead of `*`, and switch `EMAIL_TRANSPORT` from `log` to `smtp` or `webhook` so password reset links actually deliver.
+
+---
+
+## Build and Run with Docker
+
+The root [`Dockerfile`](../Dockerfile) builds all workspace packages in a builder stage, strips dev dependencies, runs as the non-root `node` user on port `3000`, and configures a built-in container `HEALTHCHECK` against `GET /system/health`.
+
+Build the image:
+
+```bash
+docker build -t backend-in-a-box .
+```
+
+Generate strong secrets and run the container:
+
+```bash
+JWT_SECRET=$(openssl rand -base64 36)
+CURSOR_SECRET=$(openssl rand -base64 36)
+
+docker run -d --name baas \
+  -p 3000:3000 \
+  -e NODE_ENV=production \
+  -e DATABASE_URL="postgres://app_user:strong_db_pass@db.example.com:5432/app_db" \
+  -e DATABASE_SSL=true \
+  -e JWT_SECRET="$JWT_SECRET" \
+  -e CURSOR_SECRET="$CURSOR_SECRET" \
+  -e BOOTSTRAP_OPEN_ACCESS=false \
+  -e CORS_ORIGINS="https://app.example.com,https://admin.example.com" \
+  -e ADMIN_EMAIL="admin@example.com" \
+  -e ADMIN_PASSWORD="replace-with-strong-initial-password" \
+  backend-in-a-box
+```
+
+Verify container and database health (wire your load balancer or orchestrator readiness probe here too):
+
+```bash
+curl -f http://localhost:3000/system/health
+```
+
+```json
+{
+  "data": {
+    "status": "ok",
+    "database": "connected",
+    "timestamp": "2026-11-29T18:30:00.000Z"
+  }
+}
+```
+
+If Postgres is unreachable, `GET /system/health` returns `503 DATABASE_UNAVAILABLE`. On startup, the server retries Postgres up to `STARTUP_MAX_RETRIES` times (`5` by default, backing off from `STARTUP_RETRY_DELAY_MS=500`), and drains active connections cleanly on `SIGTERM` / `SIGINT`.
+
+---
+
+## Postgres SSL & Connection Poolers
+
+### TLS and Custom CA Certificates
+
+- Set `DATABASE_SSL=true` to encrypt connections to managed Postgres (AWS RDS, Supabase, Neon, Cloud SQL, Render, Fly).
+- Set `DATABASE_SSL_CA` when your provider uses a private or custom root CA — accepts either a mounted certificate path (`/etc/ssl/certs/rds-ca.pem`) or the raw PEM certificate text directly in the env var.
+
+### PgBouncer & Supabase Pooler Compatibility
+
+The server never relies on connection-scoped `SET` variables, temporary tables, or session-level advisory locks. Per-request SQL timeouts (`QUERY_TIMEOUT_MS`, default `10000` ms) run strictly inside scoped transactions — so **transaction-mode connection poolers** like PgBouncer, Supabase Pooler, Neon Pooler, and RDS Proxy work out of the box.
+
+Tune pool sizing per container replica with:
+
+- `DATABASE_POOL_MAX` (default `20`) — divide your database or pooler connection limit across your container count.
+- `DATABASE_IDLE_TIMEOUT_MS` (default `30000`) — closes idle client connections cleanly.
+
+---
+
+## Browser Origins (CORS)
+
+Set `CORS_ORIGINS` to control which browser apps can call the API directly:
+
+- Local development default: `*`
+- Production: comma-separated origins with scheme and host (`https://app.example.com,https://admin.example.com`)
+
+---
+
+## Outbound Email (Password Resets)
+
+Configure how `POST /system/password-reset/request` delivers reset links (`PASSWORD_RESET_URL_BASE`, e.g. `https://app.example.com/reset-password`, from `EMAIL_FROM`):
+
+- **`EMAIL_TRANSPORT=smtp`:** Standard SMTP delivery using `SMTP_HOST`, `SMTP_PORT` (default `587`), `SMTP_SECURE` (`true` for implicit TLS on `465`, `false` for STARTTLS), `SMTP_USER`, and `SMTP_PASS`.
+- **`EMAIL_TRANSPORT=webhook`:** Sends a `POST` with `Content-Type: application/json` and a 10-second timeout to `EMAIL_WEBHOOK_URL` containing `{ "from", "to", "subject", "text" }` — handy for Resend, Postmark, SendGrid, or internal mail workers.
+- **`EMAIL_TRANSPORT=log`:** Local dev default. Logs `{ event: "email.logged", from, to, subject }` metadata without printing secret reset tokens to stdout.
+
+## Next Steps
+
+- **Copy and customize every environment variable:** [`.env.example`](../.env.example)
+- **Look up full environment defaults, limits, and HTTP error codes:** [`reference.md`](reference.md) or `GET /system/docs`
