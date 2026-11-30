@@ -4,16 +4,18 @@
 
 # V1: Public Release Checklist
 
-### Workflows (Node.js vs Postgres Job Queue vs AWS lambda)
+### Workflows & Triggers
 
-> goal: Trigger multi-step automations from data changes, schedules, or webhooks using a Postgres-backed queue with no Redis dependency.
+> goal: Catch data changes, auth events, schedules, and custom automation endpoints in Postgres, and hand off workflow steps to external tools (Lambda, Hatchet, etc.) under the right user or bot permissions.
 
-- [ ] Choose workflow approach (Node.js/server vs Postgres Job Queue vs AWS lambda vs temporal/hatchet) and write spec
-  - [ ] Define trigger types
-  - [ ] All other details
-- [ ] Build the workflow runner and `system_jobs` Postgres queue with retries, delays, and crash recovery
-- [ ] Support data triggers, cron schedules, webhooks (`/system/hooks/<name>`), and steps executing under a chosen user's policies
-      Definition of Done: Workflows trigger reliably after committed writes or webhooks, survive server restarts via `system_jobs`, and enforce user policies on every step.
+- [x] Pick workflow approach: reliable triggers and events in Postgres, offload workflow execution to external tools (local file-based workflows optional later)
+- [x] Write triggers & events spec (`docs/triggers.md`)
+  - [x] Trigger types (data changes, auth events, cron schedules, and access-scoped sync/async automation endpoints)
+  - [x] Outbound event contract, short-lived user/bot tokens, and infinite loop protection
+- [ ] Write simple "Hello World" setup guides for AWS Lambda and Hatchet, plus a note on archiving old jobs via cron
+- [ ] Build trigger management, Postgres delivery queue with retries and crash recovery, and failed-job replay
+- [ ] Wire up data, auth, schedule, and automation endpoint triggers with live permission filtering and loop protection
+      Definition of Done: Events, schedules, and automation endpoints reliably kick off external tools across server restarts, enforce user/bot policies on every run, and ship with Hello World guides for AWS Lambda and Hatchet.
 
 ### Schema Metadata Tables (`system_columns` & `system_relations`)
 
@@ -60,9 +62,26 @@
 - [ ] Publish tagged V1 Docker image to container registry (GHCR / Docker Hub)
       Definition of Done: Public repo is live with green CI on Postgres 14 and 17, and `docker pull` runs the published V1 image cleanly.
 
----
+--- ## Backlog ## ---
 
-## Backlog
+### Schema Migrations
+
+> goal: Amazing Dev to Prod workflow. Ai can do the entire dev to prod.
+
+- [ ] TBD
+      Definition of Done: Very clear and painless dev to prod system. AI can handle the entire process.
+
+### Email Service (Spike)
+
+> goal: Turn our basic password-reset mailer into a production-ready email service that apps, bots, and workflows can rely on.
+
+- [ ] Spike & spec what we need for production-ready email:
+  - [ ] Send endpoint: (`POST /system/email/send` + MCP tool) so authorized apps, bots, and workflows can send emails. Access-scoped
+  - [ ] Queued delivery, automatic retries, and sent/failed logs instead of fire-and-forget
+  - [ ] Simple email templates with variables (including customizable password-reset and auth emails)
+  - [ ] Clean setup for modern providers alongside SMTP (Resend, SES, Postmark) + bounce/complaint webhooks
+  - [ ] Rate limits and recipient safety rails so a compromised token or bot loop can't spam people
+        Done When: We have a spec and production-ready email sending, retries, templates, and safety limits.
 
 ### Painless Payments
 
@@ -109,19 +128,13 @@ NOTE: this was written by AI. I'm not sure what it all means. "Platform extensio
 
 ### API & Naming Cleanup
 
-> goal: Tidy up awkward column, route, and query names — and keep our positioning and future specs centered on our core strengths.
+> goal: Clean up awkward column, route, and query names so the API reads naturally and matches Postgres 1-to-1.
 
-- [ ] **Rename `fields` → `columns` platform-wide:** Align on `columns` everywhere (Schema Builder routes, policy rules, query params, MCP tools, docs, and tests) so our naming matches Postgres 1-to-1 alongside `system_tables` and `system_columns`.
-- [ ] **Rename `system_files.filename_download` → `original_filename`:** Update the column, upload/patch handlers, docs, and tests.
-- [ ] **Rename `many-to-any` → `polymorphic`:** Update the relationship kind across the schema builder, query/write engines, OpenAPI, MCP tools, docs, and tests.
-- [ ] **Unify `/system/api-tokens` and `/system/api_tokens`:** Pick one consistent path (e.g., `POST /system/api_tokens` or `POST /system/api_tokens/mint`, matching `POST /system/files/upload`) instead of mixing hyphens and underscores.
-- [ ] **Replace `deep` nested query syntax:** Drop `deep` and its underscore keys (`_sort`, `_limit`, `_filter`) so nested queries match top-level params. Pick one option and implement:
-  - Option A — Rename to `include` (or `relations`) with plain keys: `include={"comments":{"sort":"-created_at","limit":3,"filter":{...}}}`
-  - Option B — Put nested `fields`, `sort`, `limit`, and `filter` together inside one `include` JSON object instead of splitting across `fields` + `deep`.
-- [ ] **Clean up polymorphic field selection:** Decide alongside `include` whether to replace `subject:posts.title` with bracket paths (`subject[posts].title`) or a target map inside `include` (`include={"subject":{"on":{"posts":["id","title"],"projects":["id","name"]}}}`).
-- [ ] **Simplify `meta=total_count,cursor` flags:** Decide whether to switch to plain flags like `?count=true` and `?cursor=true` (or always return `next_cursor` on list queries and only opt into `?count=true` since counts cost extra work).
-- [ ] **Review filter placeholders:** Keep our full-word camelCase filter operators (`_equals`, `_lessThanOrEquals`, etc.) as-is; decide whether `$CURRENT_USER` should become `$ACTOR_ID` or `$USER_ID` since both `"human"` and `"ai"` accounts use it.
-- [ ] **Reconcile nested write verbs:** Decide whether to keep both nested-write syntaxes (array shorthand with `_delete`/`_disconnect` and explicit action objects) and whether to rename `connect`/`disconnect` to `link`/`unlink` to match our docs.
-- [ ] **Lead with our core differentiators in `README.md` and docs:** Keep our strongest bets front and center — AI-native `"ai"` users with live policy-scoped MCP tools and delete brakes, a single-process pooler-safe Postgres engine (one-query nested reads, SQL-level per-rule masking, signed cursors, `$ref` batches), and Postgres as the single source of truth with caller-scoped OpenAPI docs.
-- [ ] **Review future milestone specs for design originality:** Before writing specs for Workflows, Admin UI, and Activity Log, design them around our own core strengths (AI-inspectable workflows running as `"ai"` actors, spreadsheet grid speaking our filter format + signed cursors, and Postgres as the physical source of truth backed by synced `system_tables`/`system_columns`/`system_relations` metadata).
-      Definition of Done: Column, route, relationship, and query parameter names are consistent across the server, OpenAPI spec, MCP tools, docs, and tests, with `pnpm build`, `pnpm test`, and `pnpm docs:check` green.
+- [ ] Rename fields to columns across the platform to match Postgres
+- [ ] Rename confusing file and relationship names (like `filename_download` and `many-to-any`) to plain English
+- [ ] Unify mixed hyphen and underscore system routes (like `api-tokens` vs `api_tokens`)
+- [ ] Simplify nested query syntax (replace `deep` and underscore keys with a cleaner `include` style)
+- [ ] Clean up polymorphic field selection and pagination flags (`count` / `cursor`)
+- [ ] Review filter placeholders and nested write verbs so naming matches our docs
+- [ ] Keep README and future specs centered on our core strengths (AI users + MCP, single-query Postgres engine, Postgres as source of truth)
+      Definition of Done: Naming and query params are clean and consistent across the API, MCP tools, OpenAPI docs, and tests.

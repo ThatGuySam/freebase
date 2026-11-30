@@ -32,14 +32,14 @@ Fully open-source backend in a box: point it at an existing Postgres, get an ins
 10. **Pluggable sign-in, uniform after.** Every method returns the same verified user. Short JWT (15 min default, user ID only) + DB-stored rotating refresh token (30 days default). Policies looked up per request.
 11. **AI is a user** with kind "AI", on the same roles and policies. The MCP server only acts as its AI user.
 12. **Pooler-safe.** No reliance on session settings (PgBouncer, Supabase pooler).
-13. **No Redis required.** Job queue lives in Postgres; Valkey cache is optional and late.
+13. **No Redis required.** Trigger delivery queue (`system_jobs`) lives in Postgres while multi-step workflow execution offloads to external tools via signed events and short-lived user/bot tokens; Valkey cache is optional and late.
 
 ## Naming canon
 
 - User tables at the root: `posts` → `/posts`
 - Platform tables and actions under `/system`, `system_` prefix stripped, underscores kept: `system_user_roles` → `/system/user_roles`
 - Platform actions built in V1: `/system/health`, `/system/docs`, `/system/openapi.json`, `/system/schema`, `/system/schema/*`, `/system/schema/refresh`, `/system/settings`, `/system/tables`, `/system/websockets`, `/system/batch`, `/system/files/upload`, `/system/files/:id/content`, `/system/api-tokens`, `/system/mcp`, `/system/login`, `/system/refresh`, `/system/logout`, `/system/password-reset/request`, `/system/password-reset/confirm`
-- Internal tables with no route: `system_sessions`, `system_password_resets`, `system_relations`, `system_jobs`
+- Internal tables with no route: `system_sessions`, `system_password_resets`, `system_relations` (note: `system_jobs` will expose read/retry/cleanup routes once Triggers & Automations ships)
 - Exact system tables per future feature are picked when that feature is built
 
 ## Landmines
@@ -54,4 +54,3 @@ Fully open-source backend in a box: point it at an existing Postgres, get an ins
 
 - Final public project name (currently `Backend-in-a-Box` / `@baas/*`; licensed Apache-2.0)
 - Frontend framework choice (React vs Svelte) for Admin UI and public docs site
-- Workflow execution model (Postgres `system_jobs` runner vs external orchestrators)
