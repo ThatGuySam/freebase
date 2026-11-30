@@ -309,6 +309,8 @@ export function generateOpenApiDocument(
           type: 'http',
           scheme: 'bearer',
           bearerFormat: 'JWT',
+          description:
+            'Short-lived access JWT (from POST /system/login) or revocable baas_... API token (from POST /system/api-tokens)',
         },
       },
       schemas,

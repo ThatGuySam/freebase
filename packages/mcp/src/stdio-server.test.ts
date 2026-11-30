@@ -1,4 +1,5 @@
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
@@ -504,8 +505,53 @@ describe('@baas/mcp stdio server', () => {
     expect(isRecord(netReply['error']) && netReply['error']['code']).toBe(-32000);
   });
 
-  it('runs cli.ts cleanly as a child process and exits 1 with stderr message when BAAS_API_TOKEN is missing', async () => {
-    const cliPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'cli.ts');
+  it('runs cli.ts cleanly as a child process, includes #!/usr/bin/env node shebang, builds executable dist/cli.js, and exits 1 when BAAS_API_TOKEN is missing', async () => {
+    const srcDir = path.dirname(fileURLToPath(import.meta.url));
+    const pkgDir = path.resolve(srcDir, '..');
+    const cliPath = path.resolve(srcDir, 'cli.ts');
+    const cliSource = readFileSync(cliPath, 'utf8');
+    expect(cliSource.startsWith('#!/usr/bin/env node\n')).toBe(true);
+
+    const pkgJson = JSON.parse(
+      readFileSync(path.resolve(pkgDir, 'package.json'), 'utf8'),
+    ) as { bin?: Record<string, string>; scripts?: Record<string, string> };
+    expect(pkgJson.bin?.['baas-mcp']).toBe('./dist/cli.js');
+    expect(pkgJson.scripts?.['build']).toContain('chmodSync');
+
+    const distCliPath = path.resolve(pkgDir, 'dist', 'cli.js');
+    if (!existsSync(distCliPath)) {
+      const tscPath = path.resolve(pkgDir, '..', '..', 'node_modules', '.bin', 'tsc');
+      execFileSync(tscPath, ['-p', path.resolve(pkgDir, 'tsconfig.json')], {
+        cwd: pkgDir,
+      });
+      execFileSync(
+        process.execPath,
+        ['-e', "require('node:fs').chmodSync('dist/cli.js', 0o755)"],
+        { cwd: pkgDir },
+      );
+    }
+    const distStat = statSync(distCliPath);
+    expect((distStat.mode & 0o111) !== 0).toBe(true);
+    expect(readFileSync(distCliPath, 'utf8').startsWith('#!/usr/bin/env node\n')).toBe(
+      true,
+    );
+
+    // Execute compiled dist/cli.js directly via OS shebang (without invoking node explicitly)
+    const directExecResult = await runDirectExecutable(
+      distCliPath,
+      {
+        BAAS_URL: baseUrl,
+        BAAS_API_TOKEN: VALID_TOKEN,
+      },
+      `${JSON.stringify({ jsonrpc: '2.0', id: 'bin-exec-1', method: 'initialize' })}\n`,
+    );
+    expect(directExecResult.exitCode).toBe(0);
+    expect(directExecResult.stderr).toBe('');
+    const directReply = JSON.parse(directExecResult.stdout.trim()) as Record<
+      string,
+      unknown
+    >;
+    expect(directReply['id']).toBe('bin-exec-1');
 
     // 1. Missing BAAS_API_TOKEN -> exit code 1, stderr message, zero stdout bytes
     const missingTokenResult = await runCliProcess(cliPath, {
@@ -704,6 +750,45 @@ function runCliProcess(
 ): Promise<CliRunResult> {
   return new Promise<CliRunResult>((resolve, reject) => {
     const child = spawn(process.execPath, ['--import', 'tsx', cliPath], {
+      env: {
+        ...process.env,
+        ...envOverrides,
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdoutChunks.push(chunk);
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderrChunks.push(chunk);
+    });
+    child.on('error', reject);
+    child.on('close', (exitCode) => {
+      resolve({
+        exitCode,
+        stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+        stderr: Buffer.concat(stderrChunks).toString('utf8'),
+      });
+    });
+
+    if (stdinPayload !== undefined) {
+      child.stdin.write(stdinPayload);
+    }
+    child.stdin.end();
+  });
+}
+
+function runDirectExecutable(
+  binPath: string,
+  envOverrides: Record<string, string>,
+  stdinPayload?: string,
+): Promise<CliRunResult> {
+  return new Promise<CliRunResult>((resolve, reject) => {
+    const child = spawn(binPath, [], {
       env: {
         ...process.env,
         ...envOverrides,

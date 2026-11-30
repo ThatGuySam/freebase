@@ -43,7 +43,7 @@ curl -s -X POST http://localhost:3000/system/users \
   }'
 ```
 
-- **Instant session kill:** Changing a user's `password` or setting `"status": "suspended"` via `PATCH /system/users/:id` deletes all of their `system_sessions` rows in the same transaction, logging them out right away. Suspended users also fail access-token checks on the very next call (`401 UNAUTHORIZED`).
+- **Instant session kill:** Changing a user's `password` or setting `"status": "suspended"` via `PATCH /system/users/:id` deletes all of their `system_sessions` rows in the same transaction, logging browser refresh sessions out right away (`system_api_tokens` stay valid across password changes like personal access tokens so scripts and CI pipelines don't break). Suspended users immediately fail both JWT and `baas_...` API-token checks on the very next call (`401 UNAUTHORIZED`).
 - **`human` vs `ai` users:** `"kind": "human"` accounts sign in with case-insensitive unique emails and passwords. `"kind": "ai"` accounts represent bots, scripts, and MCP agents — they cannot use password login, authenticate via revocable `baas_...` API tokens, and run strictly under whatever roles and policies you grant them.
 
 ---
@@ -102,7 +102,7 @@ curl -s -X POST http://localhost:3000/system/password-reset/request \
   -d '{"email": "sam@example.com"}'
 ```
 
-2. **Confirm new password:** `POST /system/password-reset/confirm` hashes the new password (`8–256` bytes), burns the single-use reset token, and clears all existing sessions for that user:
+2. **Confirm new password:** `POST /system/password-reset/confirm` hashes the new password (`8–256` bytes), burns the single-use reset token, and clears all existing `system_sessions` refresh sessions for that user (leaving any `baas_...` API tokens intact until explicitly revoked or the user is suspended):
 
 ```bash
 curl -s -X POST http://localhost:3000/system/password-reset/confirm \
@@ -130,8 +130,8 @@ curl -s -X POST http://localhost:3000/system/api-tokens \
 ```
 
 - **Shown once, hashed at rest:** The plaintext `baas_...` token is returned **only** in the `201` creation response. Postgres stores only `token_prefix` (for identification) and a write-only SHA-256 `token_hash` in `system_api_tokens`, bumping `last_used_at` as requests arrive.
-- **Same Bearer header everywhere:** Pass `Authorization: Bearer baas_...` to any REST route, `POST /system/mcp`, or the local `@baas/mcp` stdio bridge (`BAAS_API_TOKEN`).
-- **Instant revocation:** List metadata rows at `GET /system/api_tokens` and revoke any token immediately with `DELETE /system/api_tokens/:id` (direct `POST` on `/system/api_tokens` is blocked so tokens are only ever minted through `POST /system/api-tokens`). Suspending a user also blocks all of their API tokens on the very next request.
+- **Same Bearer header everywhere:** Pass `Authorization: Bearer baas_...` to any REST route, `GET /system/openapi.json` (and the top bar in `GET /system/docs`), `POST /system/mcp`, or the local `@baas/mcp` stdio bridge (`BAAS_API_TOKEN`).
+- **Instant revocation:** List metadata rows at `GET /system/api_tokens` and revoke any token immediately with `DELETE /system/api_tokens/:id` (direct `POST` on `/system/api_tokens` is blocked so tokens are only ever minted through `POST /system/api-tokens`). Password resets clear browser `system_sessions` without breaking active API tokens, while suspending a user blocks all of their API tokens on the very next request.
 
 See [`ai-mcp.md`](ai-mcp.md) for the step-by-step AI user + MCP setup guide.
 
@@ -210,7 +210,7 @@ Listing `/employees?fields=id,name,salary` returns `salary` on the caller's own 
 
 ## Caller-Scoped Docs & `404` Privacy
 
-- **Caller-scoped `GET /system/openapi.json` (and `/system/docs`):** Generates a live OpenAPI 3.1 spec filtered to the caller's permissions — hiding tables, endpoints, and columns they aren't allowed to touch. Paste a Bearer JWT into the top bar of `/system/docs` to reload the browser explorer with that caller's allowed routes and Try-It credentials.
+- **Caller-scoped `GET /system/openapi.json` (and `/system/docs`):** Generates a live OpenAPI 3.1 spec filtered to the caller's permissions — hiding tables, endpoints, and columns they aren't allowed to touch. Paste a Bearer JWT or `baas_...` API token into the top bar of `/system/docs` to reload the browser explorer with that caller's allowed routes and Try-It credentials.
 - **`404` privacy rail:** Unauthorized `GET`, `PATCH`, or `DELETE /:table/:id` calls return the exact same `404 NOT_FOUND` payload whether the row is forbidden or does not exist.
 
 ## Next Steps

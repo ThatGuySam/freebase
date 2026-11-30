@@ -2208,4 +2208,441 @@ describe('AI Users, Revocable API Tokens & MCP Server End-to-End Integration', (
     );
     expect(articlesEntryAfter?.relations.some((r) => r.name === 'linked')).toBe(false);
   });
+
+  it('10. verifies CORS preflight/exposed headers, baas_... OpenAPI scoping, password change/reset session vs API token lifecycle, BOOTSTRAP_OPEN_ACCESS guardrails, schema-manager system_api_tokens blocks, and MCP system_files/system_api_tokens accuracy', async () => {
+    // 10a. CORS preflight & exposed headers for MCP Streamable HTTP + File Storage
+    const preflightRes = await request(server.app)
+      .options('/system/mcp')
+      .set('Origin', 'https://cursor-web.example.com')
+      .set('Access-Control-Request-Method', 'POST')
+      .set(
+        'Access-Control-Request-Headers',
+        'authorization, content-type, mcp-session-id, mcp-protocol-version, x-file-name, x-file-title, x-file-metadata, x-request-id, range, if-none-match',
+      );
+    expect(preflightRes.status).toBe(204);
+    const allowHeaders = (
+      preflightRes.headers['access-control-allow-headers'] ?? ''
+    ).toLowerCase();
+    for (const expectedHeader of [
+      'authorization',
+      'content-type',
+      'accept',
+      'x-request-id',
+      'mcp-session-id',
+      'mcp-protocol-version',
+      'x-file-name',
+      'x-file-title',
+      'x-file-metadata',
+      'range',
+      'if-none-match',
+    ]) {
+      expect(allowHeaders).toContain(expectedHeader);
+    }
+
+    // Mint an active AI token for cross-feature checks
+    const crossAiMintRes = await request(server.app)
+      .post('/system/api-tokens')
+      .set('Authorization', `Bearer ${adminAccessToken}`)
+      .send({
+        user_id: aiUserId,
+        name: 'cross-feature-ai-token',
+      });
+    expect(crossAiMintRes.status).toBe(201);
+    const crossAiToken =
+      readBody<ApiItemResponse<MintedTokenPayload>>(crossAiMintRes).data.token;
+
+    // Streamable HTTP POST /system/mcp with Accept: application/json, text/event-stream + MCP headers + CORS Origin
+    const streamableHttpRes = await request(server.app)
+      .post('/system/mcp')
+      .set('Origin', 'https://cursor-web.example.com')
+      .set('Accept', 'application/json, text/event-stream')
+      .set('Mcp-Session-Id', 'cursor-session-abc')
+      .set('MCP-Protocol-Version', '2025-03-26')
+      .set('Authorization', `Bearer ${crossAiToken}`)
+      .send({ jsonrpc: '2.0', id: 'cors-mcp-1', method: 'ping' });
+    expect(streamableHttpRes.status).toBe(200);
+    expect(streamableHttpRes.headers['content-type']).toContain('application/json');
+    const exposeHeaders = (
+      streamableHttpRes.headers['access-control-expose-headers'] ?? ''
+    ).toLowerCase();
+    for (const expectedExposed of [
+      'etag',
+      'content-range',
+      'accept-ranges',
+      'content-disposition',
+      'x-request-id',
+      'mcp-session-id',
+    ]) {
+      expect(exposeHeaders).toContain(expectedExposed);
+    }
+
+    // 10b. GET /system/openapi.json works cleanly with both human and AI baas_... API tokens
+    const humanOpenApiRes = await request(server.app)
+      .get('/system/openapi.json')
+      .set('Authorization', `Bearer ${humanApiToken}`);
+    expect(humanOpenApiRes.status).toBe(200);
+    const humanOpenApi = readBody<{
+      paths: Record<string, unknown>;
+      components: {
+        schemas: Record<string, { properties?: Record<string, unknown> }>;
+      };
+    }>(humanOpenApiRes);
+    expect(humanOpenApi.paths['/articles']).toBeDefined();
+    expect(humanOpenApi.paths['/system/api-tokens']).toBeDefined();
+    expect(humanOpenApi.paths['/internal_payroll']).toBeUndefined();
+    expect(humanOpenApi.paths['/system/mcp']).toBeUndefined();
+    expect(
+      humanOpenApi.components.schemas.SystemApiTokensRow?.properties?.token_hash,
+    ).toBeUndefined();
+
+    const aiOpenApiRes = await request(server.app)
+      .get('/system/openapi.json')
+      .set('Authorization', `Bearer ${crossAiToken}`);
+    expect(aiOpenApiRes.status).toBe(200);
+    const aiOpenApi = readBody<{
+      paths: Record<string, unknown>;
+      components: {
+        schemas: Record<string, { properties?: Record<string, unknown> }>;
+      };
+    }>(aiOpenApiRes);
+    expect(aiOpenApi.paths['/system/mcp']).toBeDefined();
+    expect(aiOpenApi.paths['/articles']).toBeDefined();
+    expect(aiOpenApi.paths['/internal_payroll']).toBeUndefined();
+    expect(aiOpenApi.paths['/system/schema']).toBeUndefined();
+    expect(
+      aiOpenApi.components.schemas.ArticlesRow?.properties?.secret_notes,
+    ).toBeUndefined();
+
+    // 10c. Password change (PATCH /system/users/:id) and password reset clear system_sessions while keeping baas_... API tokens active
+    const beforeLoginRes = await request(server.app).post('/system/login').send({
+      email: 'ci-engineer@example.com',
+      password: 'HumanPassword123!',
+    });
+    expect(beforeLoginRes.status).toBe(200);
+    const sessionRefresh1 =
+      readBody<ApiItemResponse<LoginPayload>>(beforeLoginRes).data.refresh_token;
+
+    const patchPasswordRes = await request(server.app)
+      .patch(`/system/users/${humanUserId}`)
+      .set('Authorization', `Bearer ${adminAccessToken}`)
+      .send({ password: 'RotatedHumanPassword456!' });
+    expect(patchPasswordRes.status).toBe(200);
+
+    // Refresh session is revoked immediately, while humanApiToken stays valid like a PAT
+    const revokedRefresh1 = await request(server.app)
+      .post('/system/refresh')
+      .send({ refresh_token: sessionRefresh1 });
+    expect(revokedRefresh1.status).toBe(401);
+
+    const patStillWorksAfterPatch = await request(server.app)
+      .get('/articles')
+      .set('Authorization', `Bearer ${humanApiToken}`);
+    expect(patStillWorksAfterPatch.status).toBe(200);
+
+    // Log in with new password, then run password-reset confirm and verify the same guarantee
+    const secondLoginRes = await request(server.app).post('/system/login').send({
+      email: 'ci-engineer@example.com',
+      password: 'RotatedHumanPassword456!',
+    });
+    expect(secondLoginRes.status).toBe(200);
+    const sessionRefresh2 =
+      readBody<ApiItemResponse<LoginPayload>>(secondLoginRes).data.refresh_token;
+
+    const resetReqRes = await request(server.app)
+      .post('/system/password-reset/request')
+      .send({ email: 'ci-engineer@example.com' });
+    expect(resetReqRes.status).toBe(200);
+
+    const latestMail = server.mailer.sentMessages.at(-1);
+    const tokenMatch = latestMail ? /[?&]token=([^&\s]+)/.exec(latestMail.text) : null;
+    const rawResetToken = tokenMatch?.[1] ? decodeURIComponent(tokenMatch[1]) : '';
+    expect(rawResetToken.length).toBeGreaterThan(10);
+
+    const confirmResetRes = await request(server.app)
+      .post('/system/password-reset/confirm')
+      .send({
+        token: rawResetToken,
+        new_password: 'FinalHumanPassword789!',
+      });
+    expect(confirmResetRes.status).toBe(200);
+
+    const revokedRefresh2 = await request(server.app)
+      .post('/system/refresh')
+      .send({ refresh_token: sessionRefresh2 });
+    expect(revokedRefresh2.status).toBe(401);
+
+    const patStillWorksAfterReset = await request(server.app)
+      .get('/articles')
+      .set('Authorization', `Bearer ${humanApiToken}`);
+    expect(patStillWorksAfterReset.status).toBe(200);
+
+    // 10d. BOOTSTRAP_OPEN_ACCESS=true with ENABLE_SYSTEM_TABLES=false vs ENABLE_SYSTEM_TABLES=true
+    const openNoSysServer = await createBaasServer({
+      dbClient: server.dbClient,
+      env: {
+        DATABASE_URL: pg.connectionString,
+        BOOTSTRAP_OPEN_ACCESS: 'true',
+        ENABLE_SYSTEM_TABLES: 'false',
+        LOG_REQUESTS: 'false',
+        JWT_SECRET: 'ai-mcp-integration-jwt-secret-32-chars-minimum',
+        CURSOR_SECRET: 'ai-mcp-integration-cursor-secret-32-chars-min',
+      },
+    });
+    try {
+      const mintDisabledRes = await request(openNoSysServer.app)
+        .post('/system/api-tokens')
+        .send({ name: 'open-no-sys-token' });
+      expect(mintDisabledRes.status).toBe(404);
+
+      // Even via POST /system/batch, pre-existing system_* tables stay strictly denied when ENABLE_SYSTEM_TABLES=false
+      const batchSysUsersBypassRes = await request(openNoSysServer.app)
+        .post('/system/batch')
+        .send({
+          operations: [
+            {
+              action: 'create',
+              table: 'system_users',
+              data: { email: 'bypass@example.com', is_admin: true },
+            },
+          ],
+        });
+      expect(batchSysUsersBypassRes.status).toBe(404);
+    } finally {
+      await openNoSysServer.stop();
+    }
+
+    const openWithSysServer = await createBaasServer({
+      dbClient: server.dbClient,
+      env: {
+        DATABASE_URL: pg.connectionString,
+        BOOTSTRAP_OPEN_ACCESS: 'true',
+        ENABLE_SYSTEM_TABLES: 'true',
+        LOG_REQUESTS: 'false',
+        JWT_SECRET: 'ai-mcp-integration-jwt-secret-32-chars-minimum',
+        CURSOR_SECRET: 'ai-mcp-integration-cursor-secret-32-chars-min',
+      },
+    });
+    try {
+      const anonMintOpenSysRes = await request(openWithSysServer.app)
+        .post('/system/api-tokens')
+        .send({ user_id: aiUserId, name: 'anon-open-sys-attempt' });
+      expect(anonMintOpenSysRes.status).toBe(404);
+
+      const adminMintOpenSysRes = await request(openWithSysServer.app)
+        .post('/system/api-tokens')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({ user_id: aiUserId, name: 'admin-open-sys-ok' });
+      expect(adminMintOpenSysRes.status).toBe(201);
+    } finally {
+      await openWithSysServer.stop();
+    }
+
+    // 10e. GET /system/schema strips token_hash and Schema Builder blocks FK / M2M / M2A links to system_api_tokens
+    const schemaSnapRes = await request(server.app)
+      .get('/system/schema')
+      .set('Authorization', `Bearer ${adminAccessToken}`);
+    expect(schemaSnapRes.status).toBe(200);
+    const schemaSnap = readBody<
+      ApiItemResponse<{
+        tables: Array<{ name: string; columns: Array<{ name: string }> }>;
+      }>
+    >(schemaSnapRes).data;
+    const snapTokensTable = schemaSnap.tables.find((t) => t.name === 'system_api_tokens');
+    expect(snapTokensTable).toBeDefined();
+    expect(snapTokensTable?.columns.some((c) => c.name === 'token_hash')).toBe(false);
+    expect(snapTokensTable?.columns.some((c) => c.name === 'token_prefix')).toBe(true);
+
+    const inlineFkToTokensRes = await request(server.app)
+      .post('/system/schema/tables')
+      .set('Authorization', `Bearer ${adminAccessToken}`)
+      .send({
+        name: 'illegal_token_refs',
+        fields: [
+          {
+            name: 'api_token_id',
+            type: 'uuid',
+            references: { table: 'system_api_tokens' },
+          },
+        ],
+      });
+    expect(inlineFkToTokensRes.status).toBe(403);
+    expect(readBody<ApiErrorResponse>(inlineFkToTokensRes).error.code).toBe(
+      'RESERVED_TABLE',
+    );
+
+    const m2oToTokensRes = await request(server.app)
+      .post('/system/schema/relationships')
+      .set('Authorization', `Bearer ${adminAccessToken}`)
+      .send({
+        kind: 'many-to-one',
+        sourceTable: 'articles',
+        sourceColumn: 'token_ref_id',
+        targetTable: 'system_api_tokens',
+      });
+    expect(m2oToTokensRes.status).toBe(403);
+    expect(readBody<ApiErrorResponse>(m2oToTokensRes).error.code).toBe('RESERVED_TABLE');
+
+    const m2mToTokensRes = await request(server.app)
+      .post('/system/schema/relationships')
+      .set('Authorization', `Bearer ${adminAccessToken}`)
+      .send({
+        kind: 'many-to-many',
+        sourceTable: 'articles',
+        targetTable: 'system_api_tokens',
+      });
+    expect(m2mToTokensRes.status).toBe(403);
+    expect(readBody<ApiErrorResponse>(m2mToTokensRes).error.code).toBe('RESERVED_TABLE');
+
+    const m2aToTokensRes = await request(server.app)
+      .post('/system/schema/relationships')
+      .set('Authorization', `Bearer ${adminAccessToken}`)
+      .send({
+        kind: 'many-to-any',
+        name: 'token_poly',
+        sourceTable: 'articles',
+        allowedTables: ['article_comments', 'system_api_tokens'],
+      });
+    expect(m2aToTokensRes.status).toBe(403);
+    expect(readBody<ApiErrorResponse>(m2aToTokensRes).error.code).toBe('RESERVED_TABLE');
+
+    // 10f. MCP system_files & system_api_tokens never claim direct create_record support, and empty filter deletes fail fast
+    const uploaderBotRes = await request(server.app)
+      .post('/system/users')
+      .set('Authorization', `Bearer ${adminAccessToken}`)
+      .send({
+        email: 'upload-only-bot@example.com',
+        kind: 'ai',
+        is_admin: false,
+      });
+    expect(uploaderBotRes.status).toBe(201);
+    const uploaderBotId =
+      readBody<ApiItemResponse<{ id: string }>>(uploaderBotRes).data.id;
+
+    const uploadOnlyPolicyRes = await request(server.app)
+      .post('/system/policies')
+      .set('Authorization', `Bearer ${adminAccessToken}`)
+      .send({
+        name: 'upload-and-mint-only-ai-policy',
+        rules: [
+          {
+            table: 'system_files',
+            action: 'create',
+            fields: '*',
+          },
+          {
+            table: 'system_files',
+            action: 'read',
+            fields: ['id', 'filename_download', 'title'],
+          },
+          {
+            table: 'system_api_tokens',
+            action: 'create',
+            fields: '*',
+          },
+        ],
+      });
+    expect(uploadOnlyPolicyRes.status).toBe(201);
+    const uploadOnlyPolicyId =
+      readBody<ApiItemResponse<{ id: string }>>(uploadOnlyPolicyRes).data.id;
+
+    await request(server.app)
+      .post('/system/user_policies')
+      .set('Authorization', `Bearer ${adminAccessToken}`)
+      .send({ user_id: uploaderBotId, policy_id: uploadOnlyPolicyId })
+      .expect(201);
+
+    const uploaderMintRes = await request(server.app)
+      .post('/system/api-tokens')
+      .set('Authorization', `Bearer ${adminAccessToken}`)
+      .send({ user_id: uploaderBotId, name: 'uploader-bot-token' });
+    expect(uploaderMintRes.status).toBe(201);
+    const uploaderBotToken =
+      readBody<ApiItemResponse<MintedTokenPayload>>(uploaderMintRes).data.token;
+
+    // tools/list does NOT advertise create_record when the AI user only has create on system_files & system_api_tokens
+    const uploaderToolsRes = await request(server.app)
+      .post('/system/mcp')
+      .set('Authorization', `Bearer ${uploaderBotToken}`)
+      .send({ jsonrpc: '2.0', id: 'uploader-tools', method: 'tools/list' });
+    const uploaderToolNames = readBody<JsonRpcSuccessEnvelope<McpToolListingResult>>(
+      uploaderToolsRes,
+    ).result.tools.map((t) => t.name);
+    expect(uploaderToolNames).not.toContain('create_record');
+    expect(uploaderToolNames).toContain('query_records');
+
+    // list_tables reports ['read'] on system_files (never 'create') and omits system_api_tokens (since only 'create' was granted)
+    const uploaderTablesRes = await request(server.app)
+      .post('/system/mcp')
+      .set('Authorization', `Bearer ${uploaderBotToken}`)
+      .send({
+        jsonrpc: '2.0',
+        id: 'uploader-list-tables',
+        method: 'tools/call',
+        params: { name: 'list_tables', arguments: {} },
+      });
+    const uploaderTables = parseToolText<{
+      tables: Array<{
+        name: string;
+        permittedActions: string[];
+        writableColumns: string[];
+      }>;
+    }>(readBody<JsonRpcEnvelope<McpToolCallEnvelopeResult>>(uploaderTablesRes));
+    expect(uploaderTables.isError).toBe(false);
+    expect(uploaderTables.data.tables).toMatchObject([
+      {
+        name: 'system_files',
+        permittedActions: ['read'],
+        writableColumns: [],
+      },
+    ]);
+
+    // Calling create_record on system_files (even with nested _delete: true and no confirmDelete) rejects immediately with upload guidance
+    const directFileCreateMcpRes = await request(server.app)
+      .post('/system/mcp')
+      .set('Authorization', `Bearer ${uploaderBotToken}`)
+      .send({
+        jsonrpc: '2.0',
+        id: 'direct-file-create',
+        method: 'tools/call',
+        params: {
+          name: 'create_record',
+          arguments: {
+            table: 'system_files',
+            data: {
+              title: 'bypass',
+              unknown_nested: [{ id: '1', _delete: true }],
+            },
+          },
+        },
+      });
+    const directFileCreateParsed = parseToolText<ApiErrorResponse>(
+      readBody<JsonRpcEnvelope<McpToolCallEnvelopeResult>>(directFileCreateMcpRes),
+    );
+    expect(directFileCreateParsed.isError).toBe(true);
+    expect(directFileCreateParsed.data.error.code).toBe('BAD_REQUEST');
+    expect(directFileCreateParsed.data.error.message).toContain('/system/files/upload');
+
+    // Calling delete_records_by_filter with empty filter {} rejects immediately before asking for confirmDelete
+    const emptyFilterDeleteMcpRes = await request(server.app)
+      .post('/system/mcp')
+      .set('Authorization', `Bearer ${crossAiToken}`)
+      .send({
+        jsonrpc: '2.0',
+        id: 'empty-filter-del',
+        method: 'tools/call',
+        params: {
+          name: 'delete_records_by_filter',
+          arguments: {
+            table: 'articles',
+            filter: {},
+          },
+        },
+      });
+    const emptyFilterParsed = parseToolText<ApiErrorResponse>(
+      readBody<JsonRpcEnvelope<McpToolCallEnvelopeResult>>(emptyFilterDeleteMcpRes),
+    );
+    expect(emptyFilterParsed.isError).toBe(true);
+    expect(emptyFilterParsed.data.error.code).toBe('BAD_REQUEST');
+    expect(emptyFilterParsed.data.error.message).toContain('non-empty filter');
+  });
 });

@@ -1475,6 +1475,9 @@ describe('Self-hosted Scalar API reference (GET /system/docs)', () => {
     expect(html).toContain('data-url="/system/openapi.json"');
     expect(html).toContain('<script src="/system/docs/scalar.js"></script>');
     expect(html).toContain('headers.Authorization = "Bearer " + token');
+    expect(html).toContain(
+      'placeholder="Paste Bearer token (JWT or baas_...) to load your tables & routes"',
+    );
     expect(html).toContain('window.Scalar.createApiReference');
     expect(html).toContain('window.sessionStorage');
 

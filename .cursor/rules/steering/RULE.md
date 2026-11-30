@@ -48,7 +48,7 @@ Fully open-source backend in a box: point it at an existing Postgres, get an ins
 - **Bookmark pagination** must append the ID as the last sort tiebreaker, handle mixed directions and nulls, and be signed; tampered or mismatched bookmarks are rejected.
 - **Deep pages** need the first-sort-column hint (~2.5 ms vs ~149 ms on 200k rows).
 - **Many-to-any IDs** must guard format and range before casting so dirty rows return `null` instead of crashing queries while keeping primary-key index scans.
-- **Verified baseline:** 195 unit and real-Postgres integration tests across Postgres 14, 16, and 17 (including AI/MCP, file storage, concurrent nested writes, and polymorphic edge cases).
+- **Verified baseline:** 197 unit and real-Postgres integration tests across Postgres 14, 16, and 17 (including AI/MCP, file storage, concurrent nested writes, and polymorphic edge cases).
 
 ## Open decisions
 

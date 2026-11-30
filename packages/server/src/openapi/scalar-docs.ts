@@ -203,7 +203,7 @@ export function buildScalarDocsHtml(options: ScalarDocsHtmlOptions = {}): string
     '          autocomplete="off"',
     '          spellcheck="false"',
     '          aria-label="Bearer access token"',
-    '          placeholder="Paste Bearer JWT to load your tables & routes"',
+    '          placeholder="Paste Bearer token (JWT or baas_...) to load your tables & routes"',
     '        />',
     '        <button type="submit" class="baas-docs-btn">Load Spec</button>',
     '        <button type="button" id="baas-docs-clear" class="baas-docs-btn baas-docs-btn-secondary">Clear</button>',

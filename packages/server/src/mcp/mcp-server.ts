@@ -560,6 +560,20 @@ export function createMcpServer(deps: McpServerDependencies): McpServer {
           if (table.isView) {
             throw new AppError('READ_ONLY_VIEW', `View "${table.name}" is read-only`);
           }
+          if (table.name === 'system_files') {
+            throw new AppError(
+              'BAD_REQUEST',
+              'Use POST /system/files/upload to create files',
+              { table: 'system_files' },
+            );
+          }
+          if (table.name === 'system_api_tokens') {
+            throw new AppError(
+              'BAD_REQUEST',
+              'Use POST /system/api-tokens to mint API tokens',
+              { table: 'system_api_tokens' },
+            );
+          }
           throw new AppError(
             'BAD_REQUEST',
             'Nested delete operations via MCP require confirmDelete: true',
@@ -696,11 +710,13 @@ export function createMcpServer(deps: McpServerDependencies): McpServer {
         if (
           rawFilter === undefined ||
           rawFilter === null ||
-          (typeof rawFilter !== 'string' && !isPlainObject(rawFilter))
+          (typeof rawFilter === 'string' && rawFilter.trim().length === 0) ||
+          (typeof rawFilter !== 'string' && !isPlainObject(rawFilter)) ||
+          (isPlainObject(rawFilter) && Object.keys(rawFilter).length === 0)
         ) {
           throw new AppError(
             'BAD_REQUEST',
-            'Argument "filter" is required and must be a filter object',
+            'Argument "filter" is required and must be a non-empty filter object',
           );
         }
 

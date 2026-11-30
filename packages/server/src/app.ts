@@ -43,6 +43,30 @@ import {
   type AuthService,
 } from './system-access/index.js';
 
+export const CORS_ALLOWED_HEADERS: readonly string[] = [
+  'Authorization',
+  'Content-Type',
+  'Accept',
+  'X-Request-Id',
+  'Mcp-Session-Id',
+  'MCP-Protocol-Version',
+  'Last-Event-ID',
+  'X-File-Name',
+  'X-File-Title',
+  'X-File-Metadata',
+  'Range',
+  'If-None-Match',
+];
+
+export const CORS_EXPOSED_HEADERS: readonly string[] = [
+  'ETag',
+  'Content-Range',
+  'Accept-Ranges',
+  'Content-Disposition',
+  'X-Request-Id',
+  'Mcp-Session-Id',
+];
+
 export async function createBaasServer(
   options: CreateBaasServerOptions = {},
 ): Promise<BaasServerInstance> {
@@ -155,6 +179,8 @@ export async function createBaasServer(
     cors({
       origin: config.corsOrigins === '*' ? true : config.corsOrigins,
       credentials: config.corsOrigins !== '*',
+      allowedHeaders: [...CORS_ALLOWED_HEADERS],
+      exposedHeaders: [...CORS_EXPOSED_HEADERS],
     }),
   );
 

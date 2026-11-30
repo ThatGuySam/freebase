@@ -47,14 +47,17 @@ export function createAccessGate(options: AccessGateOptions): AccessGate {
       }
 
       if (options.bootstrapOpenAccess) {
-        if (options.policyProvider && tableName.toLowerCase().startsWith('system_')) {
-          const rules = await options.policyProvider.getRulesForActor(
-            actor,
-            tableName,
-            action,
-            executor,
-          );
-          return mergePolicyRules(rules);
+        if (tableName.toLowerCase().startsWith('system_')) {
+          if (options.policyProvider) {
+            const rules = await options.policyProvider.getRulesForActor(
+              actor,
+              tableName,
+              action,
+              executor,
+            );
+            return mergePolicyRules(rules);
+          }
+          return DENY_DECISION;
         }
         return ALLOW_ALL_DECISION;
       }

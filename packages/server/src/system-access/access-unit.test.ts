@@ -1,5 +1,7 @@
 import { createHmac } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
+import { createAccessGate } from '../access/access-gate.js';
+import { createAnonymousActor } from '../auth/request-actor.js';
 import { createMailer } from '../email/mailer.js';
 import { AppError } from '../errors/app-error.js';
 import { signAccessToken, verifyAccessToken } from './jwt.js';
@@ -238,6 +240,21 @@ describe('mailer', () => {
       expect(webhookMailer.sentMessages).toEqual([]);
     } finally {
       fetchSpy.mockRestore();
+    }
+  });
+});
+
+describe('createAccessGate bootstrapOpenAccess guardrails', () => {
+  it('denies system_* tables even when bootstrapOpenAccess is true and policyProvider is undefined', async () => {
+    const gate = createAccessGate({ bootstrapOpenAccess: true });
+    const anon = createAnonymousActor();
+
+    const userTableDecision = await gate.authorizeTableAction(anon, 'posts', 'create');
+    expect(userTableDecision.allowed).toBe(true);
+
+    for (const sysTable of ['system_users', 'system_api_tokens', 'system_files']) {
+      const sysDecision = await gate.authorizeTableAction(anon, sysTable, 'read');
+      expect(sysDecision.allowed).toBe(false);
     }
   });
 });
