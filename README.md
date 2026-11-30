@@ -6,18 +6,18 @@ No setup on your database. No code generation. Permissions and settings live as 
 
 ## What You Can Do
 
-- **Read and write any table right away:** Instant CRUD and all-or-nothing nested writes over HTTP. Views stay read-only.
-- **Build and change schema over HTTP:** Create, rename, edit, and drop tables, fields, and relationships (`many-to-one`, `many-to-many`, and `many-to-any`) — with automatic link indexes, safety brakes on non-empty drops, and live route reloads.
-- **Fetch related data in one trip:** Parent, child, join-table, and multi-table polymorphic records come back in one request and one database query.
-- **Filter, sort, and summarize:** One plain JSON filter format across columns, linked tables, and the current user or time — plus built-in counts, totals, averages, and grouped breakdowns.
-- **Page any table size:** Offset paging for small lists, or signed bookmarks for fast, tamper-proof deep pages.
-- **Save multi-step work safely:** Nested relation payloads and batch creates, updates, and deletes run all-or-nothing, passing new IDs forward between steps.
-- **Lock down rows and fields:** Allow-only rules per table, action, row, and field — stored in Postgres and checked live on every request.
-- **Upload and stream files:** Upload files to local disk or any S3-compatible bucket tracked in `system_files` under normal policies, with byte-range streaming, safe browser headers, and automatic delete cleanup.
-- **Stream live row changes over WebSockets:** Subscribe at `ws://<host>/system/websockets` for live `create`, `update`, and `delete` events filtered by each user's `read` policies and column masks — toggled globally in `/system/settings` or per table in `/system/tables`.
-- **Sign users in (and issue API tokens):** Email and password login, short access tokens, revocable refresh sessions, password reset emails, and revocable `baas_...` API tokens for AI agents and scripts.
-- **Connect AI agents safely over MCP:** Built-in `/system/mcp` endpoint and zero-dependency `@baas/mcp` stdio bridge so Cursor, Claude Desktop, and CLI agents work as `"ai"` users under your exact row and field rules.
-- **Stay synced with schema changes:** Live interactive API explorer (`/system/docs`), permission-filtered OpenAPI docs, and zero-restart schema reloads when your tables change.
+- **Read and write any table:** Instant HTTP API for every table. Views stay read-only.
+- **Change tables live:** Add, edit, and link tables over HTTP. Indexes happen automatically, non-empty tables won't drop by accident, no restarts.
+- **Pull related rows in one trip:** Parent and linked rows back in one request, one query.
+- **Filter, sort, and group:** Plain JSON filters across columns, linked tables, who's signed in, or time. Counts, sums, averages, and group-bys built in.
+- **Page small or huge tables:** Simple offsets for small lists, bookmarks when tables get big.
+- **Save multi-step work all-or-nothing:** Nested writes and batches in one transaction. One step fails, the whole thing rolls back.
+- **Lock down rows and columns:** Closed by default. Rules live as rows in Postgres, checked on every request.
+- **Upload and stream files:** Local disk or S3, same access rules. Streams video and audio, deletes the file when the row is deleted.
+- **Push live changes over WebSockets:** Row creates, updates, and deletes sent live. Users only get what they're allowed to see. Turn on globally or per table.
+- **Sign in people and scripts:** Email/password login, password resets, and sessions or API tokens you can cut off anytime.
+- **Plug in AI tools safely:** Cursor, Claude Desktop, and CLI agents connect over MCP under the same row and column rules.
+- **Docs that update themselves:** Built-in API browser and OpenAPI docs update when tables change, and only show what you have access to.
 
 ## How It Works
 
@@ -28,8 +28,8 @@ Client / Admin / AI → HTTP → Sign-in Check → Access Check → Query or Wri
 ```
 
 - **One front door:** Same access check before any query or write.
-- **No existence leaks:** "Not allowed" and "not found" return the same `404`.
-- **Pooler-safe:** No session state — works with PgBouncer and managed poolers out of the box.
+- **No fishing for IDs:** "Not allowed" and "not found" both return `404`.
+- **Pooler-safe:** No session state. Works with PgBouncer and managed poolers out of the box.
 - **One moving part:** Postgres only. No Redis.
 
 ## Repo Layout
@@ -117,37 +117,37 @@ curl http://localhost:3000/system/health
 
 ## HTTP Routes
 
-| Route                           | What It Does                                                            |
-| ------------------------------- | ----------------------------------------------------------------------- |
-| `GET /:table`                   | List, filter, sort, page, or summarize rows                             |
-| `GET /:table/:id`               | Fetch one row by ID                                                     |
-| `POST /:table`                  | Create a row and return the saved record                                |
-| `PATCH /:table/:id`             | Update a row by ID and return the saved record                          |
-| `DELETE /:table/:id`            | Delete a row by ID                                                      |
-| `DELETE /:table?filter=...`     | Delete matching rows (including links in join tables)                   |
-| `POST /system/batch`            | Run multiple creates, updates, and deletes all-or-nothing               |
-| `POST /system/login`            | Sign in with email and password; returns access and refresh tokens      |
-| `POST /system/refresh`          | Swap a refresh token for a fresh token pair                             |
-| `POST /system/logout`           | End a session right away                                                |
-| `POST /system/password-reset/*` | Send a reset email (`/request`) or set a new password (`/confirm`)      |
-| `POST /system/api-tokens`       | Mint a revocable `baas_...` API token for an AI agent or script         |
-| `POST /system/mcp`              | Streamable HTTP MCP server scoped to the caller's allowed tables/tools  |
-| `POST /system/files/upload`     | Upload a file to local disk or S3                                       |
-| `GET /system/files/:id/content` | View, stream, or download a file                                        |
-| `GET /system/docs`              | Browse interactive API docs in the browser                              |
-| `GET /system/openapi.json`      | Fetch live OpenAPI 3.1 docs scoped to what the caller is allowed to see |
-| `GET /system/schema`            | Inspect live tables, fields, indexes, and relationships (admin-only)    |
-| `/system/schema/*`              | Create, edit, and delete tables, fields, and relationships (admin-only) |
-| `POST /system/schema/refresh`   | Reload table structure and OpenAPI docs after database changes          |
-| `GET /system/health`            | Verify server and database health                                       |
-| `GET`, `PATCH /system/settings` | Read or toggle global platform settings (`websockets_enabled`)          |
-| `GET`, `PATCH /system/tables`   | List or filter-update per-table `websockets_enabled` switches           |
-| `ws://<host>/system/websockets` | Subscribe to policy-filtered live row `create`, `update`, and `delete`  |
-| `/system/:slug`                 | Manage users, roles, policies, assignments, and `api_tokens`            |
+| Route                           | What It Does                                                       |
+| ------------------------------- | ------------------------------------------------------------------ |
+| `GET /:table`                   | List, filter, sort, page, or group rows                            |
+| `GET /:table/:id`               | Get one row by ID                                                  |
+| `POST /:table`                  | Create a row and get the saved row back                            |
+| `PATCH /:table/:id`             | Update a row by ID and get the saved row back                      |
+| `DELETE /:table/:id`            | Delete a row by ID                                                 |
+| `DELETE /:table?filter=...`     | Delete matching rows (including join-table links)                  |
+| `POST /system/batch`            | Run multiple creates, updates, and deletes all-or-nothing          |
+| `POST /system/login`            | Sign in with email and password; get access and refresh tokens     |
+| `POST /system/refresh`          | Trade a refresh token for fresh tokens                             |
+| `POST /system/logout`           | End a session right away                                           |
+| `POST /system/password-reset/*` | Send a reset email (`/request`) or set a new password (`/confirm`) |
+| `POST /system/api-tokens`       | Create an API token for an AI agent or script                      |
+| `POST /system/mcp`              | MCP endpoint for AI tools, limited to what the token can access    |
+| `POST /system/files/upload`     | Upload a file to local disk or S3                                  |
+| `GET /system/files/:id/content` | View, stream, or download a file                                   |
+| `GET /system/docs`              | Interactive API browser                                            |
+| `GET /system/openapi.json`      | Live OpenAPI 3.1 JSON, filtered to what you can access             |
+| `GET /system/schema`            | See tables, columns, indexes, and links (admin only)               |
+| `/system/schema/*`              | Add, edit, or drop tables, columns, and links (admin only)         |
+| `POST /system/schema/refresh`   | Reload tables and OpenAPI docs after external DB changes           |
+| `GET /system/health`            | Check that server and database are up                              |
+| `GET`, `PATCH /system/settings` | Read or flip global settings (like WebSockets)                     |
+| `GET`, `PATCH /system/tables`   | Turn WebSockets on or off per table                                |
+| `ws://<host>/system/websockets` | Live stream of row creates, updates, and deletes you can see       |
+| `/system/:slug`                 | Manage users, roles, rules, assignments, and API tokens            |
 
 ## Settings
 
-Everything is configured through environment variables — database URL and pool sizing, port and allowed browser origins, signing secrets, first-boot admin credentials, safety limits, file storage, and email delivery. Copy and edit [`.env.example`](.env.example) for the full list and defaults.
+All config lives in environment variables: database URL, port, CORS origins, secrets, first-boot admin login, limits, file storage, and email. Copy [`.env.example`](.env.example) for the full list and defaults.
 
 ## Deploy with Docker
 
@@ -162,21 +162,6 @@ docker run --rm -p 3000:3000 \
   -e CURSOR_SECRET="replace-with-32-plus-char-secret" \
   backend-in-a-box
 ```
-
-## Docs & Next Steps
-
-- **Build a working app in 5 minutes:** [`docs/quickstart.md`](docs/quickstart.md)
-- **Understand the architecture & tradeoffs:** [`docs/architecture.md`](docs/architecture.md)
-- **Manage tables, fields, and relationships:** [`docs/tables-and-links.md`](docs/tables-and-links.md)
-- **Filter, join, page, and summarize data:** [`docs/reading-data.md`](docs/reading-data.md)
-- **Save nested records, batches, and filtered deletes:** [`docs/writing-data.md`](docs/writing-data.md)
-- **Configure sign-in, roles, and row/field rules:** [`docs/auth-and-permissions.md`](docs/auth-and-permissions.md)
-- **Stream live row changes over WebSockets:** [`docs/websockets.md`](docs/websockets.md)
-- **Connect Cursor, Claude Desktop, and AI agents over MCP:** [`docs/ai-mcp.md`](docs/ai-mcp.md)
-- **Upload and stream files on local disk or S3:** [`docs/file-storage.md`](docs/file-storage.md)
-- **Deploy with Docker, SSL, and poolers:** [`docs/deploying.md`](docs/deploying.md)
-- **Look up every route, operator, env var, and error code:** [`docs/reference.md`](docs/reference.md)
-- **Check what's next to ship:** [`TODO.md`](TODO.md)
 
 ## License
 
