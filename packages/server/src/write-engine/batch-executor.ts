@@ -3,6 +3,7 @@ import { AppError, mapDatabaseError } from '../errors/app-error.js';
 import type { ServerPlugin, WriteLifecycleEvent } from '../plugins/server-plugin.js';
 import type { SchemaRegistry } from '../schema/schema-types.js';
 import {
+  cleanupDeletedStorageObjects,
   executeFilterDeleteInTransaction,
   executeWriteInTransaction,
   type FilterDeleteParams,
@@ -118,6 +119,8 @@ export async function executeBatchWrites(
 
     return stepResults;
   });
+
+  await cleanupDeletedStorageObjects(committedEvents, ctx.storageAdapter);
 
   if (committedEvents.length > 0) {
     for (const plugin of plugins) {

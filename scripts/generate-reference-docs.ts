@@ -204,6 +204,7 @@ const CONFIG_CATEGORY_ORDER: readonly ServerConfigCategory[] = [
   'API Limits & Signed Pagination',
   'Auth, JWT & Bootstrap',
   'Outbound Email',
+  'File Storage',
 ];
 
 const HTTP_METHOD_ORDER = ['get', 'post', 'patch', 'put', 'delete'] as const;
@@ -252,11 +253,55 @@ function createSampleSchemaRegistry(): SchemaRegistry {
     relations: new Map(),
   };
 
+  const fileIdCol: ColumnSchema = {
+    name: 'id',
+    dataType: 'uuid',
+    udtName: 'uuid',
+    jsonType: 'string',
+    isNullable: false,
+    hasDefault: true,
+    isPrimaryKey: true,
+    isEnum: false,
+    isLargeInteger: false,
+  };
+
+  const fileTitleCol: ColumnSchema = {
+    name: 'title',
+    dataType: 'text',
+    udtName: 'text',
+    jsonType: 'string',
+    isNullable: true,
+    hasDefault: false,
+    isPrimaryKey: false,
+    isEnum: false,
+    isLargeInteger: false,
+  };
+
+  const systemFilesTable: TableSchema = {
+    name: 'system_files',
+    schemaName: 'public',
+    routePath: '/system/files',
+    routeSlug: 'files',
+    isSystem: true,
+    isView: false,
+    isInternal: false,
+    primaryKey: ['id'],
+    columns: new Map([
+      ['id', fileIdCol],
+      ['title', fileTitleCol],
+    ]),
+    foreignKeys: [],
+    relations: new Map(),
+  };
+
   return {
     schemaName: 'public',
-    tables: new Map([['example_records', sampleTable]]),
+    tables: new Map([
+      ['example_records', sampleTable],
+      ['system_files', systemFilesTable],
+    ]),
     userRouteMap: new Map([['example_records', sampleTable]]),
-    systemRouteMap: new Map(),
+    systemRouteMap: new Map([['files', systemFilesTable]]),
     warnings: [],
     refreshedAt: '2026-01-01T00:00:00.000Z',
   };
@@ -456,7 +501,7 @@ export function buildReferenceMarkdown(): string {
     '| User table (single-column PK) | `PATCH` | `/:table/:id` | Partially update a record (and optional nested relations) in a single transaction. |',
     '| User table (single-column PK) | `DELETE` | `/:table/:id` | Delete a single record by primary key and return the permitted deleted projection. |',
     '| PostgreSQL view | `GET` | `/:view`, `/:view/:id` | Read-only collection and single-row queries (`POST`, `PATCH`, and `DELETE` return `403 READ_ONLY_VIEW`). |',
-    '| Exposed system table | `GET`, `POST`, `PATCH`, `DELETE` | `/system/:slug`, `/system/:slug/:id` | Same CRUD contract for exposed `system_*` tables (such as `/system/users`, `/system/roles`, `/system/permissions`, `/system/user_roles`) when `ENABLE_SYSTEM_TABLES=true`. Internal tables (`system_sessions`, `system_jobs`, `system_password_resets`, `system_relations`) are never exposed. |',
+    '| Exposed system table | `GET`, `POST`, `PATCH`, `DELETE` | `/system/:slug`, `/system/:slug/:id` | Same CRUD contract for exposed `system_*` tables (such as `/system/users`, `/system/roles`, `/system/policies`, `/system/user_roles`, `/system/files`) when `ENABLE_SYSTEM_TABLES=true` (`system_files` creates go through `POST /system/files/upload`). Internal tables (`system_sessions`, `system_jobs`, `system_password_resets`, `system_relations`) are never exposed. |',
     '',
     '### Collection Query Parameters (`GET /:table` & `GET /system/:slug`)',
     '',

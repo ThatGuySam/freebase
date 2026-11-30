@@ -9,6 +9,7 @@ import type {
   SchemaRegistry,
   TableSchema,
 } from '../schema/schema-types.js';
+import { IMMUTABLE_SYSTEM_FILE_COLUMNS } from '../write-engine/write-executor.js';
 
 export type OpenApiDocument = Record<string, unknown>;
 
@@ -62,6 +63,7 @@ const RESERVED_PLATFORM_PATHS: ReadonlySet<string> = new Set([
   '/system/password-reset',
   '/system/password-reset/request',
   '/system/password-reset/confirm',
+  '/system/files/upload',
 ]);
 
 function setSafeProperty(
@@ -187,6 +189,7 @@ export function generateOpenApiDocument(
     const baseName = allocateUniqueBaseName(toPascalCase(table.name), usedNames);
     const rowSchemaName = `${baseName}Row`;
     const writeSchemaName = `${baseName}WriteInput`;
+    const isSystemFiles = table.name === 'system_files';
 
     const readAllowedFields: ReadonlySet<string> | '*' = permissions
       ? (tablePerms?.read.allowedFields ?? EMPTY_FIELD_SET)
@@ -199,11 +202,12 @@ export function generateOpenApiDocument(
       buildTableRowSchema(table, canRead, readAllowedFields),
     );
 
-    if (canCreate || canUpdate) {
+    const needsWriteSchema = isSystemFiles ? canUpdate : canCreate || canUpdate;
+    if (needsWriteSchema) {
       const writeAllowedFields = resolveWriteAllowedFields(
         permissions,
         tablePerms,
-        canCreate,
+        isSystemFiles ? false : canCreate,
         canUpdate,
       );
       usedNames.add(writeSchemaName);
@@ -226,12 +230,20 @@ export function generateOpenApiDocument(
       writeSchemaName,
       {
         canRead,
-        canCreate,
+        canCreate: isSystemFiles ? false : canCreate,
         canDelete,
       },
     );
     if (Object.keys(collectionPathItem).length > 0) {
       setSafeProperty(paths, table.routePath, collectionPathItem);
+    }
+
+    if (isSystemFiles && canCreate) {
+      setSafeProperty(
+        paths,
+        '/system/files/upload',
+        buildSystemFilesUploadPathItem(rowSchemaName),
+      );
     }
 
     if (table.primaryKey.length === 1) {
@@ -251,6 +263,14 @@ export function generateOpenApiDocument(
           setSafeProperty(paths, singleRecordPath, singleRecordPathItem);
         }
       }
+    }
+
+    if (isSystemFiles && canRead) {
+      setSafeProperty(
+        paths,
+        '/system/files/{id}/content',
+        buildSystemFilesContentPathItem(),
+      );
     }
   }
 
@@ -353,6 +373,9 @@ function buildTableWriteInputSchema(
   const properties: Record<string, unknown> = {};
 
   for (const [colName, colSchema] of table.columns.entries()) {
+    if (table.name === 'system_files' && IMMUTABLE_SYSTEM_FILE_COLUMNS.has(colName)) {
+      continue;
+    }
     if (allowedFields !== '*' && !allowedFields.has(colName)) {
       continue;
     }
@@ -392,6 +415,8 @@ function buildTableWriteInputSchema(
     }
 
     const targetPerms = permissions?.tables.get(targetTable.name);
+    const isTargetSystemFiles = targetTable.name === 'system_files';
+    const targetCanCreate = !isTargetSystemFiles && targetPerms?.create.allowed === true;
 
     if (rel.kind === 'many-to-one') {
       if (allowedFields !== '*' && !allowedFields.has(rel.sourceColumn)) {
@@ -399,7 +424,7 @@ function buildTableWriteInputSchema(
       }
       if (
         permissions &&
-        targetPerms?.create.allowed !== true &&
+        !targetCanCreate &&
         targetPerms?.update.allowed !== true &&
         targetPerms?.read.allowed !== true
       ) {
@@ -415,12 +440,36 @@ function buildTableWriteInputSchema(
     if (rel.kind === 'one-to-many') {
       if (
         permissions &&
-        targetPerms?.create.allowed !== true &&
+        !targetCanCreate &&
         targetPerms?.update.allowed !== true &&
         targetPerms?.delete.allowed !== true
       ) {
         continue;
       }
+      const o2mActionProperties: Record<string, unknown> = {
+        ...(!isTargetSystemFiles
+          ? {
+              create: {
+                type: 'array',
+                items: { type: 'object', additionalProperties: true },
+              },
+            }
+          : {}),
+        update: {
+          type: 'array',
+          items: { type: 'object', additionalProperties: true },
+        },
+        delete: {
+          type: 'array',
+          items: {
+            oneOf: [
+              { type: 'string' },
+              { type: 'integer' },
+              { type: 'object', additionalProperties: true },
+            ],
+          },
+        },
+      };
       setSafeProperty(properties, relName, {
         oneOf: [
           {
@@ -429,26 +478,7 @@ function buildTableWriteInputSchema(
           },
           {
             type: 'object',
-            properties: {
-              create: {
-                type: 'array',
-                items: { type: 'object', additionalProperties: true },
-              },
-              update: {
-                type: 'array',
-                items: { type: 'object', additionalProperties: true },
-              },
-              delete: {
-                type: 'array',
-                items: {
-                  oneOf: [
-                    { type: 'string' },
-                    { type: 'integer' },
-                    { type: 'object', additionalProperties: true },
-                  ],
-                },
-              },
-            },
+            properties: o2mActionProperties,
             additionalProperties: false,
           },
         ],
@@ -473,7 +503,7 @@ function buildTableWriteInputSchema(
       const canMutateJunction =
         junctionPerms?.create.allowed === true || junctionPerms?.delete.allowed === true;
       const canAccessTarget =
-        targetPerms?.create.allowed === true ||
+        targetCanCreate ||
         targetPerms?.update.allowed === true ||
         targetPerms?.delete.allowed === true ||
         targetPerms?.read.allowed === true;
@@ -490,6 +520,33 @@ function buildTableWriteInputSchema(
       ],
     };
 
+    const m2mActionProperties: Record<string, unknown> = {
+      ...(!isTargetSystemFiles
+        ? {
+            create: {
+              type: 'array',
+              items: { type: 'object', additionalProperties: true },
+            },
+          }
+        : {}),
+      connect: {
+        type: 'array',
+        items: idOrObjectItem,
+      },
+      update: {
+        type: 'array',
+        items: { type: 'object', additionalProperties: true },
+      },
+      disconnect: {
+        type: 'array',
+        items: idOrObjectItem,
+      },
+      delete: {
+        type: 'array',
+        items: idOrObjectItem,
+      },
+    };
+
     setSafeProperty(properties, relName, {
       oneOf: [
         {
@@ -498,28 +555,7 @@ function buildTableWriteInputSchema(
         },
         {
           type: 'object',
-          properties: {
-            create: {
-              type: 'array',
-              items: { type: 'object', additionalProperties: true },
-            },
-            connect: {
-              type: 'array',
-              items: idOrObjectItem,
-            },
-            update: {
-              type: 'array',
-              items: { type: 'object', additionalProperties: true },
-            },
-            disconnect: {
-              type: 'array',
-              items: idOrObjectItem,
-            },
-            delete: {
-              type: 'array',
-              items: idOrObjectItem,
-            },
-          },
+          properties: m2mActionProperties,
           additionalProperties: false,
         },
       ],
@@ -1352,6 +1388,187 @@ function buildPlatformPaths(
   }
 
   return paths;
+}
+
+function buildSystemFilesUploadPathItem(rowSchemaName: string): Record<string, unknown> {
+  return {
+    post: {
+      tags: ['File Storage'],
+      summary: 'Upload a file (multipart/form-data or raw binary stream)',
+      parameters: [
+        {
+          name: 'filename',
+          in: 'query',
+          required: false,
+          description:
+            'Download filename for raw binary uploads (alternative to X-File-Name header)',
+          schema: { type: 'string' },
+        },
+        {
+          name: 'title',
+          in: 'query',
+          required: false,
+          description:
+            'Optional human-readable title for raw binary uploads (alternative to X-File-Title header)',
+          schema: { type: 'string' },
+        },
+        {
+          name: 'metadata',
+          in: 'query',
+          required: false,
+          description:
+            'Optional JSON-encoded metadata object for raw binary uploads (alternative to X-File-Metadata header)',
+          schema: { type: 'string' },
+        },
+        {
+          name: 'X-File-Name',
+          in: 'header',
+          required: false,
+          description: 'Original filename when uploading a raw binary request body',
+          schema: { type: 'string' },
+        },
+        {
+          name: 'X-File-Title',
+          in: 'header',
+          required: false,
+          description: 'Optional title when uploading a raw binary request body',
+          schema: { type: 'string' },
+        },
+        {
+          name: 'X-File-Metadata',
+          in: 'header',
+          required: false,
+          description:
+            'Optional JSON-encoded metadata object when uploading a raw binary request body',
+          schema: { type: 'string' },
+        },
+      ],
+      requestBody: {
+        required: true,
+        content: {
+          'multipart/form-data': {
+            schema: {
+              type: 'object',
+              required: ['file'],
+              properties: {
+                file: {
+                  type: 'string',
+                  format: 'binary',
+                  description: 'Binary file part to store',
+                },
+                title: {
+                  type: 'string',
+                  description: 'Optional human-readable file title',
+                },
+                metadata: {
+                  type: 'string',
+                  description: 'Optional JSON-encoded metadata object',
+                },
+              },
+              additionalProperties: false,
+            },
+          },
+          'application/octet-stream': {
+            schema: {
+              type: 'string',
+              format: 'binary',
+            },
+          },
+        },
+      },
+      responses: {
+        '201': {
+          description: 'Uploaded file metadata record',
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                required: ['data'],
+                properties: {
+                  data: { $ref: `#/components/schemas/${rowSchemaName}` },
+                },
+              },
+            },
+          },
+        },
+        '400': errorResponseRef(
+          'Missing file/filename, malformed multipart body, or file exceeds STORAGE_MAX_FILE_BYTES',
+        ),
+        '404': errorResponseRef('File storage disabled or upload access denied'),
+        '422': errorResponseRef(
+          'Uploaded file or metadata violates system_files policy checkFilter',
+        ),
+      },
+    },
+  };
+}
+
+function buildSystemFilesContentPathItem(): Record<string, unknown> {
+  return {
+    get: {
+      tags: ['File Storage'],
+      summary: 'Download or stream file bytes (supports ETag & Range)',
+      parameters: [
+        {
+          name: 'id',
+          in: 'path',
+          required: true,
+          description: 'UUID of the system_files record',
+          schema: { type: 'string', format: 'uuid' },
+        },
+        {
+          name: 'download',
+          in: 'query',
+          required: false,
+          description: 'Set to true to force Content-Disposition: attachment',
+          schema: { type: 'boolean' },
+        },
+        {
+          name: 'Range',
+          in: 'header',
+          required: false,
+          description: 'Optional HTTP byte range (e.g. bytes=0-1023)',
+          schema: { type: 'string' },
+        },
+        {
+          name: 'If-None-Match',
+          in: 'header',
+          required: false,
+          description: 'Optional ETag ("<checksum_sha256>") for 304 conditional requests',
+          schema: { type: 'string' },
+        },
+      ],
+      responses: {
+        '200': {
+          description: 'Full file byte stream',
+          content: {
+            'application/octet-stream': {
+              schema: {
+                type: 'string',
+                format: 'binary',
+              },
+            },
+          },
+        },
+        '206': {
+          description: 'Partial file byte stream matching Range header',
+          content: {
+            'application/octet-stream': {
+              schema: {
+                type: 'string',
+                format: 'binary',
+              },
+            },
+          },
+        },
+        '304': {
+          description: 'Not Modified (ETag matched If-None-Match)',
+        },
+        '404': errorResponseRef('File not found or read access denied'),
+        '416': errorResponseRef('Requested byte range is not satisfiable'),
+      },
+    },
+  };
 }
 
 function errorResponseRef(description: string): Record<string, unknown> {

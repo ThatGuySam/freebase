@@ -1552,13 +1552,18 @@ interface NormalizedFieldSpec {
   };
 }
 
+const REFERENCABLE_SYSTEM_TABLES: ReadonlySet<string> = new Set([
+  'system_users',
+  'system_files',
+]);
+
 function resolveForeignKeyOnDelete(
   rawOnDelete: unknown,
   targetTableName: string,
   isSourceColumnNullable: boolean,
   fieldLabel?: string,
 ): MutableForeignKeyOnDelete {
-  if (targetTableName === 'system_users') {
+  if (REFERENCABLE_SYSTEM_TABLES.has(targetTableName)) {
     if (rawOnDelete === undefined) {
       return isSourceColumnNullable ? 'set_null' : 'cascade';
     }
@@ -1566,7 +1571,7 @@ function resolveForeignKeyOnDelete(
     if (parsed === 'restrict') {
       throw new AppError(
         'BAD_REQUEST',
-        'Foreign keys referencing "system_users" cannot use onDelete: "restrict"; use "cascade" or "set_null"',
+        `Foreign keys referencing "${targetTableName}" cannot use onDelete: "restrict"; use "cascade" or "set_null"`,
         { targetTable: targetTableName, onDelete: parsed },
       );
     }
@@ -1745,11 +1750,11 @@ function resolveReferencableTargetTable(
 ): TableSchema {
   if (
     targetTableName.toLowerCase().startsWith(SYSTEM_PREFIX) &&
-    targetTableName !== 'system_users'
+    !REFERENCABLE_SYSTEM_TABLES.has(targetTableName)
   ) {
     throw new AppError(
       'RESERVED_TABLE',
-      `Cannot reference reserved system table "${targetTableName}"; only "system_users" may be referenced`,
+      `Cannot reference reserved system table "${targetTableName}"; only "system_users" and "system_files" may be referenced`,
       { table: targetTableName },
     );
   }

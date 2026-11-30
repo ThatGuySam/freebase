@@ -1220,6 +1220,120 @@ describe('generateScopedOpenApiDocument', () => {
       memberPaths['/system/schema/relationships/{table}/{constraintName}'],
     ).toBeUndefined();
   });
+
+  it('documents POST /system/files/upload and GET /system/files/{id}/content per system_files permissions while omitting direct POST /system/files', async () => {
+    const baseRegistry = createFixtureRegistry();
+    const systemFilesTable = createTable(
+      {
+        name: 'system_files',
+        routePath: '/system/files',
+        routeSlug: 'files',
+        isSystem: true,
+        primaryKey: ['id'],
+      },
+      [
+        createColumn({
+          name: 'id',
+          dataType: 'uuid',
+          udtName: 'uuid',
+          jsonType: 'string',
+          isPrimaryKey: true,
+          hasDefault: true,
+        }),
+        createColumn({ name: 'storage' }),
+        createColumn({ name: 'storage_key' }),
+        createColumn({ name: 'filename_download' }),
+        createColumn({ name: 'title', isNullable: true }),
+        createColumn({ name: 'mime_type' }),
+        createColumn({
+          name: 'size_bytes',
+          dataType: 'bigint',
+          udtName: 'int8',
+          jsonType: 'string',
+          isLargeInteger: true,
+        }),
+        createColumn({ name: 'checksum_sha256' }),
+        createColumn({
+          name: 'metadata',
+          dataType: 'jsonb',
+          udtName: 'jsonb',
+          jsonType: 'object',
+        }),
+      ],
+    );
+
+    const tables = new Map(baseRegistry.tables);
+    tables.set('system_files', systemFilesTable);
+    const systemRoutes = new Map(baseRegistry.systemRouteMap);
+    systemRoutes.set('files', systemFilesTable);
+    const registryWithFiles: SchemaRegistry = {
+      ...baseRegistry,
+      tables,
+      systemRouteMap: systemRoutes,
+    };
+
+    const uploaderGate = createAccessGate({
+      bootstrapOpenAccess: false,
+      policyProvider: {
+        getRulesForActor: (_actor, table, action) => {
+          if (table === 'system_files' && action === 'create') {
+            return [{ table: 'system_files', action: 'create', fields: ['title'] }];
+          }
+          return [];
+        },
+        canPerformSystemAction: (_actor, action) => action === 'openapi',
+      },
+    });
+
+    const uploaderDoc = await generateScopedOpenApiDocument(
+      registryWithFiles,
+      uploaderGate,
+      { userId: '00000000-0000-0000-0000-000000000010', isAdmin: false, roleIds: [] },
+    );
+    const uploaderPaths = uploaderDoc.paths as Record<string, Record<string, unknown>>;
+    expect(uploaderPaths['/system/files/upload']?.post).toBeDefined();
+    expect(uploaderPaths['/system/files/{id}/content']).toBeUndefined();
+    expect(uploaderPaths['/system/files']).toBeUndefined();
+
+    const readerUpdaterGate = createAccessGate({
+      bootstrapOpenAccess: false,
+      policyProvider: {
+        getRulesForActor: (_actor, table, action) => {
+          if (table === 'system_files' && (action === 'read' || action === 'update')) {
+            return [
+              {
+                table: 'system_files',
+                action,
+                fields: ['id', 'title', 'filename_download', 'storage_key'],
+              },
+            ];
+          }
+          return [];
+        },
+        canPerformSystemAction: (_actor, action) => action === 'openapi',
+      },
+    });
+
+    const readerDoc = await generateScopedOpenApiDocument(
+      registryWithFiles,
+      readerUpdaterGate,
+      { userId: '00000000-0000-0000-0000-000000000011', isAdmin: false, roleIds: [] },
+    );
+    const readerPaths = readerDoc.paths as Record<string, Record<string, unknown>>;
+    const readerSchemas = (
+      readerDoc.components as {
+        schemas: Record<string, { properties: Record<string, unknown> }>;
+      }
+    ).schemas;
+    expect(readerPaths['/system/files/upload']).toBeUndefined();
+    expect(readerPaths['/system/files/{id}/content']?.get).toBeDefined();
+    expect(readerPaths['/system/files']?.get).toBeDefined();
+    expect(readerPaths['/system/files']?.post).toBeUndefined();
+    expect(readerPaths['/system/files/{id}']?.patch).toBeDefined();
+    // Immutable storage_key is excluded from SystemFilesWriteInput
+    expect(readerSchemas.SystemFilesWriteInput?.properties.storage_key).toBeUndefined();
+    expect(readerSchemas.SystemFilesWriteInput?.properties.title).toBeDefined();
+  });
 });
 
 describe('Self-hosted Scalar API reference (GET /system/docs)', () => {

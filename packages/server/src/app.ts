@@ -31,6 +31,11 @@ import {
   type SchemaRegistry,
 } from './schema/index.js';
 import {
+  createFileService,
+  createStorageAdapter,
+  type StorageAdapter,
+} from './storage/index.js';
+import {
   bootstrapSystemTables,
   createAuthService,
   createDatabasePolicyProvider,
@@ -43,6 +48,7 @@ export async function createBaasServer(
   const config = loadServerConfig(options.env ?? process.env, options.config);
   const dbClient = options.dbClient ?? (await createDatabaseClient(config));
   const mailer = options.mailer ?? createMailer(config);
+  const storageAdapter = options.storageAdapter ?? createStorageAdapter(config);
   const plugins = options.plugins ?? [];
 
   const runtimePolymorphicRelations: PolymorphicRelationConfig[] = (
@@ -87,6 +93,17 @@ export async function createBaasServer(
     (config.enableSystemTables
       ? createAuthService({ dbClient, config, mailer })
       : undefined);
+
+  const fileService = config.enableSystemTables
+    ? createFileService({
+        dbClient,
+        accessGate,
+        config,
+        storageAdapter,
+        getSchemaRegistry: () => currentSchema,
+        plugins,
+      })
+    : undefined;
 
   let refreshInFlight: Promise<unknown> = Promise.resolve();
 
@@ -142,6 +159,7 @@ export async function createBaasServer(
     config,
     getSchemaRegistry: () => currentSchema,
     plugins,
+    storageAdapter,
   });
 
   app.use(
@@ -151,6 +169,8 @@ export async function createBaasServer(
       accessGate,
       config,
       authService,
+      fileService,
+      storageAdapter,
       getSchemaRegistry: () => currentSchema,
       getOpenApiDocument: (actor) =>
         generateScopedOpenApiDocument(currentSchema, accessGate, actor, {
@@ -172,6 +192,7 @@ export async function createBaasServer(
         config,
         getSchemaRegistry: () => currentSchema,
         plugins,
+        storageAdapter,
       },
       tableHandlers,
     ),
@@ -192,6 +213,7 @@ export async function createBaasServer(
     config,
     dbClient,
     mailer,
+    storageAdapter,
     authService,
     accessGate,
     getSchemaRegistry: () => currentSchema,
@@ -250,6 +272,7 @@ export interface CreateBaasServerOptions {
   config?: Partial<ServerConfig>;
   dbClient?: DatabaseClient;
   mailer?: Mailer;
+  storageAdapter?: StorageAdapter;
   authResolver?: AuthResolver;
   policyProvider?: PolicyProvider;
   authService?: AuthService;
@@ -266,6 +289,7 @@ export interface BaasServerInstance {
   config: ServerConfig;
   dbClient: DatabaseClient;
   mailer: Mailer;
+  storageAdapter: StorageAdapter;
   authService?: AuthService;
   accessGate: AccessGate;
   getSchemaRegistry: () => SchemaRegistry;

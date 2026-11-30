@@ -17,14 +17,6 @@
 
 # Future Milestones
 
-### File Storage
-
-> goal: Handle file uploads to S3-compatible storage (or local disk in dev) tracked in a `system_` table under standard policies.
-
-- [ ] Write file storage spec. Confirm feature behavior and system table schema. Propose in chat.
-- [ ] Build S3 / local-disk storage adapter and `system_files` metadata & upload/download endpoints
-      Definition of Done: Authenticated users can upload and fetch files governed by `system_files` policies against S3 or local disk.
-
 ### AI / MCP Server
 
 > goal: Let AI agents interact with the backend safely as `"ai"` users governed by the exact same roles and policies.
@@ -33,23 +25,12 @@
 - Create an "AI User"
 - Assign it roles & permissions
 - Get access token for your AI
-- Let it do MCP stuff
-
+- AI can do MCP stuff scoped as a User
+- no speculative features. just make all that happen.
 - [ ] Write AI tool selection & destructive-action safeguard spec
 - [ ] Build dedicated MCP server (`/system/mcp` and standalone package) authenticating with an AI user token
       Definition of Done: An MCP client can inspect schema and read/write permitted tables strictly within its AI user's policies.
       (NOTE: if this is straightforard, cool! if we are missing anything for this to be a1st class feature, then let me know.)
-
-### Admin UI & Docs Site
-
-> goal: Pick our frontend stack (React vs Svelte), build the Admin UI (data grid, visual schema editor, policy screens), and ship the public docs site from `docs/`.
-
-- [ ] Pick frontend framework (React vs Svelte) for Admin UI and docs site
-- [ ] Write Admin UI spec. Use AI Canvas / SDLC as Code to wireframe it.
-- [ ] Key features: - [ ] Login page - [ ] Tabular browsing - [ ] Settings panel
-- [ ] Build data grid, visual schema viewer/editor, content editing views, and policy assignment screens
-- [ ] Build public docs site rendering our Diataxis `docs/` Markdown + interactive OpenAPI reference
-      Definition of Done: Admins can browse/edit data in a grid, manage tables/fields/relationships visually, manage users/roles/policies in the browser, and browse the hosted docs site.
 
 ### Websockets / Realtime Subscriptions
 
@@ -69,6 +50,23 @@
 - [ ] Build the workflow runner and `system_jobs` Postgres queue with retries, delays, and crash recovery
 - [ ] Support data triggers, cron schedules, webhooks (`/system/hooks/<name>`), and steps executing under a chosen user's policies
       Definition of Done: Workflows trigger reliably after committed writes or webhooks, survive server restarts via `system_jobs`, and enforce user policies on every step.
+
+### Admin UI & Docs Site
+
+> goal: Pick our frontend stack (React vs Svelte), build the Admin UI (data grid, visual schema editor, policy screens), and ship the public docs site from `docs/`.
+
+- [ ] Pick frontend framework (React vs Svelte) for Admin UI and docs site
+- [ ] Write Admin UI spec. Use AI Canvas / SDLC as Code to wireframe it.
+- [ ] Key features:
+  - [ ] Login page
+  - [ ] Tabular date items browsing & managing
+  - [ ] Files
+  - [ ] Users
+  - [ ] Settings
+  - [ ] etc.
+- [ ] Build data grid, visual schema viewer/editor, content editing views, and policy assignment screens
+- [ ] Build public docs site rendering our Diataxis `docs/` Markdown + interactive OpenAPI reference
+      Definition of Done: Admins can browse/edit data in a grid, manage tables/fields/relationships visually, manage users/roles/policies in the browser, and browse the hosted docs site.
 
 ### Extended Access & Enterprise Auth
 

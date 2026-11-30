@@ -13,6 +13,7 @@ export const SYSTEM_TABLE_NAMES = [
   'system_sessions',
   'system_password_resets',
   'system_relations',
+  'system_files',
 ] as const;
 
 export type SystemTableName = (typeof SYSTEM_TABLE_NAMES)[number];
@@ -49,6 +50,21 @@ export interface SystemPolicyRow {
   description: string | null;
   rules: PolicyRuleDefinition[];
   created_at: string;
+}
+
+export interface SystemFileRow {
+  id: string;
+  storage: 'local' | 's3';
+  storage_key: string;
+  filename_download: string;
+  title: string | null;
+  mime_type: string;
+  size_bytes: string;
+  checksum_sha256: string;
+  uploaded_by: string | null;
+  metadata: Record<string, unknown>;
+  created_at: string;
+  updated_at: string;
 }
 
 export async function bootstrapSystemTables(
@@ -202,6 +218,28 @@ export async function bootstrapSystemTables(
     await sql`
       CREATE INDEX IF NOT EXISTS ${sql.id('idx_system_relations_source_table')}
       ON ${sql.id(schema, 'system_relations')} (source_table)
+    `.execute(trx);
+
+    await sql`
+      CREATE TABLE IF NOT EXISTS ${sql.id(schema, 'system_files')} (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        storage text NOT NULL CHECK (storage IN ('local', 's3')),
+        storage_key text NOT NULL UNIQUE,
+        filename_download text NOT NULL,
+        title text,
+        mime_type text NOT NULL,
+        size_bytes bigint NOT NULL CHECK (size_bytes >= 0),
+        checksum_sha256 text NOT NULL,
+        uploaded_by uuid REFERENCES ${sql.id(schema, 'system_users')}(id) ON DELETE SET NULL,
+        metadata jsonb NOT NULL DEFAULT '{}'::jsonb,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now()
+      )
+    `.execute(trx);
+
+    await sql`
+      CREATE INDEX IF NOT EXISTS ${sql.id('idx_system_files_uploaded_by')}
+      ON ${sql.id(schema, 'system_files')} (uploaded_by)
     `.execute(trx);
   });
 

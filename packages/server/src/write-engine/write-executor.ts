@@ -33,6 +33,7 @@ import type {
   SchemaRegistry,
   TableSchema,
 } from '../schema/schema-types.js';
+import type { StorageAdapter } from '../storage/storage-types.js';
 import { hashPassword } from '../system-access/password-hash.js';
 
 const DEFAULT_MAX_NESTING_DEPTH = 5;
@@ -53,12 +54,25 @@ const INT4_MAX = 2_147_483_647n;
 const INT8_MIN = -9_223_372_036_854_775_808n;
 const INT8_MAX = 9_223_372_036_854_775_807n;
 
+export const IMMUTABLE_SYSTEM_FILE_COLUMNS: ReadonlySet<string> = new Set([
+  'id',
+  'storage',
+  'storage_key',
+  'size_bytes',
+  'checksum_sha256',
+  'mime_type',
+  'uploaded_by',
+  'created_at',
+  'updated_at',
+]);
+
 export interface WriteContext {
   schemaRegistry: SchemaRegistry;
   accessGate: AccessGate;
   actor: RequestActor;
   compileFilter: FilterSqlCompiler;
   maxNestingDepth?: number;
+  storageAdapter?: StorageAdapter;
 }
 
 export type WriteOperationInput =
@@ -195,6 +209,12 @@ async function executeWriteStepCore(
 
   if (tableSchema.isView) {
     throw new AppError('READ_ONLY_VIEW', `View "${tableSchema.name}" is read-only`);
+  }
+
+  if (tableSchema.name === 'system_files' && op.action === 'create') {
+    throw new AppError('BAD_REQUEST', 'Use POST /system/files/upload to create files', {
+      table: 'system_files',
+    });
   }
 
   const tableIdent = sql.id(tableSchema.schemaName, tableSchema.name);
@@ -668,6 +688,8 @@ export async function executeSingleWrite(
     throw mapDatabaseError(err);
   }
 
+  await cleanupDeletedStorageObjects(result.events, ctx.storageAdapter);
+
   if (result.events.length > 0) {
     for (const plugin of plugins) {
       if (plugin.onAfterWrite) {
@@ -688,6 +710,179 @@ export async function executeSingleWrite(
   }
 
   return result.record;
+}
+
+export interface InsertUploadedSystemFileInput {
+  id: string;
+  storage: 'local' | 's3';
+  storageKey: string;
+  filenameDownload: string;
+  title: string | null;
+  hasTitle: boolean;
+  mimeType: string;
+  sizeBytes: number;
+  checksumSha256: string;
+  metadata: Record<string, unknown>;
+  hasMetadata: boolean;
+}
+
+export async function insertUploadedSystemFileInTransaction(
+  trx: Transaction<DynamicDatabase>,
+  input: InsertUploadedSystemFileInput,
+  ctx: WriteContext,
+): Promise<{ record: Record<string, unknown>; event: WriteLifecycleEvent }> {
+  const maxDepth = ctx.maxNestingDepth ?? DEFAULT_MAX_NESTING_DEPTH;
+  const tableSchema = ctx.schemaRegistry.tables.get('system_files');
+  if (!tableSchema || tableSchema.isInternal) {
+    throw new AppError('NOT_FOUND');
+  }
+
+  const createDecision = await ctx.accessGate.authorizeTableAction(
+    ctx.actor,
+    'system_files',
+    'create',
+    trx,
+  );
+  if (!createDecision.allowed) {
+    throw new AppError('NOT_FOUND');
+  }
+
+  const passedFields: string[] = [];
+  if (input.hasTitle) {
+    if (!isFieldAllowedInSet(createDecision.allowedFields, 'system_files', 'title')) {
+      throw new AppError(
+        'VALIDATION_ERROR',
+        'Field "title" is not writable on table "system_files"',
+        { table: 'system_files', field: 'title' },
+      );
+    }
+    passedFields.push('title');
+  }
+  if (input.hasMetadata) {
+    if (!isFieldAllowedInSet(createDecision.allowedFields, 'system_files', 'metadata')) {
+      throw new AppError(
+        'VALIDATION_ERROR',
+        'Field "metadata" is not writable on table "system_files"',
+        { table: 'system_files', field: 'metadata' },
+      );
+    }
+    passedFields.push('metadata');
+  }
+
+  const scopedFilters = resolveRuleScopedWriteFilters(
+    'create',
+    passedFields,
+    createDecision,
+    'system_files',
+    ctx.actor.isAdmin,
+  );
+
+  const tableIdent = sql.id(tableSchema.schemaName, tableSchema.name);
+  const metadataJson = JSON.stringify(input.metadata);
+  const insertResult = await sql<Record<string, unknown>>`
+    INSERT INTO ${tableIdent} (
+      id,
+      storage,
+      storage_key,
+      filename_download,
+      title,
+      mime_type,
+      size_bytes,
+      checksum_sha256,
+      uploaded_by,
+      metadata
+    )
+    VALUES (
+      ${input.id}::uuid,
+      ${input.storage},
+      ${input.storageKey},
+      ${input.filenameDownload},
+      ${input.title},
+      ${input.mimeType},
+      ${input.sizeBytes},
+      ${input.checksumSha256},
+      ${ctx.actor.userId},
+      ${metadataJson}::jsonb
+    )
+    RETURNING ctid::text AS ${sql.id(CTID_COLUMN_ALIAS)}, *
+  `.execute(trx);
+
+  const inserted = insertResult.rows[0];
+  if (!inserted) {
+    throw new AppError('INTERNAL_ERROR', 'Insert did not return a system_files row');
+  }
+
+  const { ctid, cleanedRow } = extractCtidAndCleanRow(inserted);
+
+  if (scopedFilters.checkFilter !== null) {
+    await verifyAfterSaveCheckFilter(
+      trx,
+      tableSchema,
+      ctid,
+      scopedFilters.checkFilter,
+      ctx,
+      maxDepth,
+    );
+  }
+
+  const sanitizedRow = normalizeReturnedRow(
+    cleanedRow,
+    getNonWriteOnlyColumns(tableSchema),
+  );
+  const projection = await projectSavedRowWithVisibility(
+    trx,
+    tableSchema,
+    cleanedRow,
+    ctid,
+    ctx,
+    maxDepth,
+  );
+
+  return {
+    record: projection.record,
+    event: {
+      table: 'system_files',
+      action: 'create',
+      record: sanitizedRow,
+      actor: ctx.actor,
+    },
+  };
+}
+
+export async function cleanupDeletedStorageObjects(
+  events: readonly WriteLifecycleEvent[],
+  storageAdapter?: StorageAdapter,
+): Promise<void> {
+  if (!storageAdapter || events.length === 0) {
+    return;
+  }
+
+  const storageKeys = new Set<string>();
+  for (const event of events) {
+    if (
+      event.action === 'delete' &&
+      event.table === 'system_files' &&
+      typeof event.record.storage_key === 'string' &&
+      event.record.storage_key.length > 0
+    ) {
+      storageKeys.add(event.record.storage_key);
+    }
+  }
+
+  for (const storageKey of storageKeys) {
+    try {
+      await storageAdapter.deleteObject(storageKey);
+    } catch (err) {
+      console.error(
+        JSON.stringify({
+          level: 'error',
+          event: 'storage.delete_cleanup_failed',
+          storageKey,
+          message: err instanceof Error ? err.message : 'Unknown storage cleanup error',
+        }),
+      );
+    }
+  }
 }
 
 /**
@@ -806,6 +1001,8 @@ export async function executeFilterDelete(
   } catch (err) {
     throw mapDatabaseError(err);
   }
+
+  await cleanupDeletedStorageObjects(outcome.events, ctx.storageAdapter);
 
   if (outcome.events.length > 0) {
     for (const plugin of plugins) {
@@ -1214,6 +1411,7 @@ async function validateAndPrepareWriteData(
   }
 
   const isSystemUsers = tableSchema.name === 'system_users';
+  const isSystemFiles = tableSchema.name === 'system_files';
   if (isSystemUsers) {
     const rawPassword = Object.prototype.hasOwnProperty.call(data, 'password')
       ? data.password
@@ -1303,6 +1501,41 @@ async function validateAndPrepareWriteData(
       }
     }
 
+    if (isSystemFiles && action === 'update') {
+      if (IMMUTABLE_SYSTEM_FILE_COLUMNS.has(key)) {
+        throw new AppError(
+          'VALIDATION_ERROR',
+          `Column "${key}" on table "system_files" is immutable and cannot be modified`,
+          { table: 'system_files', field: key },
+        );
+      }
+      if (key === 'filename_download') {
+        if (
+          typeof rawValue !== 'string' ||
+          rawValue.trim().length === 0 ||
+          rawValue.length > 255 ||
+          rawValue.trim() === '.' ||
+          rawValue.trim() === '..' ||
+          rawValue.includes('/') ||
+          rawValue.includes('\\') ||
+          containsControlCharacter(rawValue)
+        ) {
+          throw new AppError(
+            'VALIDATION_ERROR',
+            'filename_download must be a valid basename (1-255 characters) without path separators or control characters',
+            { table: 'system_files', field: 'filename_download' },
+          );
+        }
+      }
+      if (key === 'metadata' && !isPlainObject(rawValue)) {
+        throw new AppError(
+          'VALIDATION_ERROR',
+          'metadata on table "system_files" must be a JSON object',
+          { table: 'system_files', field: 'metadata' },
+        );
+      }
+    }
+
     setSafeProperty(
       preparedData,
       key,
@@ -1330,7 +1563,7 @@ async function validateAndPrepareWriteData(
   }
 
   if (
-    isSystemUsers &&
+    (isSystemUsers || isSystemFiles) &&
     action === 'update' &&
     (Object.keys(preparedData).length > 0 || !allowEmptyScalarUpdate) &&
     !Object.prototype.hasOwnProperty.call(preparedData, 'updated_at')
@@ -3750,4 +3983,14 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   }
   const proto: unknown = Object.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;
+}
+
+function containsControlCharacter(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
 }

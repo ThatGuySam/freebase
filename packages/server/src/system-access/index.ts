@@ -2,6 +2,7 @@ export {
   bootstrapSystemTables,
   SYSTEM_TABLE_NAMES,
   type PolicyRuleDefinition,
+  type SystemFileRow,
   type SystemPolicyRow,
   type SystemRoleRow,
   type SystemTableName,

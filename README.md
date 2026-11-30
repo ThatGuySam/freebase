@@ -13,6 +13,7 @@ No setup on your database. No code generation. Permissions and settings live as 
 - **Page any table size:** Offset paging for small lists, or signed bookmarks for fast, tamper-proof deep pages.
 - **Save multi-step work safely:** Nested relation payloads and batch creates, updates, and deletes run all-or-nothing, passing new IDs forward between steps.
 - **Lock down rows and fields:** Allow-only rules per table, action, row, and field — stored in Postgres and checked live on every request.
+- **Upload and stream files:** Multipart and raw binary uploads to local disk or S3/R2/MinIO tracked in `system_files` under standard policies, with `ETag` caching, byte-range streaming, and automatic delete cleanup.
 - **Sign users in:** Email and password login, short access tokens, revocable refresh sessions, and password reset emails.
 - **Stay synced with schema changes:** Live interactive API explorer (`/system/docs`), permission-filtered OpenAPI docs, and zero-restart schema reloads when your tables change.
 
@@ -45,6 +46,7 @@ Client / Admin / AI → HTTP → Sign-in Check → Access Check → Query or Wri
 │   ├── reading-data.md        # Fields, joins, filters, bookmarks, and summaries
 │   ├── writing-data.md        # CRUD, transactional nested writes, and batches
 │   ├── auth-and-permissions.md # Users, sessions, roles, policies, and masking
+│   ├── file-storage.md        # Local & S3 file uploads, streaming, and file policies
 │   ├── deploying.md           # Docker, secrets, SSL, poolers, CORS, and email
 │   ├── reference.md           # Complete API, operator, env var, and error reference
 │   ├── CHANGELOG.md           # Release history
@@ -121,6 +123,8 @@ curl http://localhost:3000/system/health
 | `POST /system/refresh`          | Swap a refresh token for a fresh token pair                             |
 | `POST /system/logout`           | End a session right away                                                |
 | `POST /system/password-reset/*` | Send a reset email (`/request`) or set a new password (`/confirm`)      |
+| `POST /system/files/upload`     | Upload a file (`multipart/form-data` or binary stream) to disk or S3    |
+| `GET /system/files/:id/content` | Download or stream file bytes (`ETag`, `Range`, XSS-safe headers)       |
 | `GET /system/docs`              | Browse interactive API docs in the browser                              |
 | `GET /system/openapi.json`      | Fetch live OpenAPI 3.1 docs scoped to what the caller is allowed to see |
 | `GET /system/schema`            | Inspect live tables, fields, indexes, and relationships (admin-only)    |
@@ -155,6 +159,7 @@ docker run --rm -p 3000:3000 \
 - **Filter, join, page, and summarize data:** [`docs/reading-data.md`](docs/reading-data.md)
 - **Save nested records, batches, and filtered deletes:** [`docs/writing-data.md`](docs/writing-data.md)
 - **Configure sign-in, roles, and row/field rules:** [`docs/auth-and-permissions.md`](docs/auth-and-permissions.md)
+- **Upload and stream files on local disk or S3:** [`docs/file-storage.md`](docs/file-storage.md)
 - **Deploy with Docker, SSL, and poolers:** [`docs/deploying.md`](docs/deploying.md)
 - **Look up every route, operator, env var, and error code:** [`docs/reference.md`](docs/reference.md)
 - **Check what's next to ship:** [`TODO.md`](TODO.md)

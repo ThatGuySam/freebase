@@ -15,5 +15,6 @@ export * from './schema-manager/index.js';
 export * from './query-engine/index.js';
 export * from './write-engine/index.js';
 export * from './openapi/index.js';
+export * from './storage/index.js';
 export * from './system-access/index.js';
 export * from './email/index.js';

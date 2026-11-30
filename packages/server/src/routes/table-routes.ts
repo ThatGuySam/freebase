@@ -12,6 +12,7 @@ import {
   executeListQuery,
 } from '../query-engine/index.js';
 import type { SchemaRegistry, TableSchema } from '../schema/schema-types.js';
+import type { StorageAdapter } from '../storage/storage-types.js';
 import { executeFilterDelete, executeSingleWrite } from '../write-engine/index.js';
 
 export function createDynamicTableHandlers(deps: TableRouteDependencies): TableHandlers {
@@ -147,6 +148,7 @@ export function createDynamicTableHandlers(deps: TableRouteDependencies): TableH
         actor: req.actor,
         compileFilter: compileFilterToSql,
         maxNestingDepth: deps.config.maxNestingDepth,
+        storageAdapter: deps.storageAdapter,
       };
       const record = await executeSingleWrite(
         deps.dbClient,
@@ -174,6 +176,7 @@ export function createDynamicTableHandlers(deps: TableRouteDependencies): TableH
         actor: req.actor,
         compileFilter: compileFilterToSql,
         maxNestingDepth: deps.config.maxNestingDepth,
+        storageAdapter: deps.storageAdapter,
       };
       const record = await executeSingleWrite(
         deps.dbClient,
@@ -202,6 +205,7 @@ export function createDynamicTableHandlers(deps: TableRouteDependencies): TableH
         actor: req.actor,
         compileFilter: compileFilterToSql,
         maxNestingDepth: deps.config.maxNestingDepth,
+        storageAdapter: deps.storageAdapter,
       };
       const record = await executeSingleWrite(
         deps.dbClient,
@@ -239,6 +243,7 @@ export function createDynamicTableHandlers(deps: TableRouteDependencies): TableH
         actor: req.actor,
         compileFilter: compileFilterToSql,
         maxNestingDepth: deps.config.maxNestingDepth,
+        storageAdapter: deps.storageAdapter,
       };
       const outcome = await executeFilterDelete(
         deps.dbClient,
@@ -383,6 +388,7 @@ export interface TableRouteDependencies {
   config: ServerConfig;
   getSchemaRegistry: () => SchemaRegistry;
   plugins: ServerPlugin[];
+  storageAdapter?: StorageAdapter;
 }
 
 export interface TableHandlers {

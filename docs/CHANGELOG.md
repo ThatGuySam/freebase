@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-11-30
+
+### File Storage
+
+- **Files tracked as real rows (`system_files`):** Upload files to local disk (in dev) or any S3-compatible bucket (AWS S3, R2, MinIO, Tigris) while tracking every file's name, title, type, byte size, checksum, uploader, and custom JSON metadata in Postgres.
+- **Same permission rules as the rest of your data:** Private files return `404` to unauthorized callers, public files work through the `"public"` role, per-role file size or file type rules roll back cleanly without leaving stray files behind, and user tables can link straight to `system_files` (like `avatar_id`).
+- **Safe streaming & automatic cleanup:** Configurable upload ceiling (`STORAGE_MAX_FILE_BYTES`), byte-range streaming (`206`) and `ETag` caching (`304`), script-blocking download headers on HTML/SVG uploads, automatic disk/S3 cleanup when file rows are deleted, and **179 passing tests**.
+
 ## 2026-11-29
 
 ### Conversational Documentation & Live API Reference

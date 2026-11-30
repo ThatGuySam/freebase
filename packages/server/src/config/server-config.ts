@@ -8,6 +8,7 @@ const DISALLOWED_PRODUCTION_SECRETS = new Set([
 ]);
 
 const DISALLOWED_PRODUCTION_ADMIN_PASSWORDS = new Set(['change-me-admin-password']);
+const DEFAULT_STORAGE_MAX_FILE_BYTES = 52_428_800;
 
 export function loadServerConfig(
   env: NodeJS.ProcessEnv = process.env,
@@ -23,6 +24,52 @@ export function loadServerConfig(
   const rawCursorSecret = overrides.cursorSecret ?? env.CURSOR_SECRET;
   const rawJwtSecret = overrides.jwtSecret ?? env.JWT_SECRET;
   const rawAdminPassword = overrides.adminPassword ?? env.ADMIN_PASSWORD;
+
+  const storageDriver = overrides.storageDriver ?? parseStorageDriver(env.STORAGE_DRIVER);
+  const storageLocalDir =
+    overrides.storageLocalDir ?? nonEmptyString(env.STORAGE_LOCAL_DIR) ?? './storage';
+  const storageMaxFileBytes = parseStorageMaxFileBytes(
+    overrides.storageMaxFileBytes,
+    env.STORAGE_MAX_FILE_BYTES,
+    DEFAULT_STORAGE_MAX_FILE_BYTES,
+  );
+  const s3Bucket = overrides.s3Bucket ?? nonEmptyString(env.S3_BUCKET);
+  const s3Region = overrides.s3Region ?? nonEmptyString(env.S3_REGION) ?? 'us-east-1';
+  const s3Endpoint = overrides.s3Endpoint ?? nonEmptyString(env.S3_ENDPOINT);
+  const s3AccessKeyId = overrides.s3AccessKeyId ?? nonEmptyString(env.S3_ACCESS_KEY_ID);
+  const s3SecretAccessKey =
+    overrides.s3SecretAccessKey ?? nonEmptyRawString(env.S3_SECRET_ACCESS_KEY);
+  const s3ForcePathStyle =
+    overrides.s3ForcePathStyle ?? parseBoolean(env.S3_FORCE_PATH_STYLE, false);
+
+  if (s3Endpoint !== undefined) {
+    let parsedEndpoint: URL;
+    try {
+      parsedEndpoint = new URL(s3Endpoint);
+    } catch {
+      throw new Error('S3_ENDPOINT must be a valid http:// or https:// URL');
+    }
+    if (parsedEndpoint.protocol !== 'http:' && parsedEndpoint.protocol !== 'https:') {
+      throw new Error('S3_ENDPOINT must use http:// or https:// protocol');
+    }
+    if (parsedEndpoint.username.length > 0 || parsedEndpoint.password.length > 0) {
+      throw new Error(
+        'S3_ENDPOINT must not embed credentials; set S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY instead',
+      );
+    }
+  }
+
+  if (storageDriver === 's3') {
+    if (!s3Bucket || s3Bucket.trim().length === 0) {
+      throw new Error('S3_BUCKET is required when STORAGE_DRIVER is "s3"');
+    }
+    if (!s3AccessKeyId || s3AccessKeyId.trim().length === 0) {
+      throw new Error('S3_ACCESS_KEY_ID is required when STORAGE_DRIVER is "s3"');
+    }
+    if (!s3SecretAccessKey || s3SecretAccessKey.length === 0) {
+      throw new Error('S3_SECRET_ACCESS_KEY is required when STORAGE_DRIVER is "s3"');
+    }
+  }
 
   if (env.NODE_ENV === 'production') {
     if (
@@ -99,6 +146,15 @@ export function loadServerConfig(
       overrides.passwordResetUrlBase ??
       env.PASSWORD_RESET_URL_BASE ??
       'http://localhost:3000/reset-password',
+    storageDriver,
+    storageLocalDir,
+    storageMaxFileBytes,
+    s3Bucket,
+    s3Region,
+    s3Endpoint,
+    s3AccessKeyId,
+    s3SecretAccessKey,
+    s3ForcePathStyle,
     defaultPageLimit:
       overrides.defaultPageLimit ?? parsePositiveInt(env.DEFAULT_PAGE_LIMIT, 100),
     maxPageLimit: overrides.maxPageLimit ?? parsePositiveInt(env.MAX_PAGE_LIMIT, 1000),
@@ -118,6 +174,64 @@ function parseEmailTransport(raw: string | undefined): 'smtp' | 'webhook' | 'log
     return raw;
   }
   return 'log';
+}
+
+function parseStorageDriver(raw: string | undefined): 'local' | 's3' {
+  if (raw === undefined || raw.trim() === '') {
+    return 'local';
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === 'local' || normalized === 's3') {
+    return normalized;
+  }
+  throw new Error('STORAGE_DRIVER must be "local" or "s3"');
+}
+
+function parseStorageMaxFileBytes(
+  overrideValue: number | undefined,
+  rawEnv: string | undefined,
+  fallback: number,
+): number {
+  if (overrideValue !== undefined) {
+    if (
+      !Number.isFinite(overrideValue) ||
+      !Number.isSafeInteger(overrideValue) ||
+      overrideValue < 0
+    ) {
+      throw new Error('STORAGE_MAX_FILE_BYTES must be a non-negative integer');
+    }
+    return overrideValue;
+  }
+
+  if (rawEnv === undefined || rawEnv.trim() === '') {
+    return fallback;
+  }
+
+  const trimmed = rawEnv.trim();
+  if (!/^-?\d+$/.test(trimmed)) {
+    throw new Error('STORAGE_MAX_FILE_BYTES must be a non-negative integer');
+  }
+
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isFinite(parsed) || !Number.isSafeInteger(parsed) || parsed < 0) {
+    throw new Error('STORAGE_MAX_FILE_BYTES must be a non-negative integer');
+  }
+  return parsed;
+}
+
+function nonEmptyString(raw: string | undefined): string | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function nonEmptyRawString(raw: string | undefined): string | undefined {
+  if (raw === undefined || raw.length === 0) {
+    return undefined;
+  }
+  return raw;
 }
 
 function parsePositiveInt(raw: string | undefined, fallback: number): number {
@@ -194,6 +308,15 @@ export interface ServerConfig {
   smtpPass?: string;
   emailWebhookUrl?: string;
   passwordResetUrlBase: string;
+  storageDriver: 'local' | 's3';
+  storageLocalDir: string;
+  storageMaxFileBytes: number;
+  s3Bucket?: string;
+  s3Region: string;
+  s3Endpoint?: string;
+  s3AccessKeyId?: string;
+  s3SecretAccessKey?: string;
+  s3ForcePathStyle: boolean;
   defaultPageLimit: number;
   maxPageLimit: number;
   maxNestingDepth: number;
@@ -208,7 +331,8 @@ export type ServerConfigCategory =
   | 'PostgreSQL Connection'
   | 'API Limits & Signed Pagination'
   | 'Auth, JWT & Bootstrap'
-  | 'Outbound Email';
+  | 'Outbound Email'
+  | 'File Storage';
 
 export interface ServerConfigSpec<K extends keyof ServerConfig = keyof ServerConfig> {
   readonly envVar: string;
@@ -512,6 +636,87 @@ const SERVER_CONFIG_SPEC_MAP: {
     productionRequirement: 'Required when EMAIL_TRANSPORT=webhook',
     description:
       'HTTP(S) endpoint receiving JSON email payloads when `EMAIL_TRANSPORT=webhook`.',
+  },
+  storageDriver: {
+    envVar: 'STORAGE_DRIVER',
+    configKey: 'storageDriver',
+    category: 'File Storage',
+    defaultValue: 'local',
+    productionRequirement:
+      'Optional (`s3` recommended for multi-node or ephemeral hosts)',
+    description:
+      'Object storage backend used for `system_files` uploads and downloads (`local` or `s3`).',
+  },
+  storageLocalDir: {
+    envVar: 'STORAGE_LOCAL_DIR',
+    configKey: 'storageLocalDir',
+    category: 'File Storage',
+    defaultValue: './storage',
+    productionRequirement: 'Optional',
+    description:
+      'Filesystem directory storing uploaded objects when `STORAGE_DRIVER=local`.',
+  },
+  storageMaxFileBytes: {
+    envVar: 'STORAGE_MAX_FILE_BYTES',
+    configKey: 'storageMaxFileBytes',
+    category: 'File Storage',
+    defaultValue: '52428800',
+    productionRequirement: 'Optional',
+    description:
+      'Maximum upload size in bytes enforced while streaming (`52428800` = 50 MB; `0` means unlimited).',
+  },
+  s3Bucket: {
+    envVar: 'S3_BUCKET',
+    configKey: 's3Bucket',
+    category: 'File Storage',
+    defaultValue: 'Unset',
+    productionRequirement: 'Required when STORAGE_DRIVER=s3',
+    description: 'Target S3 (or S3-compatible) bucket name when `STORAGE_DRIVER=s3`.',
+  },
+  s3Region: {
+    envVar: 'S3_REGION',
+    configKey: 's3Region',
+    category: 'File Storage',
+    defaultValue: 'us-east-1',
+    productionRequirement: 'Optional',
+    description:
+      'AWS Signature V4 region (such as `us-east-1` or `auto` for Cloudflare R2) when `STORAGE_DRIVER=s3`.',
+  },
+  s3Endpoint: {
+    envVar: 'S3_ENDPOINT',
+    configKey: 's3Endpoint',
+    category: 'File Storage',
+    defaultValue: 'Unset',
+    productionRequirement: 'Optional',
+    description:
+      'Custom S3-compatible endpoint URL for Cloudflare R2, MinIO, Tigris, or Supabase Storage.',
+  },
+  s3AccessKeyId: {
+    envVar: 'S3_ACCESS_KEY_ID',
+    configKey: 's3AccessKeyId',
+    category: 'File Storage',
+    defaultValue: 'Unset',
+    productionRequirement: 'Required when STORAGE_DRIVER=s3',
+    description:
+      'AWS Signature V4 access key ID used to sign S3 `PUT`, `GET`, and `DELETE` requests.',
+  },
+  s3SecretAccessKey: {
+    envVar: 'S3_SECRET_ACCESS_KEY',
+    configKey: 's3SecretAccessKey',
+    category: 'File Storage',
+    defaultValue: 'Unset',
+    productionRequirement: 'Required when STORAGE_DRIVER=s3',
+    description:
+      'AWS Signature V4 secret access key used to sign S3 `PUT`, `GET`, and `DELETE` requests.',
+  },
+  s3ForcePathStyle: {
+    envVar: 'S3_FORCE_PATH_STYLE',
+    configKey: 's3ForcePathStyle',
+    category: 'File Storage',
+    defaultValue: 'false',
+    productionRequirement: 'Optional',
+    description:
+      'Forces `<endpoint>/<bucket>/<key>` path-style addressing instead of virtual-hosted bucket subdomains.',
   },
 };
 

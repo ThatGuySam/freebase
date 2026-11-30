@@ -89,20 +89,21 @@ Per-request SQL timeouts (`QUERY_TIMEOUT_MS`) stay scoped inside transactions ra
 - **Internal `system_*` tables have no HTTP route:** `system_sessions`, `system_password_resets`, and `system_relations` stay completely off the wire
 - **User routes block `system_*` names:** Attempting to write or create `system_*` at root returns `403 RESERVED_TABLE`
 
-| Resource or Action        | HTTP Route                                                                                 |
-| ------------------------- | ------------------------------------------------------------------------------------------ |
-| User table (`posts`)      | `GET`, `POST`, `DELETE /posts` · `GET`, `PATCH`, `DELETE /posts/:id`                       |
-| Users (`system_users`)    | `/system/users`, `/system/users/:id`                                                       |
-| Roles (`system_roles`)    | `/system/roles`, `/system/roles/:id`                                                       |
-| Policies & grants         | `/system/policies`, `/system/role_policies`, `/system/user_roles`, `/system/user_policies` |
-| Interactive API explorer  | `GET /system/docs`                                                                         |
-| Live caller OpenAPI 3.1   | `GET /system/openapi.json`                                                                 |
-| Health check              | `GET /system/health`                                                                       |
-| Schema inspect & builder  | `GET /system/schema`, `/system/schema/tables/*`, `/system/schema/relationships/*`          |
-| Live schema reload        | `POST /system/schema/refresh`                                                              |
-| Multi-step batch writes   | `POST /system/batch`                                                                       |
-| Sign-in & session refresh | `POST /system/login`, `POST /system/refresh`, `POST /system/logout`                        |
-| Password reset            | `POST /system/password-reset/request`, `POST /system/password-reset/confirm`               |
+| Resource or Action        | HTTP Route                                                                                         |
+| ------------------------- | -------------------------------------------------------------------------------------------------- |
+| User table (`posts`)      | `GET`, `POST`, `DELETE /posts` · `GET`, `PATCH`, `DELETE /posts/:id`                               |
+| Users (`system_users`)    | `/system/users`, `/system/users/:id`                                                               |
+| Roles (`system_roles`)    | `/system/roles`, `/system/roles/:id`                                                               |
+| Policies & grants         | `/system/policies`, `/system/role_policies`, `/system/user_roles`, `/system/user_policies`         |
+| Files (`system_files`)    | `POST /system/files/upload`, `GET /system/files/:id/content`, `/system/files`, `/system/files/:id` |
+| Interactive API explorer  | `GET /system/docs`                                                                                 |
+| Live caller OpenAPI 3.1   | `GET /system/openapi.json`                                                                         |
+| Health check              | `GET /system/health`                                                                               |
+| Schema inspect & builder  | `GET /system/schema`, `/system/schema/tables/*`, `/system/schema/relationships/*`                  |
+| Live schema reload        | `POST /system/schema/refresh`                                                                      |
+| Multi-step batch writes   | `POST /system/batch`                                                                               |
+| Sign-in & session refresh | `POST /system/login`, `POST /system/refresh`, `POST /system/logout`                                |
+| Password reset            | `POST /system/password-reset/request`, `POST /system/password-reset/confirm`                       |
 
 ---
 
@@ -110,18 +111,18 @@ Per-request SQL timeouts (`QUERY_TIMEOUT_MS`) stay scoped inside transactions ra
 
 ### Built and Verified Today (V1)
 
-Tested across Postgres 14, 16, and 17 with 158+ automated unit and real-Postgres integration tests:
+Tested across Postgres 14, 16, and 17 with 179 automated unit and real-Postgres integration tests:
 
 - **Database & schema discovery:** Live table/view/key/enum/link introspection, missing FK index warnings, SSL + custom CA support, boot retries, pooler-safe timeouts, and zero-restart `POST /system/schema/refresh`.
 - **Schema Builder API (`/system/schema/*`):** Admin-only HTTP creation, renaming, editing, and deletion of tables, fields, and `many-to-one`, `many-to-many`, and `many-to-any` relationships — with automatic FK indexes and row-count delete brakes.
 - **Instant REST API:** Full CRUD, filter-based deletes (including two-key join tables), single-query nested & polymorphic reads, full-word camelCase filtering, multi-column sorting, signed `after` bookmarks, grouped math summaries, transactional nested writes with exact error paths, and `$ref` batch writes.
 - **Auth, permissions & deploy:** `system_*` users (`human` and `ai`), roles, and allow-only policies with per-rule column masking and after-save `checkFilter` rollback; first-boot admin; email + password login, rotating refresh sessions, and password reset emails (`smtp`, `webhook`, `log`); caller-scoped OpenAPI + `/system/docs`; production Alpine `Dockerfile`.
+- **File storage (`/system/files`):** Streaming `multipart/form-data` and binary uploads to local disk or zero-SDK SigV4 S3/R2/MinIO buckets, `system_files` policy governance + `checkFilter` orphan-free rollback, `ETag` + `Range` (`206`) downloads with XSS-safe headers, user-table FK links, and automatic storage cleanup on delete.
 
 ### Planned Next ([`TODO.md`](../TODO.md))
 
 These plug into the existing access gate and post-write hooks without changing how tables or policies work:
 
-- **File Storage:** S3 and local-disk uploads tracked in `system_files` under standard policies.
 - **AI / MCP Server:** Dedicated MCP endpoint authenticating as `"ai"` users under standard roles and policies.
 - **Admin UI & Docs Site:** Spreadsheet data grid, visual schema editor, and browser policy management.
 - **Realtime Subscriptions:** WebSockets / SSE streaming live row changes filtered by each subscriber's read policies.
@@ -134,4 +135,5 @@ These plug into the existing access gate and post-write hooks without changing h
 - **Query, filter, and page records:** [`reading-data.md`](reading-data.md)
 - **Save nested and batched data:** [`writing-data.md`](writing-data.md)
 - **Configure roles and row rules:** [`auth-and-permissions.md`](auth-and-permissions.md)
+- **Upload and stream files:** [`file-storage.md`](file-storage.md)
 - **Check full env vars, operators, and error codes:** [`reference.md`](reference.md) or `GET /system/docs`

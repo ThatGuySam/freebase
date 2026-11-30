@@ -123,3 +123,11 @@
 - [x] Support many-to-any relations with per-table permissions and guards against malformed IDs
 - [x] Convert nested write payloads into transactional batches and report nested error paths (`posts.author`)
       Definition of Done: Many-to-any reads and nested create/read/update/delete payloads pass integration tests on real Postgres.
+
+### File Storage (Completed 2026-11-30)
+
+> goal: Handle file uploads to S3-compatible storage (or local disk in dev) tracked in a `system_` table under standard policies.
+
+- [x] Confirm feature behavior & `system_files` schema and write guide (`docs/file-storage.md`)
+- [x] Build S3 / local-disk storage adapter and `system_files` metadata & upload/download endpoints
+      Definition of Done: Authenticated users can upload and fetch files governed by `system_files` policies against S3 or local disk.

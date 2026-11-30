@@ -23,6 +23,7 @@ import type {
   SchemaRegistry,
   TableSchema,
 } from '../schema/schema-types.js';
+import type { FileService, StorageAdapter } from '../storage/index.js';
 import type { AuthService } from '../system-access/index.js';
 import { executeBatchWrites, type BatchWriteRequest } from '../write-engine/index.js';
 import type { TableHandlers } from './table-routes.js';
@@ -216,6 +217,7 @@ export function createSystemRouter(deps: SystemRouteDependencies): Router {
       actor: req.actor,
       compileFilter: compileFilterToSql,
       maxNestingDepth: deps.config.maxNestingDepth,
+      storageAdapter: deps.storageAdapter,
     };
     const results = await executeBatchWrites(
       deps.dbClient,
@@ -292,6 +294,23 @@ export function createSystemRouter(deps: SystemRouteDependencies): Router {
       body.new_password,
     );
     res.status(200).json({ data: result });
+  });
+
+  router.post('/files/upload', async (req, res) => {
+    if (!deps.config.enableSystemTables || !deps.fileService) {
+      if (!req.readableEnded) {
+        res.setHeader('Connection', 'close');
+      }
+      throw new AppError('NOT_FOUND');
+    }
+    await deps.fileService.handleUpload(req, res);
+  });
+
+  router.get('/files/:id/content', async (req, res) => {
+    if (!deps.config.enableSystemTables || !deps.fileService) {
+      throw new AppError('NOT_FOUND');
+    }
+    await deps.fileService.handleDownloadContent(req, res, req.params.id);
   });
 
   const resolveSystemTable = (slug: string): TableSchema => {
@@ -411,6 +430,8 @@ export interface SystemRouteDependencies {
   accessGate: AccessGate;
   config: ServerConfig;
   authService?: AuthService;
+  fileService?: FileService;
+  storageAdapter?: StorageAdapter;
   getSchemaRegistry: () => SchemaRegistry;
   getOpenApiDocument: (
     actor: RequestActor,

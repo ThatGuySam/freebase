@@ -29,7 +29,11 @@ ENV NODE_ENV=production
 ENV PORT=3000
 
 COPY --from=builder --chown=node:node /prod/server ./
-COPY --from=builder /app/LICENSE ./LICENSE
+COPY --from=builder --chown=node:node /app/LICENSE ./LICENSE
+
+RUN mkdir -p /app/storage \
+  && chown node:node /app /app/storage \
+  && chmod 0750 /app/storage
 
 USER node
 
