@@ -42,6 +42,27 @@ export function loadServerConfig(
   const s3ForcePathStyle =
     overrides.s3ForcePathStyle ?? parseBoolean(env.S3_FORCE_PATH_STYLE, false);
 
+  const rawBaasPublicUrl =
+    overrides.baasPublicUrl !== undefined
+      ? nonEmptyString(overrides.baasPublicUrl)
+      : nonEmptyString(env.BAAS_PUBLIC_URL);
+  let baasPublicUrl: string | undefined;
+  if (rawBaasPublicUrl !== undefined) {
+    let parsedPublicUrl: URL;
+    try {
+      parsedPublicUrl = new URL(rawBaasPublicUrl);
+    } catch {
+      throw new Error('BAAS_PUBLIC_URL must be a valid http:// or https:// URL');
+    }
+    if (parsedPublicUrl.protocol !== 'http:' && parsedPublicUrl.protocol !== 'https:') {
+      throw new Error('BAAS_PUBLIC_URL must use http:// or https:// protocol');
+    }
+    if (parsedPublicUrl.username.length > 0 || parsedPublicUrl.password.length > 0) {
+      throw new Error('BAAS_PUBLIC_URL must not embed credentials');
+    }
+    baasPublicUrl = rawBaasPublicUrl.replace(/\/+$/, '');
+  }
+
   if (s3Endpoint !== undefined) {
     let parsedEndpoint: URL;
     try {
@@ -175,6 +196,20 @@ export function loadServerConfig(
     websocketsHeartbeatMs:
       overrides.websocketsHeartbeatMs ??
       parsePositiveInt(env.WEBSOCKETS_HEARTBEAT_MS, 30000),
+    baasPublicUrl,
+    triggersWorkerEnabled:
+      overrides.triggersWorkerEnabled ?? parseBoolean(env.TRIGGERS_WORKER_ENABLED, true),
+    triggersPollIntervalMs:
+      overrides.triggersPollIntervalMs ??
+      parsePositiveInt(env.TRIGGERS_POLL_INTERVAL_MS, 1000),
+    triggersConcurrency:
+      overrides.triggersConcurrency ?? parsePositiveInt(env.TRIGGERS_CONCURRENCY, 5),
+    triggersStaleLockMs:
+      overrides.triggersStaleLockMs ??
+      parsePositiveInt(env.TRIGGERS_STALE_LOCK_MS, 60000),
+    triggersMaxChainDepth:
+      overrides.triggersMaxChainDepth ??
+      parsePositiveInt(env.TRIGGERS_MAX_CHAIN_DEPTH, 3),
   };
 }
 
@@ -336,6 +371,12 @@ export interface ServerConfig {
   websocketsMaxConnections: number;
   websocketsMaxSubscriptionsPerConnection: number;
   websocketsHeartbeatMs: number;
+  baasPublicUrl?: string;
+  triggersWorkerEnabled: boolean;
+  triggersPollIntervalMs: number;
+  triggersConcurrency: number;
+  triggersStaleLockMs: number;
+  triggersMaxChainDepth: number;
 }
 
 export type ServerConfigCategory =
@@ -345,7 +386,8 @@ export type ServerConfigCategory =
   | 'Auth, JWT & Bootstrap'
   | 'Outbound Email'
   | 'File Storage'
-  | 'WebSockets';
+  | 'WebSockets'
+  | 'Triggers & Automations';
 
 export interface ServerConfigSpec<K extends keyof ServerConfig = keyof ServerConfig> {
   readonly envVar: string;
@@ -757,6 +799,60 @@ const SERVER_CONFIG_SPEC_MAP: {
     productionRequirement: 'Optional',
     description:
       'Interval in milliseconds between server WebSocket heartbeat pings; unresponsive peers are terminated.',
+  },
+  baasPublicUrl: {
+    envVar: 'BAAS_PUBLIC_URL',
+    configKey: 'baasPublicUrl',
+    category: 'Triggers & Automations',
+    defaultValue: 'http://localhost:<PORT>',
+    productionRequirement: 'Optional',
+    description:
+      'Base URL sent in outbound trigger `auth.baas_url` payloads so external workflows know where to call back (`http://localhost:<PORT>` when unset).',
+  },
+  triggersWorkerEnabled: {
+    envVar: 'TRIGGERS_WORKER_ENABLED',
+    configKey: 'triggersWorkerEnabled',
+    category: 'Triggers & Automations',
+    defaultValue: 'true',
+    productionRequirement: 'Optional',
+    description:
+      'Starts the background PostgreSQL trigger delivery and cron scheduler loop on server boot.',
+  },
+  triggersPollIntervalMs: {
+    envVar: 'TRIGGERS_POLL_INTERVAL_MS',
+    configKey: 'triggersPollIntervalMs',
+    category: 'Triggers & Automations',
+    defaultValue: '1000',
+    productionRequirement: 'Optional',
+    description:
+      'Poll interval in milliseconds for due trigger retries, stale locks, and cron ticks.',
+  },
+  triggersConcurrency: {
+    envVar: 'TRIGGERS_CONCURRENCY',
+    configKey: 'triggersConcurrency',
+    category: 'Triggers & Automations',
+    defaultValue: '5',
+    productionRequirement: 'Optional',
+    description:
+      'Maximum concurrent outbound HTTP trigger deliveries per server process.',
+  },
+  triggersStaleLockMs: {
+    envVar: 'TRIGGERS_STALE_LOCK_MS',
+    configKey: 'triggersStaleLockMs',
+    category: 'Triggers & Automations',
+    defaultValue: '60000',
+    productionRequirement: 'Optional',
+    description:
+      'Milliseconds before a `"running"` job in `system_jobs` from a crashed process is reclaimed.',
+  },
+  triggersMaxChainDepth: {
+    envVar: 'TRIGGERS_MAX_CHAIN_DEPTH',
+    configKey: 'triggersMaxChainDepth',
+    category: 'Triggers & Automations',
+    defaultValue: '3',
+    productionRequirement: 'Optional',
+    description:
+      'Maximum nested trigger-to-trigger callback depth before suppressing downstream triggers.',
   },
 };
 

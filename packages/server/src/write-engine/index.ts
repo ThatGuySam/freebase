@@ -10,6 +10,7 @@ export {
   IMMUTABLE_SYSTEM_FILE_COLUMNS,
   IMMUTABLE_SYSTEM_SETTINGS_COLUMNS,
   IMMUTABLE_SYSTEM_TABLE_COLUMNS,
+  IMMUTABLE_SYSTEM_TRIGGER_COLUMNS,
   insertMintedApiTokenInTransaction,
   insertUploadedSystemFileInTransaction,
   type FilterDeleteOptions,

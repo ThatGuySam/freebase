@@ -4,7 +4,6 @@ import type { KyselyExecutor } from '../db/database-types.js';
 
 export const INTERNAL_SYSTEM_TABLES = new Set([
   'system_sessions',
-  'system_jobs',
   'system_password_resets',
   'system_relations',
 ]);
@@ -19,6 +18,7 @@ export const WRITE_ONLY_TABLE_COLUMNS: ReadonlyMap<string, ReadonlySet<string>> 
     ['system_sessions', new Set(['refresh_token_hash'])],
     ['system_password_resets', new Set(['token_hash'])],
     ['system_api_tokens', new Set(['token_hash'])],
+    ['system_triggers', new Set(['signing_secret', 'webhook_secret_hash'])],
   ],
 );
 

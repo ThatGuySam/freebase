@@ -38,6 +38,8 @@ export interface RequestActor {
   isAdmin: boolean;
   roleIds: string[];
   userKind?: UserKind | null;
+  triggerDepth?: number;
+  triggerChainIds?: readonly string[];
 }
 
 export interface AuthResolver {

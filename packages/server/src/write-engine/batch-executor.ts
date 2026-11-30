@@ -117,6 +117,18 @@ export async function executeBatchWrites(
       }
     }
 
+    if (committedEvents.length > 0) {
+      try {
+        for (const plugin of plugins) {
+          if (plugin.onBeforeCommit) {
+            await plugin.onBeforeCommit(trx, committedEvents);
+          }
+        }
+      } catch (err) {
+        throw mapDatabaseError(err);
+      }
+    }
+
     return stepResults;
   });
 

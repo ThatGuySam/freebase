@@ -3,10 +3,17 @@ import { AppError } from '../errors/app-error.js';
 
 const BASE64URL_SEGMENT_PATTERN = /^[A-Za-z0-9_-]+$/;
 
+export interface AccessTokenClaims {
+  triggerDepth?: number;
+  triggerChainIds?: readonly string[];
+}
+
 export interface VerifiedAccessToken {
   userId: string;
   iat: number;
   exp: number;
+  triggerDepth?: number;
+  triggerChainIds?: readonly string[];
 }
 
 function encodeBase64UrlJson(value: Record<string, unknown>): string {
@@ -34,6 +41,7 @@ export function signAccessToken(
   secret: string,
   ttlSeconds: number,
   nowSeconds: number = Math.floor(Date.now() / 1000),
+  claims?: AccessTokenClaims,
 ): string {
   const iat = Math.floor(nowSeconds);
   const exp = iat + Math.floor(ttlSeconds);
@@ -42,11 +50,22 @@ export function signAccessToken(
     alg: 'HS256',
     typ: 'JWT',
   });
-  const encodedPayload = encodeBase64UrlJson({
+  const payload: Record<string, unknown> = {
     sub: userId,
     iat,
     exp,
-  });
+  };
+  if (
+    claims?.triggerDepth !== undefined &&
+    Number.isInteger(claims.triggerDepth) &&
+    claims.triggerDepth >= 0
+  ) {
+    payload.trg_depth = claims.triggerDepth;
+  }
+  if (claims?.triggerChainIds && claims.triggerChainIds.length > 0) {
+    payload.trg_ids = [...claims.triggerChainIds];
+  }
+  const encodedPayload = encodeBase64UrlJson(payload);
 
   const signingInput = `${encodedHeader}.${encodedPayload}`;
   const signature = createHmac('sha256', secret).update(signingInput).digest('base64url');
@@ -122,9 +141,26 @@ export function verifyAccessToken(
     throw unauthorizedError();
   }
 
+  const rawTriggerDepth = payload.trg_depth;
+  const triggerDepth =
+    typeof rawTriggerDepth === 'number' &&
+    Number.isInteger(rawTriggerDepth) &&
+    rawTriggerDepth >= 0
+      ? rawTriggerDepth
+      : undefined;
+
+  const rawTriggerChainIds = payload.trg_ids;
+  const triggerChainIds =
+    Array.isArray(rawTriggerChainIds) &&
+    rawTriggerChainIds.every((item): item is string => typeof item === 'string')
+      ? [...rawTriggerChainIds]
+      : undefined;
+
   return {
     userId: sub,
     iat,
     exp,
+    ...(triggerDepth !== undefined ? { triggerDepth } : {}),
+    ...(triggerChainIds !== undefined ? { triggerChainIds } : {}),
   };
 }

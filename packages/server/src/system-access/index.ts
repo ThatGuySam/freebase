@@ -18,7 +18,12 @@ export {
 
 export { hashPassword, verifyPassword } from './password-hash.js';
 
-export { signAccessToken, verifyAccessToken, type VerifiedAccessToken } from './jwt.js';
+export {
+  signAccessToken,
+  verifyAccessToken,
+  type AccessTokenClaims,
+  type VerifiedAccessToken,
+} from './jwt.js';
 
 export {
   createDatabasePolicyProvider,
@@ -35,6 +40,7 @@ export {
   sha256Hex,
   type AuthService,
   type AuthServiceOptions,
+  type AuthTriggerEvent,
   type LoginResult,
   type MintApiTokenInput,
   type MintApiTokenResult,

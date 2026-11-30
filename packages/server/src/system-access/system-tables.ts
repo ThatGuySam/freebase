@@ -18,6 +18,8 @@ export const SYSTEM_TABLE_NAMES = [
   'system_api_tokens',
   'system_settings',
   'system_tables',
+  'system_triggers',
+  'system_jobs',
 ] as const;
 
 export type SystemTableName = (typeof SYSTEM_TABLE_NAMES)[number];
@@ -25,6 +27,7 @@ export type SystemTableName = (typeof SYSTEM_TABLE_NAMES)[number];
 const NON_SYNCED_SYSTEM_TABLE_NAMES: ReadonlySet<string> = new Set([
   'system_settings',
   'system_tables',
+  'system_jobs',
 ]);
 
 export function isSystemTablesSyncedTableName(tableName: string): boolean {
@@ -320,6 +323,87 @@ export async function bootstrapSystemTables(
         name text NOT NULL UNIQUE,
         websockets_enabled boolean NOT NULL DEFAULT false
       )
+    `.execute(trx);
+
+    await sql`
+      CREATE TABLE IF NOT EXISTS ${sql.id(schema, 'system_triggers')} (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        name text NOT NULL,
+        slug text UNIQUE,
+        enabled boolean NOT NULL DEFAULT true,
+        kind text NOT NULL CHECK (kind IN ('data', 'auth', 'schedule', 'endpoint')),
+        table_name text,
+        actions text[],
+        filter jsonb,
+        watch_columns text[],
+        cron text,
+        endpoint_auth text NOT NULL DEFAULT 'policy' CHECK (endpoint_auth IN ('public', 'authenticated', 'policy', 'secret')),
+        endpoint_mode text NOT NULL DEFAULT 'async' CHECK (endpoint_mode IN ('async', 'sync')),
+        webhook_secret_hash text,
+        run_as text NOT NULL DEFAULT 'actor' CHECK (run_as IN ('actor', 'user', 'none')),
+        run_as_user_id uuid REFERENCES ${sql.id(schema, 'system_users')}(id) ON DELETE SET NULL,
+        token_ttl_sec integer NOT NULL DEFAULT 600 CHECK (token_ttl_sec >= 10 AND token_ttl_sec <= 86400),
+        target_url text NOT NULL,
+        signing_secret text NOT NULL,
+        max_attempts integer NOT NULL DEFAULT 5 CHECK (max_attempts >= 1 AND max_attempts <= 20),
+        timeout_ms integer NOT NULL DEFAULT 10000 CHECK (timeout_ms >= 500 AND timeout_ms <= 30000),
+        last_scheduled_at timestamptz,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now()
+      )
+    `.execute(trx);
+
+    await sql`
+      CREATE INDEX IF NOT EXISTS ${sql.id('idx_system_triggers_run_as_user_id')}
+      ON ${sql.id(schema, 'system_triggers')} (run_as_user_id)
+    `.execute(trx);
+
+    await sql`
+      CREATE INDEX IF NOT EXISTS ${sql.id('idx_system_triggers_kind_enabled')}
+      ON ${sql.id(schema, 'system_triggers')} (kind, enabled)
+    `.execute(trx);
+
+    await sql`
+      CREATE TABLE IF NOT EXISTS ${sql.id(schema, 'system_jobs')} (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        trigger_id uuid NOT NULL REFERENCES ${sql.id(schema, 'system_triggers')}(id) ON DELETE CASCADE,
+        status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'running', 'completed', 'failed')),
+        event_type text NOT NULL,
+        actor_user_id uuid REFERENCES ${sql.id(schema, 'system_users')}(id) ON DELETE SET NULL,
+        target_user_id uuid REFERENCES ${sql.id(schema, 'system_users')}(id) ON DELETE SET NULL,
+        trigger_depth integer NOT NULL DEFAULT 1,
+        trigger_chain text[] NOT NULL DEFAULT '{}'::text[],
+        payload jsonb NOT NULL,
+        response_body jsonb,
+        attempt integer NOT NULL DEFAULT 0,
+        max_attempts integer NOT NULL DEFAULT 5,
+        next_run_at timestamptz NOT NULL DEFAULT now(),
+        locked_at timestamptz,
+        last_status_code integer,
+        last_error text,
+        completed_at timestamptz,
+        created_at timestamptz NOT NULL DEFAULT now()
+      )
+    `.execute(trx);
+
+    await sql`
+      CREATE INDEX IF NOT EXISTS ${sql.id('idx_system_jobs_trigger_id')}
+      ON ${sql.id(schema, 'system_jobs')} (trigger_id)
+    `.execute(trx);
+
+    await sql`
+      CREATE INDEX IF NOT EXISTS ${sql.id('idx_system_jobs_actor_user_id')}
+      ON ${sql.id(schema, 'system_jobs')} (actor_user_id)
+    `.execute(trx);
+
+    await sql`
+      CREATE INDEX IF NOT EXISTS ${sql.id('idx_system_jobs_target_user_id')}
+      ON ${sql.id(schema, 'system_jobs')} (target_user_id)
+    `.execute(trx);
+
+    await sql`
+      CREATE INDEX IF NOT EXISTS ${sql.id('idx_system_jobs_poll')}
+      ON ${sql.id(schema, 'system_jobs')} (status, next_run_at)
     `.execute(trx);
   });
 

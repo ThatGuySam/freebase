@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { sql } from 'kysely';
+import { sql, type Transaction } from 'kysely';
 import type { ServerConfig } from '../config/server-config.js';
-import type { DatabaseClient } from '../db/database-types.js';
+import type { DatabaseClient, DynamicDatabase } from '../db/database-types.js';
 import { createMailer, type Mailer } from '../email/mailer.js';
 import { AppError, mapDatabaseError } from '../errors/app-error.js';
 import type { ServerPlugin, WriteLifecycleEvent } from '../plugins/server-plugin.js';
@@ -53,10 +53,23 @@ export interface MintApiTokenResult {
   api_token: Record<string, unknown>;
 }
 
+export interface AuthTriggerEvent {
+  action: 'login' | 'logout' | 'password_reset';
+  userId: string;
+  userKind: 'human' | 'ai';
+  isAdmin: boolean;
+}
+
 export interface AuthServiceOptions {
   dbClient: DatabaseClient;
   config: ServerConfig;
   mailer?: Mailer;
+  plugins?: readonly ServerPlugin[];
+  onAuthEventInTransaction?: (
+    trx: Transaction<DynamicDatabase>,
+    event: AuthTriggerEvent,
+  ) => Promise<void> | void;
+  onAfterAuthCommit?: (event: AuthTriggerEvent) => Promise<void> | void;
 }
 
 export interface AuthService {
@@ -185,16 +198,29 @@ export function createAuthService(
   maybeConfig?: ServerConfig,
   maybeMailer?: Mailer,
 ): AuthService {
-  const { dbClient, config, mailer } = isAuthServiceOptions(dbClientOrOptions)
+  const {
+    dbClient,
+    config,
+    mailer,
+    defaultPlugins,
+    onAuthEventInTransaction,
+    onAfterAuthCommit,
+  } = isAuthServiceOptions(dbClientOrOptions)
     ? {
         dbClient: dbClientOrOptions.dbClient,
         config: dbClientOrOptions.config,
         mailer: dbClientOrOptions.mailer ?? createMailer(dbClientOrOptions.config),
+        defaultPlugins: dbClientOrOptions.plugins ?? [],
+        onAuthEventInTransaction: dbClientOrOptions.onAuthEventInTransaction,
+        onAfterAuthCommit: dbClientOrOptions.onAfterAuthCommit,
       }
     : {
         dbClient: dbClientOrOptions,
         config: maybeConfig as ServerConfig,
         mailer: maybeMailer ?? createMailer(maybeConfig as ServerConfig),
+        defaultPlugins: [] as readonly ServerPlugin[],
+        onAuthEventInTransaction: undefined,
+        onAfterAuthCommit: undefined,
       };
 
   const schema = config.databaseSchema;
@@ -202,6 +228,24 @@ export function createAuthService(
 
   const defaultPasswordProvider = new PasswordSignInProvider(dbClient, schema);
   providers.set(defaultPasswordProvider.name, defaultPasswordProvider);
+
+  const runAfterAuthCommit = async (event: AuthTriggerEvent): Promise<void> => {
+    if (!onAfterAuthCommit) {
+      return;
+    }
+    try {
+      await onAfterAuthCommit(event);
+    } catch (err) {
+      console.error(
+        JSON.stringify({
+          level: 'error',
+          event: 'auth.after_commit_hook_failed',
+          action: event.action,
+          message: err instanceof Error ? err.message : 'Unknown auth hook error',
+        }),
+      );
+    }
+  };
 
   return {
     registerProvider(provider: SignInProvider): void {
@@ -233,20 +277,37 @@ export function createAuthService(
         Date.now() + config.refreshTokenTtlSeconds * 1000,
       ).toISOString();
 
-      await dbClient.withTimeout(async (trx) => {
-        await sql`
-          INSERT INTO ${sql.id(schema, 'system_sessions')} (
-            user_id,
-            refresh_token_hash,
-            expires_at
-          )
-          VALUES (
-            ${verifiedUser.id}::uuid,
-            ${refreshTokenHash},
-            ${expiresAt}::timestamptz
-          )
-        `.execute(trx);
-      });
+      const authEvent: AuthTriggerEvent = {
+        action: 'login',
+        userId: verifiedUser.id,
+        userKind: verifiedUser.kind,
+        isAdmin: verifiedUser.is_admin,
+      };
+
+      try {
+        await dbClient.withTimeout(async (trx) => {
+          await sql`
+            INSERT INTO ${sql.id(schema, 'system_sessions')} (
+              user_id,
+              refresh_token_hash,
+              expires_at
+            )
+            VALUES (
+              ${verifiedUser.id}::uuid,
+              ${refreshTokenHash},
+              ${expiresAt}::timestamptz
+            )
+          `.execute(trx);
+
+          if (onAuthEventInTransaction) {
+            await onAuthEventInTransaction(trx, authEvent);
+          }
+        });
+      } catch (err) {
+        throw mapDatabaseError(err);
+      }
+
+      await runAfterAuthCommit(authEvent);
 
       return {
         access_token: accessToken,
@@ -325,12 +386,46 @@ export function createAuthService(
     async logout(refreshToken: string): Promise<{ success: true }> {
       if (typeof refreshToken === 'string' && refreshToken.trim().length > 0) {
         const tokenHash = sha256Hex(refreshToken);
-        await dbClient.withTimeout(async (trx) => {
-          await sql`
-            DELETE FROM ${sql.id(schema, 'system_sessions')}
-            WHERE refresh_token_hash = ${tokenHash}
-          `.execute(trx);
-        });
+        let authEvent: AuthTriggerEvent | null = null;
+        try {
+          authEvent = await dbClient.withTimeout(async (trx) => {
+            const deleted = await sql<{
+              user_id: string;
+              kind: 'human' | 'ai';
+              is_admin: boolean;
+            }>`
+              DELETE FROM ${sql.id(schema, 'system_sessions')} s
+              USING ${sql.id(schema, 'system_users')} u
+              WHERE s.refresh_token_hash = ${tokenHash}
+                AND u.id = s.user_id
+              RETURNING s.user_id, u.kind, u.is_admin
+            `.execute(trx);
+
+            const deletedRow = deleted.rows[0];
+            if (!deletedRow) {
+              return null;
+            }
+
+            const event: AuthTriggerEvent = {
+              action: 'logout',
+              userId: deletedRow.user_id,
+              userKind: deletedRow.kind,
+              isAdmin: deletedRow.is_admin,
+            };
+
+            if (onAuthEventInTransaction) {
+              await onAuthEventInTransaction(trx, event);
+            }
+
+            return event;
+          });
+        } catch (err) {
+          throw mapDatabaseError(err);
+        }
+
+        if (authEvent) {
+          await runAfterAuthCommit(authEvent);
+        }
       }
 
       return { success: true };
@@ -455,44 +550,68 @@ export function createAuthService(
 
       const tokenHash = sha256Hex(token);
 
-      await dbClient.withTimeout(async (trx) => {
-        const claimed = await sql<{ user_id: string }>`
-          UPDATE ${sql.id(schema, 'system_password_resets')} pr
-          SET used_at = now()
-          FROM ${sql.id(schema, 'system_users')} u
-          WHERE pr.token_hash = ${tokenHash}
-            AND pr.used_at IS NULL
-            AND pr.expires_at > now()
-            AND u.id = pr.user_id
-            AND u.status = 'active'
-          RETURNING pr.user_id
-        `.execute(trx);
+      let authEvent: AuthTriggerEvent;
+      try {
+        authEvent = await dbClient.withTimeout(async (trx) => {
+          const claimed = await sql<{
+            user_id: string;
+            kind: 'human' | 'ai';
+            is_admin: boolean;
+          }>`
+            UPDATE ${sql.id(schema, 'system_password_resets')} pr
+            SET used_at = now()
+            FROM ${sql.id(schema, 'system_users')} u
+            WHERE pr.token_hash = ${tokenHash}
+              AND pr.used_at IS NULL
+              AND pr.expires_at > now()
+              AND u.id = pr.user_id
+              AND u.status = 'active'
+            RETURNING pr.user_id, u.kind, u.is_admin
+          `.execute(trx);
 
-        const resetRow = claimed.rows[0];
-        if (!resetRow) {
-          throw new AppError('BAD_REQUEST', 'Invalid or expired password reset token');
-        }
+          const resetRow = claimed.rows[0];
+          if (!resetRow) {
+            throw new AppError('BAD_REQUEST', 'Invalid or expired password reset token');
+          }
 
-        const newPasswordHash = await hashPassword(newPassword);
+          const newPasswordHash = await hashPassword(newPassword);
 
-        await sql`
-          UPDATE ${sql.id(schema, 'system_users')}
-          SET password_hash = ${newPasswordHash},
-              updated_at = now()
-          WHERE id = ${resetRow.user_id}::uuid
-        `.execute(trx);
+          await sql`
+            UPDATE ${sql.id(schema, 'system_users')}
+            SET password_hash = ${newPasswordHash},
+                updated_at = now()
+            WHERE id = ${resetRow.user_id}::uuid
+          `.execute(trx);
 
-        await sql`
-          DELETE FROM ${sql.id(schema, 'system_password_resets')}
-          WHERE user_id = ${resetRow.user_id}::uuid
-            AND (expires_at <= now() OR used_at IS NULL)
-        `.execute(trx);
+          await sql`
+            DELETE FROM ${sql.id(schema, 'system_password_resets')}
+            WHERE user_id = ${resetRow.user_id}::uuid
+              AND (expires_at <= now() OR used_at IS NULL)
+          `.execute(trx);
 
-        await sql`
-          DELETE FROM ${sql.id(schema, 'system_sessions')}
-          WHERE user_id = ${resetRow.user_id}::uuid
-        `.execute(trx);
-      });
+          await sql`
+            DELETE FROM ${sql.id(schema, 'system_sessions')}
+            WHERE user_id = ${resetRow.user_id}::uuid
+          `.execute(trx);
+
+          const event: AuthTriggerEvent = {
+            action: 'password_reset',
+            userId: resetRow.user_id,
+            userKind: resetRow.kind,
+            isAdmin: resetRow.is_admin,
+          };
+
+          if (onAuthEventInTransaction) {
+            await onAuthEventInTransaction(trx, event);
+          }
+
+          return event;
+        });
+      } catch (err) {
+        throw mapDatabaseError(err);
+      }
+
+      await runAfterAuthCommit(authEvent);
 
       return { success: true };
     },
@@ -500,27 +619,34 @@ export function createAuthService(
     async mintApiToken(
       body: unknown,
       writeCtx: WriteContext,
-      plugins: readonly ServerPlugin[] = [],
+      plugins?: readonly ServerPlugin[],
     ): Promise<MintApiTokenResult> {
+      const effectivePlugins = plugins ?? defaultPlugins;
       const rawToken = `${API_TOKEN_PREFIX}${generateRandomToken()}`;
       const tokenPrefix = rawToken.slice(0, 12);
       const tokenHash = sha256Hex(rawToken);
 
       let committed: { record: Record<string, unknown>; event: WriteLifecycleEvent };
       try {
-        committed = await dbClient.withTimeout((trx) =>
-          insertMintedApiTokenInTransaction(
+        committed = await dbClient.withTimeout(async (trx) => {
+          const minted = await insertMintedApiTokenInTransaction(
             trx,
             body,
             { tokenPrefix, tokenHash },
             writeCtx,
-          ),
-        );
+          );
+          for (const plugin of effectivePlugins) {
+            if (plugin.onBeforeCommit) {
+              await plugin.onBeforeCommit(trx, [minted.event]);
+            }
+          }
+          return minted;
+        });
       } catch (err) {
         throw mapDatabaseError(err);
       }
 
-      for (const plugin of plugins) {
+      for (const plugin of effectivePlugins) {
         if (plugin.onAfterWrite) {
           try {
             await plugin.onAfterWrite([committed.event]);

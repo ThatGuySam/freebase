@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   combineFiltersWithAnd,
   combineFiltersWithOr,
@@ -40,6 +41,8 @@ const DEFAULT_MAX_NESTING_DEPTH = 5;
 const CTID_COLUMN_ALIAS = '__baas_ctid';
 const MIN_PASSWORD_LENGTH = 8;
 const MAX_PASSWORD_BYTE_LENGTH = 256;
+const MIN_WEBHOOK_SECRET_BYTES = 8;
+const MAX_WEBHOOK_SECRET_BYTES = 512;
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SIGNED_INT_PATTERN = /^-?\d+$/;
@@ -94,6 +97,13 @@ export const IMMUTABLE_SYSTEM_SETTINGS_COLUMNS: ReadonlySet<string> = new Set(['
 export const IMMUTABLE_SYSTEM_TABLE_COLUMNS: ReadonlySet<string> = new Set([
   'id',
   'name',
+]);
+
+export const IMMUTABLE_SYSTEM_TRIGGER_COLUMNS: ReadonlySet<string> = new Set([
+  'id',
+  'last_scheduled_at',
+  'created_at',
+  'updated_at',
 ]);
 
 export interface WriteContext {
@@ -296,6 +306,17 @@ async function executeWriteStepCore(
     );
   }
 
+  if (
+    tableSchema.name === 'system_jobs' &&
+    (op.action === 'create' || op.action === 'update')
+  ) {
+    throw new AppError(
+      'BAD_REQUEST',
+      'system_jobs rows are managed by the trigger engine and cannot be created or updated directly',
+      { table: 'system_jobs' },
+    );
+  }
+
   const tableIdent = sql.id(tableSchema.schemaName, tableSchema.name);
 
   if (op.action === 'delete') {
@@ -332,7 +353,8 @@ async function executeWriteStepCore(
   for (const [key, rawValue] of Object.entries(op.data)) {
     if (
       tableSchema.columns.has(key) ||
-      (tableSchema.name === 'system_users' && key === 'password')
+      (tableSchema.name === 'system_users' && key === 'password') ||
+      (tableSchema.name === 'system_triggers' && key === 'webhook_secret')
     ) {
       setSafeProperty(scalarData, key, rawValue);
       continue;
@@ -712,10 +734,8 @@ async function executeWriteStepCore(
     }
   }
 
-  const sanitizedRow = normalizeReturnedRow(
-    savedRow,
-    getNonWriteOnlyColumns(tableSchema),
-  );
+  const eventColumns = getNonWriteOnlyColumns(tableSchema);
+  const sanitizedRow = normalizeReturnedRow(savedRow, eventColumns);
   const projection = await projectSavedRowWithVisibility(
     trx,
     tableSchema,
@@ -736,6 +756,14 @@ async function executeWriteStepCore(
     table: tableSchema.name,
     action: op.action,
     record: sanitizedRow,
+    ...(op.action === 'update' && lockedUpdateState
+      ? {
+          previousRecord: normalizeReturnedRow(
+            lockedUpdateState.cleanedRow,
+            eventColumns,
+          ),
+        }
+      : {}),
     actor: ctx.actor,
   };
 
@@ -750,7 +778,7 @@ async function executeWriteStepCore(
 
 /**
  * Runs a single write operation inside a timeout-bounded transaction, maps database errors,
- * and triggers `onAfterWrite` plugin hooks once the transaction commits.
+ * and triggers `onBeforeCommit` (in-transaction) and `onAfterWrite` (post-commit) plugin hooks.
  */
 export async function executeSingleWrite(
   dbClient: DatabaseClient,
@@ -760,7 +788,17 @@ export async function executeSingleWrite(
 ): Promise<Record<string, unknown>> {
   let result: WriteOperationResult;
   try {
-    result = await dbClient.withTimeout((trx) => executeWriteInTransaction(trx, op, ctx));
+    result = await dbClient.withTimeout(async (trx) => {
+      const writeRes = await executeWriteInTransaction(trx, op, ctx);
+      if (writeRes.events.length > 0) {
+        for (const plugin of plugins) {
+          if (plugin.onBeforeCommit) {
+            await plugin.onBeforeCommit(trx, writeRes.events);
+          }
+        }
+      }
+      return writeRes;
+    });
   } catch (err) {
     throw mapDatabaseError(err);
   }
@@ -1344,12 +1382,20 @@ export async function executeFilterDelete(
   ctx: WriteContext,
   pluginsOrOptions?: readonly ServerPlugin[] | FilterDeleteOptions,
 ): Promise<FilterDeleteResult> {
-  const plugins = resolveFilterDeletePlugins(pluginsOrOptions);
+  const plugins = resolveFilterPlugins(pluginsOrOptions);
   let outcome: FilterDeleteOutcome;
   try {
-    outcome = await dbClient.withTimeout((trx) =>
-      executeFilterDeleteInTransaction(trx, params, ctx),
-    );
+    outcome = await dbClient.withTimeout(async (trx) => {
+      const delOutcome = await executeFilterDeleteInTransaction(trx, params, ctx);
+      if (delOutcome.events.length > 0) {
+        for (const plugin of plugins) {
+          if (plugin.onBeforeCommit) {
+            await plugin.onBeforeCommit(trx, delOutcome.events);
+          }
+        }
+      }
+      return delOutcome;
+    });
   } catch (err) {
     throw mapDatabaseError(err);
   }
@@ -1414,6 +1460,14 @@ export async function executeFilterUpdateInTransaction(
 
   if (tableSchema.isView) {
     throw new AppError('READ_ONLY_VIEW', `View "${tableSchema.name}" is read-only`);
+  }
+
+  if (tableSchema.name === 'system_jobs') {
+    throw new AppError(
+      'BAD_REQUEST',
+      'system_jobs rows are managed by the trigger engine and cannot be created or updated directly',
+      { table: 'system_jobs' },
+    );
   }
 
   if (
@@ -1495,6 +1549,7 @@ export async function executeFilterUpdateInTransaction(
 
   const lockSelectCols: RawBuilder<unknown>[] = [
     sql`ctid::text AS ${sql.id(CTID_COLUMN_ALIAS)}`,
+    sql`${sql.id('t')}.*`,
   ];
   if (rules && rules.length > 0) {
     for (let i = 0; i < rules.length; i += 1) {
@@ -1543,12 +1598,24 @@ export async function executeFilterUpdateInTransaction(
 
   const targetCtids: string[] = [];
   const perRowCheckFilters: Array<FilterNode | null> = [];
+  const perRowPreviousCleanedRows: Array<Record<string, unknown>> = [];
 
   for (const lockRow of lockRes.rows) {
     const rawCtid = lockRow[CTID_COLUMN_ALIAS];
     if (typeof rawCtid !== 'string' || rawCtid.length === 0) {
       continue;
     }
+
+    const extractLockCleanedRow = (): Record<string, unknown> => {
+      const cleanedLockCopy: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(lockRow)) {
+        if (/^__r\d+$/.test(k) || k === CTID_COLUMN_ALIAS) {
+          continue;
+        }
+        setSafeProperty(cleanedLockCopy, k, v);
+      }
+      return cleanedLockCopy;
+    };
 
     if (rules && rules.length > 0) {
       const matchedRules = rules.filter(
@@ -1586,9 +1653,11 @@ export async function executeFilterUpdateInTransaction(
       const rowCheckFilter = combineFiltersWithAnd(perKeyCheckFilters);
       targetCtids.push(rawCtid);
       perRowCheckFilters.push(rowCheckFilter);
+      perRowPreviousCleanedRows.push(extractLockCleanedRow());
     } else {
       targetCtids.push(rawCtid);
       perRowCheckFilters.push(scopedFilters.checkFilter);
+      perRowPreviousCleanedRows.push(extractLockCleanedRow());
     }
   }
 
@@ -1649,11 +1718,17 @@ export async function executeFilterUpdateInTransaction(
       maxDepth,
     );
 
+    const prevCleanedRow = perRowPreviousCleanedRows[idx];
+    const previousRecord = prevCleanedRow
+      ? normalizeReturnedRow(prevCleanedRow, eventColumns)
+      : null;
+
     records.push(projection.record);
     events.push({
       table: tableSchema.name,
       action: 'update',
       record: sanitizedRow,
+      previousRecord,
       actor: ctx.actor,
     });
   }
@@ -1667,20 +1742,28 @@ export async function executeFilterUpdateInTransaction(
 
 /**
  * Runs a filter-based multi-row update inside a timeout-bounded transaction, maps database errors,
- * and triggers `onAfterWrite` plugin hooks once the transaction commits.
+ * and triggers `onBeforeCommit` (in-transaction) and `onAfterWrite` (post-commit) plugin hooks.
  */
 export async function executeFilterUpdate(
   dbClient: DatabaseClient,
   params: FilterUpdateParams,
   ctx: WriteContext,
-  options?: FilterUpdateOptions,
+  pluginsOrOptions?: readonly ServerPlugin[] | FilterUpdateOptions,
 ): Promise<FilterUpdateResult> {
-  const plugins = options?.plugins ?? [];
+  const plugins = resolveFilterPlugins(pluginsOrOptions);
   let outcome: FilterUpdateOutcome;
   try {
-    outcome = await dbClient.withTimeout((trx) =>
-      executeFilterUpdateInTransaction(trx, params, ctx),
-    );
+    outcome = await dbClient.withTimeout(async (trx) => {
+      const updOutcome = await executeFilterUpdateInTransaction(trx, params, ctx);
+      if (updOutcome.events.length > 0) {
+        for (const plugin of plugins) {
+          if (plugin.onBeforeCommit) {
+            await plugin.onBeforeCommit(trx, updOutcome.events);
+          }
+        }
+      }
+      return updOutcome;
+    });
   } catch (err) {
     throw mapDatabaseError(err);
   }
@@ -1710,8 +1793,8 @@ export async function executeFilterUpdate(
   };
 }
 
-function resolveFilterDeletePlugins(
-  pluginsOrOptions?: readonly ServerPlugin[] | FilterDeleteOptions,
+function resolveFilterPlugins(
+  pluginsOrOptions?: readonly ServerPlugin[] | FilterDeleteOptions | FilterUpdateOptions,
 ): readonly ServerPlugin[] {
   if (!pluginsOrOptions) {
     return [];
@@ -1723,7 +1806,7 @@ function resolveFilterDeletePlugins(
 }
 
 function isReadonlyPluginArray(
-  value: readonly ServerPlugin[] | FilterDeleteOptions,
+  value: readonly ServerPlugin[] | FilterDeleteOptions | FilterUpdateOptions,
 ): value is readonly ServerPlugin[] {
   return Array.isArray(value);
 }
@@ -1792,6 +1875,20 @@ async function executeWhereDeleteInTransaction(
   ctx: WriteContext,
   maxDepth: number,
 ): Promise<FilterDeleteOutcome> {
+  if (tableSchema.name === 'system_jobs') {
+    const lockedJobs = await sql<{ status: unknown }>`
+      SELECT ${sql.id('t', 'status')} AS ${sql.id('status')}
+      FROM ${tableIdent} AS ${sql.id('t')}
+      WHERE ${sql.join(wherePredicates, sql` AND `)}
+      ORDER BY ${sql.id('t', 'id')} ASC
+      FOR UPDATE
+    `.execute(trx);
+
+    if (lockedJobs.rows.some((row) => row.status === 'running')) {
+      throw new AppError('CONFLICT', 'Cannot delete a running job');
+    }
+  }
+
   const readDecision = await ctx.accessGate.authorizeTableAction(
     ctx.actor,
     tableSchema.name,
@@ -2079,6 +2176,9 @@ function isFieldAllowedInSet(
   if (tableName === 'system_users' && fieldKey === 'password') {
     return fieldSet.has('password') || fieldSet.has('password_hash');
   }
+  if (tableName === 'system_triggers' && fieldKey === 'webhook_secret') {
+    return fieldSet.has('webhook_secret') || fieldSet.has('webhook_secret_hash');
+  }
   return fieldSet.has(fieldKey);
 }
 
@@ -2100,6 +2200,7 @@ async function validateAndPrepareWriteData(
   const isSystemApiTokens = tableSchema.name === 'system_api_tokens';
   const isSystemSettings = tableSchema.name === 'system_settings';
   const isSystemTables = tableSchema.name === 'system_tables';
+  const isSystemTriggers = tableSchema.name === 'system_triggers';
   if (isSystemUsers) {
     const rawPassword = Object.prototype.hasOwnProperty.call(data, 'password')
       ? data.password
@@ -2155,6 +2256,45 @@ async function validateAndPrepareWriteData(
 
       pendingPlaintextPassword = rawValue;
       permissionKeys.push('password');
+      continue;
+    }
+
+    if (isSystemTriggers && key === 'webhook_secret') {
+      if (!isFieldAllowedInSet(allowedFields, tableSchema.name, 'webhook_secret')) {
+        throw new AppError(
+          'VALIDATION_ERROR',
+          `Field "webhook_secret" is not writable on table "${tableSchema.name}"`,
+          { table: tableSchema.name, field: 'webhook_secret' },
+        );
+      }
+
+      if (rawValue === undefined) {
+        continue;
+      }
+
+      if (typeof rawValue !== 'string') {
+        throw new AppError(
+          'VALIDATION_ERROR',
+          'webhook_secret must be a string between 8 and 512 bytes',
+          { table: 'system_triggers', field: 'webhook_secret' },
+        );
+      }
+
+      const secretBytes = Buffer.byteLength(rawValue, 'utf8');
+      if (
+        secretBytes < MIN_WEBHOOK_SECRET_BYTES ||
+        secretBytes > MAX_WEBHOOK_SECRET_BYTES
+      ) {
+        throw new AppError(
+          'VALIDATION_ERROR',
+          'webhook_secret must be between 8 and 512 bytes',
+          { table: 'system_triggers', field: 'webhook_secret' },
+        );
+      }
+
+      const hashedSecret = createHash('sha256').update(rawValue, 'utf8').digest('hex');
+      setSafeProperty(preparedData, 'webhook_secret_hash', hashedSecret);
+      permissionKeys.push('webhook_secret');
       continue;
     }
 
@@ -2327,6 +2467,23 @@ async function validateAndPrepareWriteData(
       }
     }
 
+    if (isSystemTriggers) {
+      if (key === 'webhook_secret_hash') {
+        throw new AppError(
+          'VALIDATION_ERROR',
+          'Column "webhook_secret_hash" cannot be written directly; use "webhook_secret" instead',
+          { table: 'system_triggers', field: 'webhook_secret_hash' },
+        );
+      }
+      if (action === 'update' && IMMUTABLE_SYSTEM_TRIGGER_COLUMNS.has(key)) {
+        throw new AppError(
+          'VALIDATION_ERROR',
+          `Column "${key}" on table "system_triggers" is immutable and cannot be modified`,
+          { table: 'system_triggers', field: key },
+        );
+      }
+    }
+
     setSafeProperty(
       preparedData,
       key,
@@ -2354,7 +2511,7 @@ async function validateAndPrepareWriteData(
   }
 
   if (
-    (isSystemUsers || isSystemFiles) &&
+    (isSystemUsers || isSystemFiles || isSystemTriggers) &&
     action === 'update' &&
     (Object.keys(preparedData).length > 0 || !allowEmptyScalarUpdate) &&
     !Object.prototype.hasOwnProperty.call(preparedData, 'updated_at')
@@ -2441,6 +2598,9 @@ function isRedactedOutputColumn(tableName: string, columnName: string): boolean 
     return true;
   }
   if (tableName === 'system_settings' && columnName === 'id') {
+    return true;
+  }
+  if (tableName === 'system_triggers' && columnName === 'webhook_secret') {
     return true;
   }
   return tableName === 'system_users' && columnName === 'password';
@@ -2909,6 +3069,7 @@ function collectPreliminaryUpdatePermissionKeys(
   allowEmptyScalarUpdate: boolean,
 ): string[] {
   const isSystemUsers = tableSchema.name === 'system_users';
+  const isSystemTriggers = tableSchema.name === 'system_triggers';
   if (isSystemUsers) {
     const rawPassword = Object.prototype.hasOwnProperty.call(scalarData, 'password')
       ? scalarData.password
@@ -2939,6 +3100,20 @@ function collectPreliminaryUpdatePermissionKeys(
       }
       if (rawValue !== undefined) {
         permissionKeys.push('password');
+      }
+      continue;
+    }
+
+    if (isSystemTriggers && key === 'webhook_secret') {
+      if (!isFieldAllowedInSet(allowedFields, tableSchema.name, 'webhook_secret')) {
+        throw new AppError(
+          'VALIDATION_ERROR',
+          `Field "webhook_secret" is not writable on table "${tableSchema.name}"`,
+          { table: tableSchema.name, field: 'webhook_secret' },
+        );
+      }
+      if (rawValue !== undefined) {
+        permissionKeys.push('webhook_secret');
       }
       continue;
     }

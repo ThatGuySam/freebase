@@ -212,6 +212,10 @@ export async function verifyWebSocketBearerToken(
       isAdmin: user.is_admin,
       roleIds: [],
       userKind: user.kind,
+      ...(verified.triggerDepth !== undefined
+        ? { triggerDepth: verified.triggerDepth }
+        : {}),
+      ...(verified.triggerChainIds ? { triggerChainIds: verified.triggerChainIds } : {}),
     },
     expiresAtMs: verified.exp * 1000,
     apiTokenId: null,

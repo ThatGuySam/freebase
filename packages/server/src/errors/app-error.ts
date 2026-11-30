@@ -21,6 +21,7 @@ export const ERROR_CATALOG = {
   NOT_FOUND: { status: 404, defaultMessage: 'Resource not found' },
   CONFLICT: { status: 409, defaultMessage: 'Record conflicts with an existing value' },
   VALIDATION_ERROR: { status: 422, defaultMessage: 'Data failed validation constraints' },
+  UPSTREAM_ERROR: { status: 502, defaultMessage: 'Upstream automation target failed' },
   DATABASE_UNAVAILABLE: { status: 503, defaultMessage: 'Database is unavailable' },
   QUERY_TIMEOUT: { status: 504, defaultMessage: 'Database query timed out' },
   INTERNAL_ERROR: { status: 500, defaultMessage: 'Internal server error' },
@@ -62,6 +63,8 @@ const ERROR_WHEN_SEEN: Readonly<Record<ErrorCode, string>> = {
     'Unique constraint violation (`23505`), duplicate table/column/relationship name, non-empty table/column delete without `confirmDelete: true`, dependent DB objects, or lock/serialization contention.',
   VALIDATION_ERROR:
     'Foreign key violation (`23503`), `NOT NULL` violation (`23502`), check constraint failure (`23514`), invalid column value/default format, or post-write `checkFilter` policy failure.',
+  UPSTREAM_ERROR:
+    'Synchronous automation endpoint (`POST /system/automations/:idOrSlug`) received a non-2xx HTTP status or network error from `target_url`.',
   DATABASE_UNAVAILABLE:
     'PostgreSQL connection failed or was terminated (`08xxx` / `57Pxx`), or `/system/health` could not reach the database.',
   QUERY_TIMEOUT:

@@ -284,6 +284,12 @@ export function createJwtAuthResolver(
         isAdmin: user.is_admin,
         roleIds: [],
         userKind: user.kind,
+        ...(verified.triggerDepth !== undefined
+          ? { triggerDepth: verified.triggerDepth }
+          : {}),
+        ...(verified.triggerChainIds
+          ? { triggerChainIds: verified.triggerChainIds }
+          : {}),
       };
     },
   };

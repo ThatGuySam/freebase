@@ -1,0 +1,447 @@
+import { createHmac } from 'node:crypto';
+import { parseFilterInput } from '@baas/filters';
+import { describe, expect, it } from 'vitest';
+import { createAccessGate, mergePolicyRules } from '../access/access-gate.js';
+import type { RequestActor } from '../auth/request-actor.js';
+import type {
+  ColumnSchema,
+  SchemaRegistry,
+  TableSchema,
+} from '../schema/schema-types.js';
+import {
+  areJsonValuesEqual,
+  buildSignedWebhookHeaders,
+  computeRetryBackoffSeconds,
+  floorDateToUtcMinute,
+  hashWebhookSecret,
+  isConcealedTriggerColumn,
+  isValidCronExpression,
+  matchesCronUtc,
+  parseCronExpression,
+  projectRowForTrigger,
+  verifySignedWebhookSignature,
+  verifyWebhookSecret,
+} from './index.js';
+
+function makeColumn(
+  name: string,
+  udtName: string,
+  jsonType: ColumnSchema['jsonType'],
+  overrides: Partial<ColumnSchema> = {},
+): ColumnSchema {
+  return {
+    name,
+    dataType: udtName,
+    udtName,
+    jsonType,
+    isNullable: true,
+    hasDefault: false,
+    isPrimaryKey: name === 'id',
+    isEnum: false,
+    isLargeInteger: udtName === 'int8',
+    ...overrides,
+  };
+}
+
+function createSampleOrdersTable(): TableSchema {
+  const columns = new Map<string, ColumnSchema>([
+    ['id', makeColumn('id', 'int8', 'string', { isNullable: false })],
+    ['owner_id', makeColumn('owner_id', 'uuid', 'string')],
+    ['status', makeColumn('status', 'text', 'string', { isNullable: false })],
+    ['total', makeColumn('total', 'numeric', 'number')],
+    ['secret_notes', makeColumn('secret_notes', 'text', 'string')],
+    ['internal_cost', makeColumn('internal_cost', 'numeric', 'number')],
+  ]);
+
+  return {
+    name: 'orders',
+    schemaName: 'public',
+    routePath: '/orders',
+    routeSlug: 'orders',
+    isSystem: false,
+    isView: false,
+    isInternal: false,
+    primaryKey: ['id'],
+    columns,
+    foreignKeys: [],
+    relations: new Map(),
+  };
+}
+
+describe('cron-parser', () => {
+  it('parses wildcards, steps, ranges, comma lists, and exact integers across all 5 fields', () => {
+    const parsed = parseCronExpression('  */15   9-17/2   1,15   1-6   1-5  ');
+
+    expect(parsed.expression).toBe('*/15 9-17/2 1,15 1-6 1-5');
+    expect(Array.from(parsed.minutes).sort((a, b) => a - b)).toEqual([0, 15, 30, 45]);
+    expect(Array.from(parsed.hours).sort((a, b) => a - b)).toEqual([9, 11, 13, 15, 17]);
+    expect(Array.from(parsed.daysOfMonth).sort((a, b) => a - b)).toEqual([1, 15]);
+    expect(Array.from(parsed.months).sort((a, b) => a - b)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(Array.from(parsed.daysOfWeek).sort((a, b) => a - b)).toEqual([1, 2, 3, 4, 5]);
+    expect(parsed.isDayOfMonthWildcard).toBe(false);
+    expect(parsed.isDayOfWeekWildcard).toBe(false);
+  });
+
+  it('normalizes both 0 and 7 to Sunday (0) in day-of-week', () => {
+    const sundayZero = parseCronExpression('0 8 * * 0');
+    const sundaySeven = parseCronExpression('0 8 * * 7');
+    const friThroughSun = parseCronExpression('30 18 * * 5-7');
+
+    // 2026-11-29 is a Sunday in UTC
+    const sundayMorning = new Date('2026-11-29T08:00:45.123Z');
+    const mondayMorning = new Date('2026-11-30T08:00:00.000Z');
+    const sundayEvening = new Date('2026-11-29T18:30:00.000Z');
+
+    expect(matchesCronUtc(sundayZero, sundayMorning)).toBe(true);
+    expect(matchesCronUtc(sundaySeven, sundayMorning)).toBe(true);
+    expect(matchesCronUtc(sundaySeven, mondayMorning)).toBe(false);
+    expect(matchesCronUtc(friThroughSun, sundayEvening)).toBe(true);
+    expect(Array.from(friThroughSun.daysOfWeek).sort((a, b) => a - b)).toEqual([0, 5, 6]);
+  });
+
+  it('enforces POSIX OR semantics when both day-of-month and day-of-week are restricted, and AND when either is *', () => {
+    // Both restricted: 15th of month OR Monday (1)
+    const bothRestricted = parseCronExpression('0 12 15 * 1');
+    // 2026-11-30 is Monday the 30th -> DOW matches, DOM does not -> true (OR)
+    expect(matchesCronUtc(bothRestricted, new Date('2026-11-30T12:00:00Z'))).toBe(true);
+    // 2026-11-15 is Sunday the 15th -> DOM matches, DOW does not -> true (OR)
+    expect(matchesCronUtc(bothRestricted, new Date('2026-11-15T12:00:00Z'))).toBe(true);
+    // 2026-11-16 is Monday the 16th -> DOW matches -> true; 2026-11-17 is Tuesday the 17th -> neither matches -> false
+    expect(matchesCronUtc(bothRestricted, new Date('2026-11-17T12:00:00Z'))).toBe(false);
+
+    // Only DOM restricted: 15th of month AND * DOW
+    const domOnly = parseCronExpression('0 12 15 * *');
+    expect(matchesCronUtc(domOnly, new Date('2026-11-15T12:00:00Z'))).toBe(true);
+    expect(matchesCronUtc(domOnly, new Date('2026-11-30T12:00:00Z'))).toBe(false);
+
+    // Only DOW restricted: * DOM AND Monday (1)
+    const dowOnly = parseCronExpression('0 12 * * 1');
+    expect(matchesCronUtc(dowOnly, new Date('2026-11-30T12:00:00Z'))).toBe(true);
+    expect(matchesCronUtc(dowOnly, new Date('2026-11-15T12:00:00Z'))).toBe(false);
+  });
+
+  it('floors timestamps to the exact start of the UTC minute', () => {
+    const raw = new Date('2026-11-30T22:19:58.987Z');
+    const floored = floorDateToUtcMinute(raw);
+    expect(floored.toISOString()).toBe('2026-11-30T22:19:00.000Z');
+    expect(() => floorDateToUtcMinute(new Date('invalid'))).toThrow();
+  });
+
+  it('rejects malformed cron expressions with clear error messages', () => {
+    const invalidExpressions = [
+      '',
+      '   ',
+      '* * * *',
+      '* * * * * *',
+      '60 * * * *',
+      '* 24 * * *',
+      '* * 0 * *',
+      '* * 32 * *',
+      '* * * 0 *',
+      '* * * 13 *',
+      '* * * * 8',
+      '*/0 * * * *',
+      '*/-5 * * * *',
+      '10-5 * * * *',
+      '-1 * * * *',
+      '5/10 * * * *',
+      '1,,2 * * * *',
+      '1-2-3 * * * *',
+      '*/abc * * * *',
+    ];
+
+    for (const expr of invalidExpressions) {
+      expect(isValidCronExpression(expr)).toBe(false);
+      expect(() => parseCronExpression(expr)).toThrow();
+    }
+
+    expect(isValidCronExpression('0 2 * * *')).toBe(true);
+  });
+});
+
+describe('webhook-signer', () => {
+  const secret = 'whsec_test_signing_secret_123456';
+  const rawBody = JSON.stringify({
+    id: '6f9d2b14-4e81-4f9b-9a22-7c0e5a1d3b44',
+    event: 'data.create',
+    data: { table: 'orders', id: '42' },
+  });
+
+  it('builds deterministic signed webhook headers including X-Baas-Signature and X-Baas-Signature-256', () => {
+    const ts = 1_796_070_000;
+    const headers = buildSignedWebhookHeaders({
+      jobId: '6f9d2b14-4e81-4f9b-9a22-7c0e5a1d3b44',
+      eventType: 'data.create',
+      rawBody,
+      signingSecret: secret,
+      timestampSeconds: ts,
+    });
+
+    const expectedV1 = createHmac('sha256', secret)
+      .update(`${ts}.${rawBody}`, 'utf8')
+      .digest('hex');
+    const expectedBodyHmac = createHmac('sha256', secret)
+      .update(rawBody, 'utf8')
+      .digest('hex');
+
+    expect(headers['Content-Type']).toBe('application/json');
+    expect(headers['X-Baas-Event-Id']).toBe('6f9d2b14-4e81-4f9b-9a22-7c0e5a1d3b44');
+    expect(headers['X-Baas-Event']).toBe('data.create');
+    expect(headers['X-Baas-Timestamp']).toBe('1796070000');
+    expect(headers['X-Baas-Signature']).toBe(`t=${ts},v1=${expectedV1}`);
+    expect(headers['X-Baas-Signature-256']).toBe(expectedBodyHmac);
+  });
+
+  it('verifies valid signatures within replay tolerance and rejects tampered payloads, secrets, or stale timestamps', () => {
+    const ts = 1_796_070_000;
+    const headers = buildSignedWebhookHeaders({
+      jobId: '6f9d2b14-4e81-4f9b-9a22-7c0e5a1d3b44',
+      eventType: 'endpoint.invoke',
+      rawBody,
+      signingSecret: secret,
+      timestampSeconds: ts,
+    });
+
+    const sigHeader = headers['X-Baas-Signature'] ?? '';
+
+    expect(
+      verifySignedWebhookSignature({
+        rawBody,
+        signatureHeader: sigHeader,
+        signingSecret: secret,
+        toleranceSeconds: 300,
+        nowSeconds: ts + 120,
+      }),
+    ).toBe(true);
+
+    // Outside replay window
+    expect(
+      verifySignedWebhookSignature({
+        rawBody,
+        signatureHeader: sigHeader,
+        signingSecret: secret,
+        toleranceSeconds: 300,
+        nowSeconds: ts + 301,
+      }),
+    ).toBe(false);
+
+    // Tampered body
+    expect(
+      verifySignedWebhookSignature({
+        rawBody: `${rawBody} `,
+        signatureHeader: sigHeader,
+        signingSecret: secret,
+        toleranceSeconds: 300,
+        nowSeconds: ts,
+      }),
+    ).toBe(false);
+
+    // Wrong signing secret
+    expect(
+      verifySignedWebhookSignature({
+        rawBody,
+        signatureHeader: sigHeader,
+        signingSecret: 'wrong_secret_value_999',
+        toleranceSeconds: 300,
+        nowSeconds: ts,
+      }),
+    ).toBe(false);
+
+    // Malformed signature headers
+    expect(
+      verifySignedWebhookSignature({
+        rawBody,
+        signatureHeader: 'invalid-header',
+        signingSecret: secret,
+        nowSeconds: ts,
+      }),
+    ).toBe(false);
+
+    expect(
+      verifySignedWebhookSignature({
+        rawBody,
+        signatureHeader: `t=${ts},v1=deadbeef`,
+        signingSecret: secret,
+        nowSeconds: ts,
+      }),
+    ).toBe(false);
+  });
+
+  it('hashes and verifies incoming automation webhook_secret in constant time', () => {
+    const plain = 'incoming-webhook-secret-xyz';
+    const hash = hashWebhookSecret(plain);
+
+    expect(hash).toMatch(/^[0-9a-f]{64}$/);
+    expect(verifyWebhookSecret(plain, hash)).toBe(true);
+    expect(verifyWebhookSecret(plain, hash.toUpperCase())).toBe(true);
+    expect(verifyWebhookSecret('incoming-webhook-secret-wrong', hash)).toBe(false);
+    expect(verifyWebhookSecret('', hash)).toBe(false);
+    expect(verifyWebhookSecret(plain, 'not-a-sha256-hex')).toBe(false);
+  });
+});
+
+describe('row-policy-projector & trigger helpers', () => {
+  const ownerId = '11111111-1111-4111-8111-111111111111';
+  const otherId = '22222222-2222-4222-8222-222222222222';
+
+  it('projects full readable & rule-masked scalar columns on create, update, AND delete (omitting disallowed fields)', async () => {
+    const table = createSampleOrdersTable();
+    const schemaRegistry: SchemaRegistry = {
+      schemaName: 'public',
+      tables: new Map([[table.name, table]]),
+      userRouteMap: new Map([[table.routeSlug, table]]),
+      systemRouteMap: new Map(),
+      warnings: [],
+      refreshedAt: new Date().toISOString(),
+    };
+
+    const accessGate = createAccessGate({
+      bootstrapOpenAccess: false,
+      policyProvider: {
+        getRulesForActor: () => [
+          {
+            table: 'orders',
+            action: 'read',
+            fields: ['id', 'owner_id', 'status', 'total', 'secret_notes'],
+            rowFilter: { owner_id: { _equals: '$CURRENT_USER' } },
+          },
+          {
+            table: 'orders',
+            action: 'read',
+            fields: ['id', 'status', 'total'],
+            rowFilter: { status: { _equals: 'paid' } },
+          },
+        ],
+      },
+    });
+
+    const viewerActor: RequestActor = {
+      userId: otherId,
+      isAdmin: false,
+      roleIds: [],
+      userKind: 'ai',
+    };
+
+    const rawRow = {
+      id: '42',
+      owner_id: ownerId,
+      status: 'paid',
+      total: '199.95',
+      secret_notes: 'VIP discount code',
+      internal_cost: '80.00',
+    };
+
+    // Viewer matches rule 2 (status = 'paid'), NOT rule 1 (owner_id = $CURRENT_USER):
+    // - internal_cost is not in allowedFields -> omitted completely
+    // - owner_id and secret_notes are in allowedFields via rule 1, but masked to null on this row!
+    // - Even on 'delete' (useSnapshot: true), full readable/masked row is returned (not PK-only)
+    const projectedDelete = await projectRowForTrigger({
+      tableSchema: table,
+      row: rawRow,
+      runAs: 'user',
+      targetActor: viewerActor,
+      triggerFilter: parseFilterInput({ status: { _equals: 'paid' } }),
+      useSnapshot: true,
+      accessGate,
+      schemaRegistry,
+    });
+
+    expect(projectedDelete).toEqual({
+      id: '42',
+      owner_id: null,
+      status: 'paid',
+      total: '199.95',
+      secret_notes: null,
+    });
+    expect(projectedDelete).not.toHaveProperty('internal_cost');
+
+    // Trigger filter referencing masked secret_notes cannot leak hidden column values
+    const blockedByMask = await projectRowForTrigger({
+      tableSchema: table,
+      row: rawRow,
+      runAs: 'user',
+      targetActor: viewerActor,
+      triggerFilter: parseFilterInput({
+        secret_notes: { _contains: 'VIP' },
+      }),
+      useSnapshot: false,
+      accessGate,
+      schemaRegistry,
+    });
+    expect(blockedByMask).toBeNull();
+  });
+
+  it('strips write-only and concealed columns when run_as is "none"', async () => {
+    const triggersTable: TableSchema = {
+      name: 'system_triggers',
+      schemaName: 'public',
+      routePath: '/system/triggers',
+      routeSlug: 'triggers',
+      isSystem: true,
+      isView: false,
+      isInternal: false,
+      primaryKey: ['id'],
+      columns: new Map<string, ColumnSchema>([
+        ['id', makeColumn('id', 'uuid', 'string', { isNullable: false })],
+        ['name', makeColumn('name', 'text', 'string', { isNullable: false })],
+        [
+          'signing_secret',
+          makeColumn('signing_secret', 'text', 'string', { isNullable: false }),
+        ],
+        ['webhook_secret_hash', makeColumn('webhook_secret_hash', 'text', 'string')],
+      ]),
+      foreignKeys: [],
+      relations: new Map(),
+    };
+
+    const schemaRegistry: SchemaRegistry = {
+      schemaName: 'public',
+      tables: new Map([[triggersTable.name, triggersTable]]),
+      userRouteMap: new Map(),
+      systemRouteMap: new Map([[triggersTable.routeSlug, triggersTable]]),
+      warnings: [],
+      refreshedAt: new Date().toISOString(),
+    };
+
+    const accessGate = createAccessGate({ bootstrapOpenAccess: false });
+
+    const projected = await projectRowForTrigger({
+      tableSchema: triggersTable,
+      row: {
+        id: '6f9d2b14-4e81-4f9b-9a22-7c0e5a1d3b44',
+        name: 'Order Paid',
+        signing_secret: 'top-secret',
+        webhook_secret_hash: 'deadbeef',
+        webhook_secret: 'plain-secret',
+      },
+      runAs: 'none',
+      targetActor: { userId: null, isAdmin: false, roleIds: [] },
+      triggerFilter: parseFilterInput({ name: { _equals: 'Order Paid' } }),
+      useSnapshot: false,
+      accessGate,
+      schemaRegistry,
+    });
+
+    expect(projected).toEqual({
+      id: '6f9d2b14-4e81-4f9b-9a22-7c0e5a1d3b44',
+      name: 'Order Paid',
+    });
+    expect(isConcealedTriggerColumn('system_settings', 'id')).toBe(true);
+    expect(isConcealedTriggerColumn('system_users', 'password_hash')).toBe(true);
+    expect(isConcealedTriggerColumn('system_triggers', 'signing_secret')).toBe(true);
+    expect(mergePolicyRules([])).toMatchObject({ allowed: false });
+  });
+
+  it('compares deep JSON values canonically for watch_columns and computes exponential retry backoff', () => {
+    expect(areJsonValuesEqual({ a: 1, b: [2, 3] }, { b: [2, 3], a: 1 })).toBe(true);
+    expect(areJsonValuesEqual({ a: 1, b: [2, 3] }, { a: 1, b: [3, 2] })).toBe(false);
+    expect(areJsonValuesEqual('42', '42')).toBe(true);
+    expect(areJsonValuesEqual(undefined, null)).toBe(true);
+
+    expect(computeRetryBackoffSeconds(1)).toBe(2);
+    expect(computeRetryBackoffSeconds(2)).toBe(4);
+    expect(computeRetryBackoffSeconds(3)).toBe(8);
+    expect(computeRetryBackoffSeconds(4)).toBe(16);
+    expect(computeRetryBackoffSeconds(10)).toBe(300);
+  });
+});

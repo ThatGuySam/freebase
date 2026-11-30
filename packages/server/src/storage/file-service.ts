@@ -132,8 +132,8 @@ export function createFileService(deps: FileServiceDependencies): FileService {
 
       let committed: { record: Record<string, unknown>; event: WriteLifecycleEvent };
       try {
-        committed = await deps.dbClient.withTimeout((trx) =>
-          insertUploadedSystemFileInTransaction(
+        committed = await deps.dbClient.withTimeout(async (trx) => {
+          const uploaded = await insertUploadedSystemFileInTransaction(
             trx,
             {
               id: fileId,
@@ -149,8 +149,14 @@ export function createFileService(deps: FileServiceDependencies): FileService {
               hasMetadata: parsedSummary.hasMetadata,
             },
             writeCtx,
-          ),
-        );
+          );
+          for (const plugin of deps.plugins) {
+            if (plugin.onBeforeCommit) {
+              await plugin.onBeforeCommit(trx, [uploaded.event]);
+            }
+          }
+          return uploaded;
+        });
       } catch (err) {
         await deps.storageAdapter.deleteObject(finalStorageKey).catch(() => undefined);
         throw mapDatabaseError(err);
