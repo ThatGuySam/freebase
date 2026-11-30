@@ -147,17 +147,6 @@ describe('Schema Builder API (/system/schema/*) Real-Postgres Integration', () =
   beforeAll(async () => {
     pg = await startTestPostgres();
 
-    // Ensure system_jobs exists alongside system_sessions and system_password_resets
-    // so internal table concealment is verified against all internal system tables.
-    await pg.pool.query(`
-      CREATE TABLE system_jobs (
-        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-        job_type text NOT NULL,
-        payload jsonb NOT NULL DEFAULT '{}'::jsonb,
-        created_at timestamptz NOT NULL DEFAULT now()
-      );
-    `);
-
     server = await createBaasServer({
       config: {
         databaseUrl: pg.connectionString,
@@ -269,7 +258,7 @@ describe('Schema Builder API (/system/schema/*) Real-Postgres Integration', () =
       const tableNames = snapshot.tables.map((t) => t.name);
       expect(tableNames).not.toContain('system_sessions');
       expect(tableNames).not.toContain('system_password_resets');
-      expect(tableNames).not.toContain('system_jobs');
+      expect(tableNames).not.toContain('system_relations');
 
       const systemUsers = snapshot.tables.find((t) => t.name === 'system_users');
       expect(systemUsers).toBeDefined();
@@ -277,6 +266,14 @@ describe('Schema Builder API (/system/schema/*) Real-Postgres Integration', () =
       expect(columnNames).toContain('id');
       expect(columnNames).toContain('email');
       expect(columnNames).not.toContain('password_hash');
+
+      const systemTriggers = snapshot.tables.find((t) => t.name === 'system_triggers');
+      expect(systemTriggers).toBeDefined();
+      const triggerColumnNames = (systemTriggers?.columns ?? []).map((c) => c.name);
+      expect(triggerColumnNames).toContain('id');
+      expect(triggerColumnNames).toContain('target_url');
+      expect(triggerColumnNames).not.toContain('signing_secret');
+      expect(triggerColumnNames).not.toContain('webhook_secret_hash');
     });
 
     it('rejects creating, renaming, altering, or deleting system_* tables with 403 RESERVED_TABLE', async () => {

@@ -15,6 +15,7 @@ import {
   IMMUTABLE_SYSTEM_FILE_COLUMNS,
   IMMUTABLE_SYSTEM_SETTINGS_COLUMNS,
   IMMUTABLE_SYSTEM_TABLE_COLUMNS,
+  IMMUTABLE_SYSTEM_TRIGGER_COLUMNS,
 } from '../write-engine/write-executor.js';
 
 export type OpenApiDocument = Record<string, unknown>;
@@ -36,6 +37,7 @@ export interface OpenApiPermissionsSnapshot {
   canManageSchema?: boolean;
   canBatch: boolean;
   canUseMcp?: boolean;
+  canInvokeAutomations?: boolean;
   tables: ReadonlyMap<string, OpenApiTablePermissions>;
 }
 
@@ -74,6 +76,9 @@ const RESERVED_PLATFORM_PATHS: ReadonlySet<string> = new Set([
   '/system/api-tokens',
   '/system/mcp',
   '/system/websockets',
+  '/system/automations',
+  '/system/automations/{idOrSlug}',
+  '/system/jobs/{id}/retry',
 ]);
 
 function setSafeProperty(
@@ -100,11 +105,15 @@ export async function generateScopedOpenApiDocument(
   options?: Omit<OpenApiGeneratorOptions, 'permissions'>,
 ): Promise<OpenApiDocument> {
   const includeSystemTables = options?.enableSystemTables !== false;
-  const [canRefreshSchema, canManageSchema, canBatch] = await Promise.all([
-    accessGate.authorizeSystemAction(actor, 'schema:refresh'),
-    accessGate.authorizeSystemAction(actor, 'schema:manage'),
-    accessGate.authorizeSystemAction(actor, 'batch'),
-  ]);
+  const [canRefreshSchema, canManageSchema, canBatch, automationsCreateDecision] =
+    await Promise.all([
+      accessGate.authorizeSystemAction(actor, 'schema:refresh'),
+      accessGate.authorizeSystemAction(actor, 'schema:manage'),
+      accessGate.authorizeSystemAction(actor, 'batch'),
+      includeSystemTables && !actor.isAdmin
+        ? accessGate.authorizeTableAction(actor, 'system_automations', 'create')
+        : Promise.resolve(DENIED_ACTION_PERMISSION),
+    ]);
 
   const tables = new Map<string, OpenApiTablePermissions>();
 
@@ -148,6 +157,8 @@ export async function generateScopedOpenApiDocument(
       canManageSchema,
       canBatch,
       canUseMcp: actor.isAdmin || actor.userKind === 'ai',
+      canInvokeAutomations:
+        includeSystemTables && (actor.isAdmin || automationsCreateDecision.allowed),
       tables,
     },
   });
@@ -189,15 +200,24 @@ export function generateOpenApiDocument(
     const isSystemApiTokens = table.name === 'system_api_tokens';
     const isSystemSettings = table.name === 'system_settings';
     const isSystemTables = table.name === 'system_tables';
+    const isSystemTriggers = table.name === 'system_triggers';
+    const isSystemJobs = table.name === 'system_jobs';
     const disallowDirectCreate =
-      isSystemFiles || isSystemApiTokens || isSystemSettings || isSystemTables;
+      isSystemFiles ||
+      isSystemApiTokens ||
+      isSystemSettings ||
+      isSystemTables ||
+      isSystemJobs;
+    const disallowDirectUpdate = isSystemJobs;
     const disallowDirectDelete = isSystemSettings || isSystemTables;
 
     const canRead = permissions ? tablePerms?.read.allowed === true : true;
     const canCreate =
       !table.isView && (permissions ? tablePerms?.create.allowed === true : true);
-    const canUpdate =
+    const rawCanUpdate =
       !table.isView && (permissions ? tablePerms?.update.allowed === true : true);
+    const canUpdate = !disallowDirectUpdate && rawCanUpdate;
+    const canRetryJob = isSystemJobs && rawCanUpdate;
     const canDelete =
       !table.isView &&
       !disallowDirectDelete &&
@@ -208,13 +228,16 @@ export function generateOpenApiDocument(
       ? canCreate
       : !disallowDirectCreate && canCreate;
 
-    if (!canRead && !effectiveCanCreate && !canUpdate && !canDelete) {
+    if (!canRead && !effectiveCanCreate && !canUpdate && !canDelete && !canRetryJob) {
       continue;
     }
 
     const baseName = allocateUniqueBaseName(toPascalCase(table.name), usedNames);
     const rowSchemaName = `${baseName}Row`;
     const writeSchemaName = `${baseName}WriteInput`;
+    const updateSchemaName = isSystemTriggers
+      ? `${baseName}UpdateInput`
+      : writeSchemaName;
 
     const readAllowedFields: ReadonlySet<string> | '*' = permissions
       ? (tablePerms?.read.allowedFields ?? EMPTY_FIELD_SET)
@@ -227,26 +250,65 @@ export function generateOpenApiDocument(
       buildTableRowSchema(table, canRead, readAllowedFields),
     );
 
-    const needsWriteSchema = disallowDirectCreate ? canUpdate : canCreate || canUpdate;
-    if (needsWriteSchema) {
-      const writeAllowedFields = resolveWriteAllowedFields(
-        permissions,
-        tablePerms,
-        disallowDirectCreate ? false : canCreate,
-        canUpdate,
-      );
-      usedNames.add(writeSchemaName);
-      setSafeProperty(
-        schemas,
-        writeSchemaName,
-        buildTableWriteInputSchema(
-          table,
-          writeAllowedFields,
-          schemaRegistry,
-          includeSystemTables,
+    if (isSystemTriggers) {
+      if (canCreate) {
+        const createAllowedFields: ReadonlySet<string> | '*' = permissions
+          ? (tablePerms?.create.allowedFields ?? EMPTY_FIELD_SET)
+          : '*';
+        usedNames.add(writeSchemaName);
+        setSafeProperty(
+          schemas,
+          writeSchemaName,
+          buildTableWriteInputSchema(
+            table,
+            createAllowedFields,
+            schemaRegistry,
+            includeSystemTables,
+            permissions,
+            'create',
+          ),
+        );
+      }
+      if (canUpdate) {
+        const updateAllowedFields: ReadonlySet<string> | '*' = permissions
+          ? (tablePerms?.update.allowedFields ?? EMPTY_FIELD_SET)
+          : '*';
+        usedNames.add(updateSchemaName);
+        setSafeProperty(
+          schemas,
+          updateSchemaName,
+          buildTableWriteInputSchema(
+            table,
+            updateAllowedFields,
+            schemaRegistry,
+            includeSystemTables,
+            permissions,
+            'update',
+          ),
+        );
+      }
+    } else {
+      const needsWriteSchema = disallowDirectCreate ? canUpdate : canCreate || canUpdate;
+      if (needsWriteSchema) {
+        const writeAllowedFields = resolveWriteAllowedFields(
           permissions,
-        ),
-      );
+          tablePerms,
+          disallowDirectCreate ? false : canCreate,
+          canUpdate,
+        );
+        usedNames.add(writeSchemaName);
+        setSafeProperty(
+          schemas,
+          writeSchemaName,
+          buildTableWriteInputSchema(
+            table,
+            writeAllowedFields,
+            schemaRegistry,
+            includeSystemTables,
+            permissions,
+          ),
+        );
+      }
     }
 
     if (isSystemSettings) {
@@ -268,10 +330,11 @@ export function generateOpenApiDocument(
       table,
       rowSchemaName,
       writeSchemaName,
+      updateSchemaName,
       {
         canRead,
         canCreate: disallowDirectCreate ? false : canCreate,
-        canFilterUpdate: isSystemTables ? canUpdate : false,
+        canFilterUpdate: isSystemTables || isSystemTriggers ? canUpdate : false,
         canDelete,
       },
     );
@@ -301,7 +364,7 @@ export function generateOpenApiDocument(
         const singleRecordPathItem = buildSingleRecordPathItem(
           table,
           rowSchemaName,
-          writeSchemaName,
+          updateSchemaName,
           {
             canRead,
             canUpdate,
@@ -319,6 +382,14 @@ export function generateOpenApiDocument(
         paths,
         '/system/files/{id}/content',
         buildSystemFilesContentPathItem(),
+      );
+    }
+
+    if (isSystemJobs && canRetryJob) {
+      setSafeProperty(
+        paths,
+        '/system/jobs/{id}/retry',
+        buildSystemJobsRetryPathItem(rowSchemaName),
       );
     }
   }
@@ -423,6 +494,7 @@ function buildTableWriteInputSchema(
   schemaRegistry: SchemaRegistry,
   includeSystemTables: boolean,
   permissions?: OpenApiPermissionsSnapshot,
+  mode?: 'create' | 'update',
 ): Record<string, unknown> {
   const properties: Record<string, unknown> = {};
 
@@ -445,6 +517,12 @@ function buildTableWriteInputSchema(
     if (table.name === 'system_tables' && IMMUTABLE_SYSTEM_TABLE_COLUMNS.has(colName)) {
       continue;
     }
+    if (
+      table.name === 'system_triggers' &&
+      (IMMUTABLE_SYSTEM_TRIGGER_COLUMNS.has(colName) || colName === 'webhook_secret_hash')
+    ) {
+      continue;
+    }
     if (allowedFields !== '*' && !allowedFields.has(colName)) {
       continue;
     }
@@ -463,6 +541,27 @@ function buildTableWriteInputSchema(
       maxLength: 256,
       description: 'Plaintext password hashed server-side before saving',
     });
+  }
+
+  if (table.name === 'system_triggers') {
+    if (allowedFields === '*' || allowedFields.has('signing_secret')) {
+      setSafeProperty(properties, 'signing_secret', {
+        type: 'string',
+      });
+    }
+    if (
+      allowedFields === '*' ||
+      allowedFields.has('webhook_secret') ||
+      allowedFields.has('webhook_secret_hash')
+    ) {
+      setSafeProperty(properties, 'webhook_secret', {
+        type: ['string', 'null'],
+        minLength: 8,
+        maxLength: 512,
+        description:
+          'Plaintext incoming endpoint secret hashed server-side into webhook_secret_hash',
+      });
+    }
   }
 
   for (const [relName, rel] of table.relations.entries()) {
@@ -488,7 +587,8 @@ function buildTableWriteInputSchema(
       targetTable.name === 'system_files' ||
       targetTable.name === 'system_api_tokens' ||
       targetTable.name === 'system_settings' ||
-      targetTable.name === 'system_tables';
+      targetTable.name === 'system_tables' ||
+      targetTable.name === 'system_jobs';
     const targetCanCreate =
       !isTargetSpecialCreate && targetPerms?.create.allowed === true;
 
@@ -637,9 +737,38 @@ function buildTableWriteInputSchema(
     });
   }
 
+  if (table.name === 'system_triggers' && mode === 'create') {
+    const required: string[] = [];
+    for (const [colName, colSchema] of table.columns.entries()) {
+      if (
+        Object.prototype.hasOwnProperty.call(properties, colName) &&
+        !colSchema.isNullable &&
+        !colSchema.hasDefault
+      ) {
+        required.push(colName);
+      }
+    }
+    if (
+      Object.prototype.hasOwnProperty.call(properties, 'signing_secret') &&
+      !required.includes('signing_secret')
+    ) {
+      required.push('signing_secret');
+    }
+    return {
+      type: 'object',
+      description: `Write payload for table "${table.name}"`,
+      properties,
+      ...(required.length > 0 ? { required } : {}),
+      additionalProperties: false,
+    };
+  }
+
   return {
     type: 'object',
-    description: `Write payload for table "${table.name}"`,
+    description:
+      mode === 'update'
+        ? `Update payload for table "${table.name}"`
+        : `Write payload for table "${table.name}"`,
     properties,
     additionalProperties: false,
   };
@@ -798,6 +927,7 @@ function buildCollectionPathItem(
   table: TableSchema,
   rowSchemaName: string,
   writeSchemaName: string,
+  updateSchemaName: string,
   ops: CollectionOperationFlags,
 ): Record<string, unknown> {
   const tag = table.isSystem ? 'System Tables' : 'Tables';
@@ -891,7 +1021,7 @@ function buildCollectionPathItem(
         content: {
           'application/json': {
             schema: {
-              $ref: `#/components/schemas/${writeSchemaName}`,
+              $ref: `#/components/schemas/${updateSchemaName}`,
             },
           },
         },
@@ -1572,9 +1702,142 @@ function buildPlatformPaths(
     if (!permissions || permissions.canUseMcp !== false) {
       paths['/system/mcp'] = buildSystemMcpPathItem();
     }
+
+    if (!permissions || permissions.canInvokeAutomations === true) {
+      paths['/system/automations/{idOrSlug}'] = buildSystemAutomationsInvokePathItem();
+    }
   }
 
   return paths;
+}
+
+function buildSystemAutomationsInvokePathItem(): Record<string, unknown> {
+  return {
+    post: {
+      tags: ['Triggers & Automations'],
+      summary: 'Invoke an enabled endpoint automation trigger by ID or slug',
+      parameters: [
+        {
+          name: 'idOrSlug',
+          in: 'path',
+          required: true,
+          description: 'Trigger UUID or custom endpoint slug',
+          schema: { type: 'string' },
+        },
+        {
+          name: 'X-Automation-Secret',
+          in: 'header',
+          required: false,
+          description:
+            'Optional incoming automation secret when endpoint_auth is "secret"',
+          schema: { type: 'string' },
+        },
+      ],
+      requestBody: {
+        required: false,
+        content: {
+          'application/json': {
+            schema: {
+              type: 'object',
+              additionalProperties: true,
+            },
+          },
+        },
+      },
+      responses: {
+        '200': {
+          description: 'Synchronous automation execution completed',
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                required: ['data'],
+                properties: {
+                  data: {
+                    type: 'object',
+                    required: ['job_id', 'status', 'result'],
+                    properties: {
+                      job_id: { type: 'string', format: 'uuid' },
+                      status: { type: 'string', enum: ['completed'] },
+                      result: {},
+                    },
+                    additionalProperties: false,
+                  },
+                },
+                additionalProperties: false,
+              },
+            },
+          },
+        },
+        '202': {
+          description: 'Asynchronous automation job queued for delivery',
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                required: ['data'],
+                properties: {
+                  data: {
+                    type: 'object',
+                    required: ['job_id', 'status'],
+                    properties: {
+                      job_id: { type: 'string', format: 'uuid' },
+                      status: { type: 'string', enum: ['pending'] },
+                    },
+                    additionalProperties: false,
+                  },
+                },
+                additionalProperties: false,
+              },
+            },
+          },
+        },
+        '401': errorResponseRef('Authentication or valid automation secret required'),
+        '404': errorResponseRef(
+          'Automation endpoint not found, disabled, or access denied',
+        ),
+        '502': errorResponseRef('Upstream target URL returned a non-2xx response'),
+        '504': errorResponseRef('Upstream target URL timed out'),
+      },
+    },
+  };
+}
+
+function buildSystemJobsRetryPathItem(rowSchemaName: string): Record<string, unknown> {
+  return {
+    post: {
+      tags: ['Triggers & Automations'],
+      summary: 'Replay a failed trigger delivery job immediately',
+      parameters: [
+        {
+          name: 'id',
+          in: 'path',
+          required: true,
+          description: 'UUID of the failed system_jobs record to retry',
+          schema: { type: 'string', format: 'uuid' },
+        },
+      ],
+      responses: {
+        '200': {
+          description: 'Reset job queued for immediate retry',
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                required: ['data'],
+                properties: {
+                  data: { $ref: `#/components/schemas/${rowSchemaName}` },
+                },
+                additionalProperties: false,
+              },
+            },
+          },
+        },
+        '404': errorResponseRef('Job not found or retry access denied'),
+        '409': errorResponseRef('Job is not in failed status'),
+      },
+    },
+  };
 }
 
 function buildSystemApiTokensMintPathItem(
@@ -2393,14 +2656,19 @@ function allocateUniqueBaseName(
   candidate: string,
   usedNames: ReadonlySet<string>,
 ): string {
-  if (!usedNames.has(`${candidate}Row`) && !usedNames.has(`${candidate}WriteInput`)) {
+  if (
+    !usedNames.has(`${candidate}Row`) &&
+    !usedNames.has(`${candidate}WriteInput`) &&
+    !usedNames.has(`${candidate}UpdateInput`)
+  ) {
     return candidate;
   }
 
   let suffix = 2;
   while (
     usedNames.has(`${candidate}${suffix}Row`) ||
-    usedNames.has(`${candidate}${suffix}WriteInput`)
+    usedNames.has(`${candidate}${suffix}WriteInput`) ||
+    usedNames.has(`${candidate}${suffix}UpdateInput`)
   ) {
     suffix += 1;
   }

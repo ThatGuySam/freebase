@@ -117,13 +117,6 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
 
       CREATE INDEX idx_article_comments_article_id
         ON article_comments (article_id);
-
-      CREATE TABLE system_jobs (
-        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-        job_type text NOT NULL,
-        payload jsonb NOT NULL DEFAULT '{}'::jsonb,
-        created_at timestamptz NOT NULL DEFAULT now()
-      );
     `);
 
     server = await createBaasServer({
@@ -271,12 +264,8 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
       }
     });
 
-    it('conceals internal tables (/system/sessions, /system/password_resets, /system/jobs) with 404 NOT_FOUND even for admin', async () => {
-      await pg.pool.query(
-        `INSERT INTO system_jobs (job_type, payload) VALUES ('send_digest', '{"ok":true}'::jsonb)`,
-      );
-
-      const internalSlugs = ['sessions', 'password_resets', 'jobs'];
+    it('conceals internal tables (/system/sessions, /system/password_resets, /system/relations) with 404 NOT_FOUND even for admin', async () => {
+      const internalSlugs = ['sessions', 'password_resets', 'relations'];
 
       for (const slug of internalSlugs) {
         const listRes = await request(server.app)
@@ -306,7 +295,7 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
       const paths = Object.keys(readBody<OpenApiDocument>(openApiRes).paths);
       expect(paths).not.toContain('/system/sessions');
       expect(paths).not.toContain('/system/password_resets');
-      expect(paths).not.toContain('/system/jobs');
+      expect(paths).not.toContain('/system/relations');
     });
   });
 
@@ -621,6 +610,8 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
         '/articles',
         `/articles/${adminPublishedArticleId}`,
         '/system/users',
+        '/system/jobs',
+        '/system/triggers',
       ]) {
         const res = await request(server.app).get(path);
         expect(res.status).toBe(404);
@@ -646,6 +637,8 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
         '/articles',
         `/articles/${adminPublishedArticleId}`,
         '/system/users',
+        '/system/jobs',
+        '/system/triggers',
       ]) {
         const res = await request(server.app)
           .get(path)

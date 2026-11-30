@@ -334,6 +334,7 @@ describe('WebSockets Milestone — system_settings, system_tables & ws://<host>/
       'system_policies',
       'system_role_policies',
       'system_roles',
+      'system_triggers',
       'system_user_policies',
       'system_user_roles',
       'system_users',
@@ -350,6 +351,7 @@ describe('WebSockets Milestone — system_settings, system_tables & ws://<host>/
     expect(syncedNames).not.toContain('system_relations');
     expect(syncedNames).not.toContain('system_settings');
     expect(syncedNames).not.toContain('system_tables');
+    expect(syncedNames).not.toContain('system_jobs');
 
     // 1c. GET /system/schema surfaces websocketsEnabled on each table and omits id on system_settings
     const schemaRes = await request(server.app)

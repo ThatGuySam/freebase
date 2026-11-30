@@ -9,6 +9,7 @@ import type {
   SchemaRegistry,
 } from '../schema/schema-types.js';
 import type { StorageAdapter } from '../storage/storage-types.js';
+import type { TriggerService } from '../triggers/trigger-types.js';
 
 export const SUPPORTED_MCP_PROTOCOL_VERSIONS = ['2025-03-26', '2024-11-05'] as const;
 
@@ -113,6 +114,7 @@ export interface McpServerDependencies {
   storageAdapter?: StorageAdapter;
   plugins?: readonly ServerPlugin[];
   polymorphicRelations?: PolymorphicRelationConfig[];
+  triggerService?: TriggerService;
 }
 
 export interface McpServer {

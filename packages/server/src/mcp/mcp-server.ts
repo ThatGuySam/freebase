@@ -39,6 +39,7 @@ import {
   IMMUTABLE_SYSTEM_FILE_COLUMNS,
   IMMUTABLE_SYSTEM_SETTINGS_COLUMNS,
   IMMUTABLE_SYSTEM_TABLE_COLUMNS,
+  IMMUTABLE_SYSTEM_TRIGGER_COLUMNS,
   type BatchOperationInput,
   type WriteContext,
 } from '../write-engine/index.js';
@@ -79,6 +80,8 @@ interface CallerCapabilitiesSnapshot {
   canDeleteAny: boolean;
   canBatch: boolean;
   canManageSchema: boolean;
+  canInvokeAutomations: boolean;
+  canRetryJob: boolean;
 }
 
 interface RawTableAccessInfo {
@@ -151,6 +154,7 @@ export function createMcpServer(deps: McpServerDependencies): McpServer {
       let canCreateAny = false;
       let canUpdateAny = false;
       let canDeleteAny = false;
+      let canRetryJob = false;
 
       for (const table of candidateTables) {
         const readDecision = await deps.accessGate.authorizeTableAction(
@@ -165,7 +169,10 @@ export function createMcpServer(deps: McpServerDependencies): McpServer {
           table.name === 'system_files' ||
           table.name === 'system_api_tokens' ||
           table.name === 'system_settings' ||
-          table.name === 'system_tables';
+          table.name === 'system_tables' ||
+          table.name === 'system_jobs';
+
+        const disallowDirectUpdate = table.isView || table.name === 'system_jobs';
 
         const disallowDirectDelete =
           table.isView ||
@@ -181,7 +188,7 @@ export function createMcpServer(deps: McpServerDependencies): McpServer {
               executor,
             );
 
-        const updateDecision: AccessDecision | undefined = table.isView
+        const updateDecision: AccessDecision | undefined = disallowDirectUpdate
           ? undefined
           : await deps.accessGate.authorizeTableAction(
               actor,
@@ -189,6 +196,18 @@ export function createMcpServer(deps: McpServerDependencies): McpServer {
               'update',
               executor,
             );
+
+        if (table.name === 'system_jobs') {
+          const jobsUpdateDecision = await deps.accessGate.authorizeTableAction(
+            actor,
+            'system_jobs',
+            'update',
+            executor,
+          );
+          if (jobsUpdateDecision.allowed) {
+            canRetryJob = true;
+          }
+        }
 
         const deleteDecision: AccessDecision | undefined = disallowDirectDelete
           ? undefined
@@ -263,14 +282,20 @@ export function createMcpServer(deps: McpServerDependencies): McpServer {
             !actor.isAdmin &&
             (col.name === 'is_admin' || col.name === 'kind');
 
+          const isImmutableSystemTriggerCol =
+            table.name === 'system_triggers' &&
+            IMMUTABLE_SYSTEM_TRIGGER_COLUMNS.has(col.name);
+
           const creatableField =
             canCreate &&
             !isAdminOnlySystemUsersColumn &&
+            !isImmutableSystemTriggerCol &&
             (createDecision.allowedFields === '*' ||
               createDecision.allowedFields.has(col.name));
 
           const isImmutableOnUpdate =
             isAdminOnlySystemUsersColumn ||
+            isImmutableSystemTriggerCol ||
             (table.name === 'system_files' &&
               IMMUTABLE_SYSTEM_FILE_COLUMNS.has(col.name)) ||
             (table.name === 'system_api_tokens' &&
@@ -289,6 +314,34 @@ export function createMcpServer(deps: McpServerDependencies): McpServer {
           if (creatableField || updatableField) {
             writableColumns.push(col.name);
             writableColumnNames.add(col.name);
+          }
+        }
+
+        if (table.name === 'system_triggers') {
+          const canWriteSigningSecret =
+            (canCreate &&
+              (createDecision.allowedFields === '*' ||
+                createDecision.allowedFields.has('signing_secret'))) ||
+            (canUpdate &&
+              (updateDecision.allowedFields === '*' ||
+                updateDecision.allowedFields.has('signing_secret')));
+          if (canWriteSigningSecret && !writableColumnNames.has('signing_secret')) {
+            writableColumns.push('signing_secret');
+            writableColumnNames.add('signing_secret');
+          }
+
+          const canWriteWebhookSecret =
+            (canCreate &&
+              (createDecision.allowedFields === '*' ||
+                createDecision.allowedFields.has('webhook_secret') ||
+                createDecision.allowedFields.has('webhook_secret_hash'))) ||
+            (canUpdate &&
+              (updateDecision.allowedFields === '*' ||
+                updateDecision.allowedFields.has('webhook_secret') ||
+                updateDecision.allowedFields.has('webhook_secret_hash')));
+          if (canWriteWebhookSecret && !writableColumnNames.has('webhook_secret')) {
+            writableColumns.push('webhook_secret');
+            writableColumnNames.add('webhook_secret');
           }
         }
 
@@ -381,6 +434,17 @@ export function createMcpServer(deps: McpServerDependencies): McpServer {
         'schema:manage',
         executor,
       );
+      const canInvokeAutomations = allowSystemTables
+        ? actor.isAdmin ||
+          (
+            await deps.accessGate.authorizeTableAction(
+              actor,
+              'system_automations',
+              'create',
+              executor,
+            )
+          ).allowed
+        : false;
 
       return {
         tables,
@@ -390,6 +454,8 @@ export function createMcpServer(deps: McpServerDependencies): McpServer {
         canDeleteAny,
         canBatch,
         canManageSchema,
+        canInvokeAutomations,
+        canRetryJob: allowSystemTables && canRetryJob,
       };
     });
   };
@@ -604,6 +670,13 @@ export function createMcpServer(deps: McpServerDependencies): McpServer {
               { table: 'system_tables' },
             );
           }
+          if (table.name === 'system_jobs') {
+            throw new AppError(
+              'BAD_REQUEST',
+              'system_jobs rows are managed by the trigger engine and cannot be created or updated directly',
+              { table: 'system_jobs' },
+            );
+          }
           throw new AppError(
             'BAD_REQUEST',
             'Nested delete operations via MCP require confirmDelete: true',
@@ -652,6 +725,13 @@ export function createMcpServer(deps: McpServerDependencies): McpServer {
           }
           if (table.isView) {
             throw new AppError('READ_ONLY_VIEW', `View "${table.name}" is read-only`);
+          }
+          if (table.name === 'system_jobs') {
+            throw new AppError(
+              'BAD_REQUEST',
+              'system_jobs rows are managed by the trigger engine and cannot be created or updated directly',
+              { table: 'system_jobs' },
+            );
           }
           throw new AppError(
             'BAD_REQUEST',
@@ -864,6 +944,16 @@ export function createMcpServer(deps: McpServerDependencies): McpServer {
               action: stepAction,
             });
           }
+          if (
+            target.name === 'system_jobs' &&
+            (stepAction === 'create' || stepAction === 'update')
+          ) {
+            throw new AppError(
+              'BAD_REQUEST',
+              'system_jobs rows are managed by the trigger engine and cannot be created or updated directly',
+              { stepIndex: i, table: 'system_jobs', action: stepAction },
+            );
+          }
         }
 
         if (
@@ -966,6 +1056,32 @@ export function createMcpServer(deps: McpServerDependencies): McpServer {
           confirmDelete,
         });
         return { data: deleted };
+      }
+
+      case 'invoke_automation': {
+        if (!deps.config.enableSystemTables || !deps.triggerService) {
+          throw new AppError('NOT_FOUND');
+        }
+        const idOrSlug = requireNonEmptyStringArg(args, 'idOrSlug');
+        const payload =
+          args.payload === undefined || args.payload === null
+            ? undefined
+            : requirePlainObjectArg(args, 'payload');
+        const result = await deps.triggerService.invokeAutomation({
+          idOrSlug,
+          actor,
+          body: payload,
+        });
+        return { data: result.data };
+      }
+
+      case 'retry_job': {
+        if (!deps.config.enableSystemTables || !deps.triggerService) {
+          throw new AppError('NOT_FOUND');
+        }
+        const id = requireNonEmptyStringArg(args, 'id');
+        const retried = await deps.triggerService.retryJob(actor, id);
+        return { data: retried };
       }
 
       default:
@@ -1512,6 +1628,61 @@ function buildPermittedToolDefinitions(
     });
   }
 
+  if (capabilities.canInvokeAutomations) {
+    tools.push({
+      name: 'invoke_automation',
+      description: 'Invoke an enabled endpoint automation trigger by its UUID or slug.',
+      annotations: {
+        title: 'Invoke Automation',
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
+      inputSchema: {
+        type: 'object',
+        required: ['idOrSlug'],
+        properties: {
+          idOrSlug: {
+            type: 'string',
+            description: 'UUID or custom slug of the endpoint trigger to invoke.',
+          },
+          payload: {
+            type: 'object',
+            description: 'Optional JSON payload forwarded to the automation body.',
+            additionalProperties: true,
+          },
+        },
+        additionalProperties: false,
+      },
+    });
+  }
+
+  if (capabilities.canRetryJob) {
+    tools.push({
+      name: 'retry_job',
+      description: 'Replay a failed trigger delivery job in system_jobs immediately.',
+      annotations: {
+        title: 'Retry Failed Trigger Job',
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+      inputSchema: {
+        type: 'object',
+        required: ['id'],
+        properties: {
+          id: {
+            type: 'string',
+            description: 'UUID of the failed system_jobs record to retry.',
+          },
+        },
+        additionalProperties: false,
+      },
+    });
+  }
+
   if (capabilities.canManageSchema) {
     tools.push(...buildAdminSchemaToolDefinitions());
   }
@@ -1914,7 +2085,9 @@ function containsNestedRelationDelete(
 
     if (
       table &&
-      (table.columns.has(key) || (table.name === 'system_users' && key === 'password'))
+      (table.columns.has(key) ||
+        (table.name === 'system_users' && key === 'password') ||
+        (table.name === 'system_triggers' && key === 'webhook_secret'))
     ) {
       continue;
     }

@@ -26,6 +26,7 @@ import type {
 } from '../schema/schema-types.js';
 import type { FileService, StorageAdapter } from '../storage/index.js';
 import type { AuthService } from '../system-access/index.js';
+import type { TriggerService } from '../triggers/index.js';
 import {
   executeBatchWrites,
   executeFilterUpdate,
@@ -48,6 +49,7 @@ const RESERVED_SYSTEM_SLUGS: ReadonlySet<string> = new Set([
   'mcp',
   'settings',
   'websockets',
+  'automations',
 ]);
 
 export function createSystemRouter(deps: SystemRouteDependencies): Router {
@@ -71,6 +73,7 @@ export function createSystemRouter(deps: SystemRouteDependencies): Router {
           storageAdapter: deps.storageAdapter,
           plugins: deps.plugins,
           polymorphicRelations: deps.polymorphicRelations,
+          triggerService: deps.triggerService,
         })
       : undefined);
 
@@ -568,6 +571,99 @@ export function createSystemRouter(deps: SystemRouteDependencies): Router {
     res.status(200).json({ data: outcome.records });
   });
 
+  router.post('/automations/:idOrSlug', async (req, res) => {
+    if (!deps.config.enableSystemTables || !deps.triggerService) {
+      throw new AppError('NOT_FOUND');
+    }
+    const result = await deps.triggerService.invokeAutomation({
+      idOrSlug: req.params.idOrSlug,
+      actor: req.actor,
+      body: req.body,
+      query: req.query,
+      headers: req.headers,
+    });
+    res.status(result.httpStatus).json({ data: result.data });
+  });
+
+  router.post('/jobs/:id/retry', async (req, res) => {
+    if (!deps.config.enableSystemTables || !deps.triggerService) {
+      throw new AppError('NOT_FOUND');
+    }
+    const retried = await deps.triggerService.retryJob(req.actor, req.params.id);
+    res.status(200).json({ data: retried });
+  });
+
+  router.patch('/triggers', async (req, res) => {
+    if (!deps.config.enableSystemTables) {
+      throw new AppError('NOT_FOUND');
+    }
+    const triggersSchema = deps.getSchemaRegistry().tables.get('system_triggers');
+    if (!triggersSchema || triggersSchema.isInternal) {
+      throw new AppError('NOT_FOUND');
+    }
+
+    if (req.query.filter !== undefined && typeof req.query.filter !== 'string') {
+      const decision = await deps.accessGate.authorizeTableAction(
+        req.actor,
+        triggersSchema.name,
+        'update',
+      );
+      if (!decision.allowed) {
+        throw new AppError('NOT_FOUND');
+      }
+      throw new AppError(
+        'BAD_REQUEST',
+        'Query parameter "filter" must be a single string',
+      );
+    }
+
+    const rawFilter = typeof req.query.filter === 'string' ? req.query.filter : undefined;
+    const writeCtx = {
+      schemaRegistry: deps.getSchemaRegistry(),
+      accessGate: deps.accessGate,
+      actor: req.actor,
+      compileFilter: compileFilterToSql,
+      maxNestingDepth: deps.config.maxNestingDepth,
+      storageAdapter: deps.storageAdapter,
+    };
+
+    const outcome = await executeFilterUpdate(
+      deps.dbClient,
+      {
+        table: triggersSchema.name,
+        filter: rawFilter,
+        data: req.body,
+      },
+      writeCtx,
+      { plugins: deps.plugins },
+    );
+
+    res.status(200).json({ data: outcome.records });
+  });
+
+  router.patch('/jobs', async (req, _res) => {
+    if (!deps.config.enableSystemTables) {
+      throw new AppError('NOT_FOUND');
+    }
+    const jobsSchema = deps.getSchemaRegistry().tables.get('system_jobs');
+    if (!jobsSchema || jobsSchema.isInternal) {
+      throw new AppError('NOT_FOUND');
+    }
+    const decision = await deps.accessGate.authorizeTableAction(
+      req.actor,
+      jobsSchema.name,
+      'update',
+    );
+    if (!decision.allowed) {
+      throw new AppError('NOT_FOUND');
+    }
+    throw new AppError(
+      'BAD_REQUEST',
+      'system_jobs rows are managed by the trigger engine and cannot be created or updated directly',
+      { table: 'system_jobs' },
+    );
+  });
+
   const resolveSystemTable = (slug: string): TableSchema => {
     if (RESERVED_SYSTEM_SLUGS.has(slug.toLowerCase())) {
       throw new AppError('NOT_FOUND');
@@ -687,6 +783,7 @@ export interface SystemRouteDependencies {
   authService?: AuthService;
   fileService?: FileService;
   mcpServer?: McpServer;
+  triggerService?: TriggerService;
   storageAdapter?: StorageAdapter;
   getSchemaRegistry: () => SchemaRegistry;
   getOpenApiDocument: (

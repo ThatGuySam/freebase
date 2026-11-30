@@ -43,6 +43,7 @@ import {
   syncSystemTables,
   type AuthService,
 } from './system-access/index.js';
+import { createTriggerService, type TriggerService } from './triggers/index.js';
 import { createWebSocketHub, type WebSocketHub } from './websockets/index.js';
 
 export const CORS_ALLOWED_HEADERS: readonly string[] = [
@@ -50,6 +51,7 @@ export const CORS_ALLOWED_HEADERS: readonly string[] = [
   'Content-Type',
   'Accept',
   'X-Request-Id',
+  'X-Automation-Secret',
   'Mcp-Session-Id',
   'MCP-Protocol-Version',
   'Last-Event-ID',
@@ -125,12 +127,39 @@ export async function createBaasServer(
   });
   await websocketHub.initialize();
 
-  const plugins: ServerPlugin[] = [websocketHub.plugin, ...userPlugins];
+  const triggerService: TriggerService | undefined = config.enableSystemTables
+    ? createTriggerService({
+        dbClient,
+        accessGate,
+        config,
+        getSchemaRegistry: () => currentSchema,
+        fetchImpl: options.triggerFetchImpl,
+      })
+    : undefined;
+
+  const plugins: ServerPlugin[] = [
+    websocketHub.plugin,
+    ...(triggerService ? [triggerService.plugin] : []),
+    ...userPlugins,
+  ];
 
   const authService: AuthService | undefined =
     options.authService ??
     (config.enableSystemTables
-      ? createAuthService({ dbClient, config, mailer })
+      ? createAuthService({
+          dbClient,
+          config,
+          mailer,
+          plugins,
+          onAuthEventInTransaction: triggerService
+            ? (trx, ev) => triggerService.handleAuthEventInTransaction(trx, ev)
+            : undefined,
+          onAfterAuthCommit: triggerService
+            ? (ev) => {
+                triggerService.handleAfterAuthCommit(ev);
+              }
+            : undefined,
+        })
       : undefined);
 
   const fileService = config.enableSystemTables
@@ -186,6 +215,7 @@ export async function createBaasServer(
         storageAdapter,
         plugins,
         polymorphicRelations: runtimePolymorphicRelations,
+        triggerService,
       })
     : undefined;
 
@@ -228,6 +258,7 @@ export async function createBaasServer(
       authService,
       fileService,
       mcpServer,
+      triggerService,
       storageAdapter,
       getSchemaRegistry: () => currentSchema,
       getOpenApiDocument: (actor) =>
@@ -263,6 +294,10 @@ export async function createBaasServer(
     await plugin.onServerStart?.();
   }
 
+  if (triggerService && config.triggersWorkerEnabled) {
+    triggerService.start();
+  }
+
   let httpServer: Server | null = null;
   const ownsDbClient = !options.dbClient;
 
@@ -274,6 +309,7 @@ export async function createBaasServer(
     storageAdapter,
     authService,
     mcpServer,
+    triggerService,
     websocketHub,
     accessGate,
     getSchemaRegistry: () => currentSchema,
@@ -311,6 +347,8 @@ export async function createBaasServer(
         });
       }
 
+      await triggerService?.stop();
+
       for (const plugin of plugins) {
         await plugin.onServerStop?.();
       }
@@ -342,6 +380,7 @@ export interface CreateBaasServerOptions {
   authResolver?: AuthResolver;
   policyProvider?: PolicyProvider;
   authService?: AuthService;
+  triggerFetchImpl?: typeof fetch;
   plugins?: ServerPlugin[];
   polymorphicRelations?: PolymorphicRelationConfig[];
   onLog?: (entry: RequestLogEntry) => void;
@@ -356,6 +395,7 @@ export interface BaasServerInstance {
   storageAdapter: StorageAdapter;
   authService?: AuthService;
   mcpServer?: McpServer;
+  triggerService?: TriggerService;
   websocketHub: WebSocketHub;
   accessGate: AccessGate;
   getSchemaRegistry: () => SchemaRegistry;
