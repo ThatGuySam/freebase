@@ -1,0 +1,20 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+### Added
+
+- Instant REST API (`GET`, `POST`, `PATCH`, `DELETE`, `POST /system/batch`) for any Postgres 14+ table or view, with zero database setup.
+- Live admin schema builder (`/system/schema/*`) to create, rename, edit, and drop tables, fields, and relationships (`many-to-one`, `many-to-many`, `many-to-any`) with automatic foreign-key indexes and non-empty delete safety checks.
+- Single-query relational reads across parent, child, join-table, and polymorphic (`many-to-any`) links, plus all-or-nothing transactional nested writes.
+- Plain JSON filter language (`_and`, `_or`, `_not`, `_equals`, `_contains`, `_in`, and dynamic `$CURRENT_USER` / `$NOW` values), sorting, offset and signed cursor paging, and grouped summaries.
+- Email/password sign-in, short-lived access tokens, revocable refresh sessions, password reset emails, and revocable `baas_...` API tokens (`POST /system/api-tokens`).
+- Default-deny, allow-only roles and policies stored in Postgres — supporting row filters, field allowlists, multi-rule column masking, and strict `404` responses to prevent existence leaks.
+- Local disk and S3-compatible file storage (`POST /system/files/upload`, `GET /system/files/:id/content`) governed by `system_files` policies, with `ETag`/`Range` streaming, safe headers, and orphan-free cleanup.
+- Built-in Streamable HTTP MCP server (`POST /system/mcp`) and standalone zero-dependency stdio bridge (`@baas/mcp`) so AI agents operate strictly as `"ai"` users under live row/field policies with `confirmDelete` brakes.
+- Caller-scoped OpenAPI 3.1 spec (`GET /system/openapi.json`) and self-hosted interactive API docs (`GET /system/docs`).
+- Plain-English guides in `docs/`, auto-generated API reference (`docs/reference.md`), production Docker image, and Postgres 14/17 CI test suite.

@@ -52,8 +52,8 @@ Client / Admin / AI → HTTP → Sign-in Check → Access Check → Query or Wri
 │   ├── file-storage.md        # Local & S3 file uploads, streaming, and file policies
 │   ├── deploying.md           # Docker, secrets, SSL, poolers, CORS, and email
 │   ├── reference.md           # Complete API, operator, env var, and error reference
-│   ├── CHANGELOG.md           # Release history
 │   └── TODO-DONE.md           # Completed milestones
+├── CHANGELOG.md               # Notable changes & releases
 ├── TODO.md                    # Public release checklist & upcoming milestones
 ├── .env.example               # Default environment settings
 ├── Dockerfile                 # Production container image
@@ -97,23 +97,21 @@ curl http://localhost:3000/system/health
 
 ## Commands
 
-| Command                   | What It Does                                     |
-| ------------------------- | ------------------------------------------------ |
-| `pnpm dev`                | Run server locally with live reload              |
-| `pnpm build`              | Type-check and build all packages                |
-| `pnpm start`              | Run compiled production server                   |
-| `pnpm test`               | Run unit and real-Postgres integration tests     |
-| `pnpm test:watch`         | Re-run tests as files change                     |
-| `pnpm typecheck`          | Check TypeScript types across source and tests   |
-| `pnpm lint`               | Check code rules across all packages             |
-| `pnpm format`             | Format TypeScript and Markdown files             |
-| `pnpm format:check`       | Check formatting without changing files          |
-| `pnpm docs:generate`      | Regenerate `docs/reference.md` from source       |
-| `pnpm docs:check`         | Verify `docs/reference.md` matches live source   |
-| `pnpm changelog:generate` | Sync `docs/CHANGELOG.md` from git commit history |
-| `pnpm changelog:check`    | Verify `docs/CHANGELOG.md` matches git history   |
-| `pnpm db:up`              | Start local dev Postgres in Docker               |
-| `pnpm db:down`            | Stop local dev Postgres                          |
+| Command              | What It Does                                   |
+| -------------------- | ---------------------------------------------- |
+| `pnpm dev`           | Run server locally with live reload            |
+| `pnpm build`         | Type-check and build all packages              |
+| `pnpm start`         | Run compiled production server                 |
+| `pnpm test`          | Run unit and real-Postgres integration tests   |
+| `pnpm test:watch`    | Re-run tests as files change                   |
+| `pnpm typecheck`     | Check TypeScript types across source and tests |
+| `pnpm lint`          | Check code rules across all packages           |
+| `pnpm format`        | Format TypeScript and Markdown files           |
+| `pnpm format:check`  | Check formatting without changing files        |
+| `pnpm docs:generate` | Regenerate `docs/reference.md` from source     |
+| `pnpm docs:check`    | Verify `docs/reference.md` matches live source |
+| `pnpm db:up`         | Start local dev Postgres in Docker             |
+| `pnpm db:down`       | Stop local dev Postgres                        |
 
 ## HTTP Routes
 
