@@ -5,6 +5,8 @@ import { fileURLToPath } from 'node:url';
 import * as prettier from 'prettier';
 
 interface ParsedCommit {
+  shortHash: string;
+  fullHash: string;
   authorDate: string;
   subject: string;
   bodyLines: string[];
@@ -19,6 +21,29 @@ const TRAILER_PATTERN =
 
 const AREA_ORDER = ['server', 'mcp', 'filters', 'testing', 'docs', 'ops'] as const;
 type AreaTag = (typeof AREA_ORDER)[number];
+
+function resolveGitHubRepoUrl(repoRoot: string): string | null {
+  try {
+    const rawRemote = execFileSync('git', ['remote', 'get-url', 'origin'], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+    }).trim();
+
+    const sshMatch = /^git@github\.com:([^/]+\/[^/]+?)(?:\.git)?$/i.exec(rawRemote);
+    if (sshMatch?.[1]) {
+      return `https://github.com/${sshMatch[1]}`;
+    }
+
+    const httpsMatch =
+      /^https?:\/\/(?:[^@]+@)?github\.com\/([^/]+\/[^/]+?)(?:\.git)?$/i.exec(rawRemote);
+    if (httpsMatch?.[1]) {
+      return `https://github.com/${httpsMatch[1]}`;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
 
 function classifyFileArea(filePath: string): AreaTag | null {
   const normalized = filePath.trim().replace(/\\/g, '/');
@@ -55,7 +80,7 @@ function parseGitHistory(repoRoot: string): ParsedCommit[] {
       'log',
       '--no-merges',
       '--date=short',
-      `--pretty=format:${RECORD_SEP}%ad${FIELD_SEP}%s${FIELD_SEP}%b${FIELD_SEP}`,
+      `--pretty=format:${RECORD_SEP}%h${FIELD_SEP}%H${FIELD_SEP}%ad${FIELD_SEP}%s${FIELD_SEP}%b${FIELD_SEP}`,
       '--name-only',
     ],
     {
@@ -75,12 +100,14 @@ function parseGitHistory(repoRoot: string): ParsedCommit[] {
     }
 
     const parts = record.split(FIELD_SEP);
-    const authorDate = (parts[0] ?? '').trim();
-    const subject = (parts[1] ?? '').trim();
-    const rawBody = parts[2] ?? '';
-    const rawFiles = parts[3] ?? '';
+    const shortHash = (parts[0] ?? '').trim();
+    const fullHash = (parts[1] ?? '').trim();
+    const authorDate = (parts[2] ?? '').trim();
+    const subject = (parts[3] ?? '').trim();
+    const rawBody = parts[4] ?? '';
+    const rawFiles = parts[5] ?? '';
 
-    if (authorDate === '' || subject === '') {
+    if (shortHash === '' || fullHash === '' || authorDate === '' || subject === '') {
       continue;
     }
 
@@ -100,6 +127,8 @@ function parseGitHistory(repoRoot: string): ParsedCommit[] {
     const areas = AREA_ORDER.filter((area) => areaSet.has(area));
 
     commits.push({
+      shortHash,
+      fullHash,
       authorDate,
       subject,
       bodyLines,
@@ -114,35 +143,52 @@ function escapeMarkdownInline(text: string): string {
   return text.replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
-function renderChangelogMarkdown(commits: readonly ParsedCommit[]): string {
+function formatCommitPrefix(
+  commit: ParsedCommit,
+  isHeadCommit: boolean,
+  githubRepoUrl: string | null,
+): string {
+  if (isHeadCommit) {
+    return githubRepoUrl ? `[\`latest\`](${githubRepoUrl}/commits/main)` : '`latest`';
+  }
+  return githubRepoUrl
+    ? `[\`${commit.shortHash}\`](${githubRepoUrl}/commit/${commit.fullHash})`
+    : `\`${commit.shortHash}\``;
+}
+
+function renderChangelogMarkdown(
+  commits: readonly ParsedCommit[],
+  githubRepoUrl: string | null,
+): string {
   const lines: string[] = [
     '<!-- AUTO-GENERATED FROM GIT COMMITS — DO NOT EDIT MANUALLY. -->',
     '<!-- Updated automatically on every `git commit` via `.githooks/post-commit` (or `pnpm changelog:generate`). -->',
     '',
     '# Changelog',
     '',
-    'Every commit on `main` is captured here automatically from its commit message — newest first.',
+    'Every commit on `main` is captured here automatically with its commit link — newest first.',
     '',
   ];
 
-  const byDate = new Map<string, ParsedCommit[]>();
-  for (const commit of commits) {
+  const byDate = new Map<string, Array<{ commit: ParsedCommit; isHead: boolean }>>();
+  commits.forEach((commit, index) => {
     let group = byDate.get(commit.authorDate);
     if (!group) {
       group = [];
       byDate.set(commit.authorDate, group);
     }
-    group.push(commit);
-  }
+    group.push({ commit, isHead: index === 0 });
+  });
 
-  for (const [date, dayCommits] of byDate.entries()) {
+  for (const [date, dayEntries] of byDate.entries()) {
     lines.push(`## ${date}`, '');
-    for (const commit of dayCommits) {
+    for (const { commit, isHead } of dayEntries) {
+      const commitRef = formatCommitPrefix(commit, isHead, githubRepoUrl);
       const areaSuffix =
         commit.areas.length > 0
           ? ` _(${commit.areas.map((a) => `\`${a}\``).join(', ')})_`
           : '';
-      lines.push(`- ${escapeMarkdownInline(commit.subject)}${areaSuffix}`);
+      lines.push(`- ${commitRef} — ${escapeMarkdownInline(commit.subject)}${areaSuffix}`);
 
       for (const bodyLine of commit.bodyLines) {
         const cleaned = bodyLine.replace(/^[-*]\s+/, '');
@@ -161,8 +207,9 @@ async function main(): Promise<void> {
   const repoRoot = path.resolve(scriptDir, '..');
   const changelogPath = path.join(repoRoot, 'docs', 'CHANGELOG.md');
 
+  const githubRepoUrl = resolveGitHubRepoUrl(repoRoot);
   const commits = parseGitHistory(repoRoot);
-  const rawMarkdown = renderChangelogMarkdown(commits);
+  const rawMarkdown = renderChangelogMarkdown(commits, githubRepoUrl);
   const prettierConfig = await prettier.resolveConfig(changelogPath);
   const formatted = await prettier.format(rawMarkdown, {
     ...prettierConfig,
