@@ -13,7 +13,7 @@ No setup on your database. No code generation. Permissions and settings live as 
 - **Page any table size:** Offset paging for small lists, or signed bookmarks for fast, tamper-proof deep pages.
 - **Save multi-step work safely:** Nested relation payloads and batch creates, updates, and deletes run all-or-nothing, passing new IDs forward between steps.
 - **Lock down rows and fields:** Allow-only rules per table, action, row, and field — stored in Postgres and checked live on every request.
-- **Upload and stream files:** Multipart and raw binary uploads to local disk or S3/R2/MinIO tracked in `system_files` under standard policies, with `ETag` caching, byte-range streaming, and automatic delete cleanup.
+- **Upload and stream files:** Upload files to local disk or any S3-compatible bucket tracked in `system_files` under normal policies, with byte-range streaming, safe browser headers, and automatic delete cleanup.
 - **Sign users in:** Email and password login, short access tokens, revocable refresh sessions, and password reset emails.
 - **Stay synced with schema changes:** Live interactive API explorer (`/system/docs`), permission-filtered OpenAPI docs, and zero-restart schema reloads when your tables change.
 
@@ -125,8 +125,8 @@ curl http://localhost:3000/system/health
 | `POST /system/refresh`          | Swap a refresh token for a fresh token pair                             |
 | `POST /system/logout`           | End a session right away                                                |
 | `POST /system/password-reset/*` | Send a reset email (`/request`) or set a new password (`/confirm`)      |
-| `POST /system/files/upload`     | Upload a file (`multipart/form-data` or binary stream) to disk or S3    |
-| `GET /system/files/:id/content` | Download or stream file bytes (`ETag`, `Range`, XSS-safe headers)       |
+| `POST /system/files/upload`     | Upload a file to local disk or S3                                       |
+| `GET /system/files/:id/content` | View, stream, or download a file                                        |
 | `GET /system/docs`              | Browse interactive API docs in the browser                              |
 | `GET /system/openapi.json`      | Fetch live OpenAPI 3.1 docs scoped to what the caller is allowed to see |
 | `GET /system/schema`            | Inspect live tables, fields, indexes, and relationships (admin-only)    |

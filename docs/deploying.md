@@ -92,6 +92,14 @@ Set `CORS_ORIGINS` to control which browser apps can call the API directly:
 
 ---
 
+## File Storage in Production
+
+- **Cloud / multi-container deploys (`STORAGE_DRIVER=s3`):** Point `S3_BUCKET`, `S3_REGION`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` (and optional `S3_ENDPOINT` / `S3_FORCE_PATH_STYLE` for R2, MinIO, Tigris, or Backblaze B2) at object storage so every replica shares the same files and container restarts never lose uploads.
+- **Single-server deploys (`STORAGE_DRIVER=local`):** Mount a persistent volume at `/app/storage` (for example `-v baas-storage:/app/storage`) so local uploads survive container upgrades. The image pre-creates `/app/storage` owned by the non-root `node` user.
+- **Upload size cap:** Tune `STORAGE_MAX_FILE_BYTES` (`52428800` / `50 MB` default; `0` for unlimited). Full setup details live in [`file-storage.md`](file-storage.md).
+
+---
+
 ## Outbound Email (Password Resets)
 
 Configure how `POST /system/password-reset/request` delivers reset links (`PASSWORD_RESET_URL_BASE`, e.g. `https://app.example.com/reset-password`, from `EMAIL_FROM`):
