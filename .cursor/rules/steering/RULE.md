@@ -38,7 +38,7 @@ Fully open-source backend in a box: point it at an existing Postgres, get an ins
 
 - User tables at the root: `posts` → `/posts`
 - Platform tables and actions under `/system`, `system_` prefix stripped, underscores kept: `system_user_roles` → `/system/user_roles`
-- Platform actions built in V1: `/system/health`, `/system/docs`, `/system/openapi.json`, `/system/schema`, `/system/schema/*`, `/system/schema/refresh`, `/system/batch`, `/system/files/upload`, `/system/files/:id/content`, `/system/login`, `/system/refresh`, `/system/logout`, `/system/password-reset/request`, `/system/password-reset/confirm` (plus planned `/system/mcp`)
+- Platform actions built in V1: `/system/health`, `/system/docs`, `/system/openapi.json`, `/system/schema`, `/system/schema/*`, `/system/schema/refresh`, `/system/batch`, `/system/files/upload`, `/system/files/:id/content`, `/system/api-tokens`, `/system/mcp`, `/system/login`, `/system/refresh`, `/system/logout`, `/system/password-reset/request`, `/system/password-reset/confirm`
 - Internal tables with no route: `system_sessions`, `system_password_resets`, `system_relations`, `system_jobs`
 - Exact system tables per future feature are picked when that feature is built
 
@@ -48,11 +48,11 @@ Fully open-source backend in a box: point it at an existing Postgres, get an ins
 - **Bookmark pagination** must append the ID as the last sort tiebreaker, handle mixed directions and nulls, and be signed; tampered or mismatched bookmarks are rejected.
 - **Deep pages** need the first-sort-column hint (~2.5 ms vs ~149 ms on 200k rows).
 - **Many-to-any IDs** must guard format and range before casting so dirty rows return `null` instead of crashing queries while keeping primary-key index scans.
-- **Verified baseline:** 180 unit and real-Postgres integration tests across Postgres 14, 16, and 17 (including file storage, concurrent nested writes, and polymorphic edge cases).
+- **Verified baseline:** 195 unit and real-Postgres integration tests across Postgres 14, 16, and 17 (including AI/MCP, file storage, concurrent nested writes, and polymorphic edge cases).
 
 ## Open decisions
 
 - Final public project name (currently `Backend-in-a-Box` / `@baas/*`; licensed Apache-2.0)
-- AI tool selection and safeguards for destructive changes
+- Frontend framework choice (React vs Svelte) for Admin UI and public docs site
 - Realtime transport (WebSockets vs SSE), change detection, and per-user filtering
-- Admin UI screens for grid editing, schema viewing, and policy assignment
+- Workflow execution model (Postgres `system_jobs` runner vs external orchestrators)

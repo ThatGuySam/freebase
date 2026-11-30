@@ -14,6 +14,7 @@ export const SYSTEM_TABLE_NAMES = [
   'system_password_resets',
   'system_relations',
   'system_files',
+  'system_api_tokens',
 ] as const;
 
 export type SystemTableName = (typeof SYSTEM_TABLE_NAMES)[number];
@@ -65,6 +66,17 @@ export interface SystemFileRow {
   metadata: Record<string, unknown>;
   created_at: string;
   updated_at: string;
+}
+
+export interface SystemApiTokenRow {
+  id: string;
+  user_id: string;
+  name: string;
+  token_prefix: string;
+  token_hash: string;
+  expires_at: string | null;
+  last_used_at: string | null;
+  created_at: string;
 }
 
 export async function bootstrapSystemTables(
@@ -240,6 +252,24 @@ export async function bootstrapSystemTables(
     await sql`
       CREATE INDEX IF NOT EXISTS ${sql.id('idx_system_files_uploaded_by')}
       ON ${sql.id(schema, 'system_files')} (uploaded_by)
+    `.execute(trx);
+
+    await sql`
+      CREATE TABLE IF NOT EXISTS ${sql.id(schema, 'system_api_tokens')} (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id uuid NOT NULL REFERENCES ${sql.id(schema, 'system_users')}(id) ON DELETE CASCADE,
+        name text NOT NULL,
+        token_prefix text NOT NULL,
+        token_hash text NOT NULL UNIQUE,
+        expires_at timestamptz,
+        last_used_at timestamptz,
+        created_at timestamptz NOT NULL DEFAULT now()
+      )
+    `.execute(trx);
+
+    await sql`
+      CREATE INDEX IF NOT EXISTS ${sql.id('idx_system_api_tokens_user_id')}
+      ON ${sql.id(schema, 'system_api_tokens')} (user_id)
     `.execute(trx);
   });
 

@@ -1334,6 +1334,133 @@ describe('generateScopedOpenApiDocument', () => {
     expect(readerSchemas.SystemFilesWriteInput?.properties.storage_key).toBeUndefined();
     expect(readerSchemas.SystemFilesWriteInput?.properties.title).toBeDefined();
   });
+
+  it('documents POST /system/api-tokens and POST /system/mcp while omitting direct POST /system/api_tokens, write-only token_hash, and immutable columns', async () => {
+    const baseRegistry = createFixtureRegistry();
+    const systemApiTokensTable = createTable(
+      {
+        name: 'system_api_tokens',
+        routePath: '/system/api_tokens',
+        routeSlug: 'api_tokens',
+        isSystem: true,
+        primaryKey: ['id'],
+      },
+      [
+        createColumn({
+          name: 'id',
+          dataType: 'uuid',
+          udtName: 'uuid',
+          jsonType: 'string',
+          isPrimaryKey: true,
+          hasDefault: true,
+        }),
+        createColumn({
+          name: 'user_id',
+          dataType: 'uuid',
+          udtName: 'uuid',
+          jsonType: 'string',
+        }),
+        createColumn({
+          name: 'name',
+          dataType: 'text',
+          udtName: 'text',
+          jsonType: 'string',
+        }),
+        createColumn({
+          name: 'token_prefix',
+          dataType: 'text',
+          udtName: 'text',
+          jsonType: 'string',
+        }),
+        createColumn({
+          name: 'token_hash',
+          dataType: 'text',
+          udtName: 'text',
+          jsonType: 'string',
+        }),
+        createColumn({
+          name: 'expires_at',
+          dataType: 'timestamp with time zone',
+          udtName: 'timestamptz',
+          jsonType: 'string',
+          isNullable: true,
+        }),
+      ],
+    );
+
+    const nextTables = new Map(baseRegistry.tables);
+    nextTables.set('system_api_tokens', systemApiTokensTable);
+    const nextSystemRoutes = new Map(baseRegistry.systemRouteMap);
+    nextSystemRoutes.set('api_tokens', systemApiTokensTable);
+
+    const registry: SchemaRegistry = {
+      ...baseRegistry,
+      tables: nextTables,
+      systemRouteMap: nextSystemRoutes,
+    };
+
+    const unscopedDoc = generateOpenApiDocument(registry);
+    const unscopedPaths = unscopedDoc.paths as Record<string, Record<string, unknown>>;
+    const unscopedSchemas = (
+      unscopedDoc.components as {
+        schemas: Record<string, { properties: Record<string, unknown> }>;
+      }
+    ).schemas;
+
+    expect(unscopedPaths['/system/api-tokens']?.post).toBeDefined();
+    expect(unscopedPaths['/system/api_tokens']?.get).toBeDefined();
+    expect(unscopedPaths['/system/api_tokens']?.post).toBeUndefined();
+    expect(unscopedPaths['/system/api_tokens/{id}']?.patch).toBeDefined();
+    expect(unscopedPaths['/system/api_tokens/{id}']?.delete).toBeDefined();
+    expect(unscopedPaths['/system/mcp']?.post).toBeDefined();
+
+    // token_hash is strictly concealed from SystemApiTokensRow and SystemApiTokensWriteInput
+    expect(unscopedSchemas.SystemApiTokensRow?.properties.token_hash).toBeUndefined();
+    expect(unscopedSchemas.SystemApiTokensRow?.properties.token_prefix).toBeDefined();
+    expect(
+      unscopedSchemas.SystemApiTokensWriteInput?.properties.token_hash,
+    ).toBeUndefined();
+    expect(
+      unscopedSchemas.SystemApiTokensWriteInput?.properties.token_prefix,
+    ).toBeUndefined();
+    expect(unscopedSchemas.SystemApiTokensWriteInput?.properties.user_id).toBeUndefined();
+    expect(unscopedSchemas.SystemApiTokensWriteInput?.properties.name).toBeDefined();
+    expect(
+      unscopedSchemas.SystemApiTokensWriteInput?.properties.expires_at,
+    ).toBeDefined();
+
+    // Scoped AI caller sees /system/mcp while non-admin human caller does not
+    const gate = createAccessGate({
+      bootstrapOpenAccess: false,
+      policyProvider: {
+        getRulesForActor: () => [],
+      },
+    });
+
+    const aiScopedDoc = await generateScopedOpenApiDocument(registry, gate, {
+      userId: '00000000-0000-0000-0000-000000000099',
+      isAdmin: false,
+      roleIds: [],
+      userKind: 'ai',
+    });
+    const aiPaths = aiScopedDoc.paths as Record<string, Record<string, unknown>>;
+    expect(aiPaths['/system/mcp']?.post).toBeDefined();
+
+    const humanScopedDoc = await generateScopedOpenApiDocument(registry, gate, {
+      userId: '00000000-0000-0000-0000-000000000098',
+      isAdmin: false,
+      roleIds: [],
+      userKind: 'human',
+    });
+    const humanPaths = humanScopedDoc.paths as Record<string, Record<string, unknown>>;
+    expect(humanPaths['/system/mcp']).toBeUndefined();
+
+    // enableSystemTables: false omits both /system/api-tokens and /system/mcp
+    const disabledDoc = generateOpenApiDocument(registry, { enableSystemTables: false });
+    const disabledPaths = disabledDoc.paths as Record<string, unknown>;
+    expect(disabledPaths['/system/api-tokens']).toBeUndefined();
+    expect(disabledPaths['/system/mcp']).toBeUndefined();
+  });
 });
 
 describe('Self-hosted Scalar API reference (GET /system/docs)', () => {

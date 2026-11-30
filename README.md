@@ -14,7 +14,8 @@ No setup on your database. No code generation. Permissions and settings live as 
 - **Save multi-step work safely:** Nested relation payloads and batch creates, updates, and deletes run all-or-nothing, passing new IDs forward between steps.
 - **Lock down rows and fields:** Allow-only rules per table, action, row, and field — stored in Postgres and checked live on every request.
 - **Upload and stream files:** Upload files to local disk or any S3-compatible bucket tracked in `system_files` under normal policies, with byte-range streaming, safe browser headers, and automatic delete cleanup.
-- **Sign users in:** Email and password login, short access tokens, revocable refresh sessions, and password reset emails.
+- **Sign users in (and issue API tokens):** Email and password login, short access tokens, revocable refresh sessions, password reset emails, and revocable `baas_...` API tokens for AI agents and scripts.
+- **Connect AI agents safely over MCP:** Built-in `/system/mcp` endpoint and zero-dependency `@baas/mcp` stdio bridge so Cursor, Claude Desktop, and CLI agents work as `"ai"` users under your exact row and field rules.
 - **Stay synced with schema changes:** Live interactive API explorer (`/system/docs`), permission-filtered OpenAPI docs, and zero-restart schema reloads when your tables change.
 
 ## How It Works
@@ -35,7 +36,8 @@ Client / Admin / AI → HTTP → Sign-in Check → Access Check → Query or Wri
 ```text
 /
 ├── packages/
-│   ├── server/                # HTTP API, auth, access control, query & write engines, OpenAPI
+│   ├── server/                # HTTP API, auth, access control, query & write engines, MCP, OpenAPI
+│   ├── mcp/                   # Standalone stdio MCP bridge for Cursor, Claude Desktop, and CLIs
 │   └── filters/               # Shared JSON filter parser and validator
 ├── testing/
 │   └── postgres/              # Disposable real-Postgres container runner for tests
@@ -45,7 +47,8 @@ Client / Admin / AI → HTTP → Sign-in Check → Access Check → Query or Wri
 │   ├── tables-and-links.md    # Existing Postgres discovery & HTTP schema builder
 │   ├── reading-data.md        # Fields, joins, filters, bookmarks, and summaries
 │   ├── writing-data.md        # CRUD, transactional nested writes, and batches
-│   ├── auth-and-permissions.md # Users, sessions, roles, policies, and masking
+│   ├── auth-and-permissions.md # Users, sessions, API tokens, roles, policies, and masking
+│   ├── ai-mcp.md              # AI users, revocable API tokens, and MCP client setup
 │   ├── file-storage.md        # Local & S3 file uploads, streaming, and file policies
 │   ├── deploying.md           # Docker, secrets, SSL, poolers, CORS, and email
 │   ├── reference.md           # Complete API, operator, env var, and error reference
@@ -125,6 +128,8 @@ curl http://localhost:3000/system/health
 | `POST /system/refresh`          | Swap a refresh token for a fresh token pair                             |
 | `POST /system/logout`           | End a session right away                                                |
 | `POST /system/password-reset/*` | Send a reset email (`/request`) or set a new password (`/confirm`)      |
+| `POST /system/api-tokens`       | Mint a revocable `baas_...` API token for an AI agent or script         |
+| `POST /system/mcp`              | Streamable HTTP MCP server scoped to the caller's allowed tables/tools  |
 | `POST /system/files/upload`     | Upload a file to local disk or S3                                       |
 | `GET /system/files/:id/content` | View, stream, or download a file                                        |
 | `GET /system/docs`              | Browse interactive API docs in the browser                              |
@@ -133,7 +138,7 @@ curl http://localhost:3000/system/health
 | `/system/schema/*`              | Create, edit, and delete tables, fields, and relationships (admin-only) |
 | `POST /system/schema/refresh`   | Reload table structure and OpenAPI docs after database changes          |
 | `GET /system/health`            | Verify server and database health                                       |
-| `/system/:slug`                 | Manage users, roles, policies, and role/policy assignments              |
+| `/system/:slug`                 | Manage users, roles, policies, assignments, and `api_tokens`            |
 
 ## Settings
 
@@ -161,6 +166,7 @@ docker run --rm -p 3000:3000 \
 - **Filter, join, page, and summarize data:** [`docs/reading-data.md`](docs/reading-data.md)
 - **Save nested records, batches, and filtered deletes:** [`docs/writing-data.md`](docs/writing-data.md)
 - **Configure sign-in, roles, and row/field rules:** [`docs/auth-and-permissions.md`](docs/auth-and-permissions.md)
+- **Connect Cursor, Claude Desktop, and AI agents over MCP:** [`docs/ai-mcp.md`](docs/ai-mcp.md)
 - **Upload and stream files on local disk or S3:** [`docs/file-storage.md`](docs/file-storage.md)
 - **Deploy with Docker, SSL, and poolers:** [`docs/deploying.md`](docs/deploying.md)
 - **Look up every route, operator, env var, and error code:** [`docs/reference.md`](docs/reference.md)

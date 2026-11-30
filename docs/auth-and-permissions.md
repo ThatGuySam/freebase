@@ -16,6 +16,7 @@ On boot (when `ENABLE_SYSTEM_TABLES=true`, the default), the server ensures thes
 | `system_role_policies`   | `/system/role_policies` | Links policies to roles                                                |
 | `system_user_roles`      | `/system/user_roles`    | Assigns roles to users                                                 |
 | `system_user_policies`   | `/system/user_policies` | Direct policy grants to individual users                               |
+| `system_api_tokens`      | `/system/api_tokens`    | Revocable API token metadata (`id`, `user_id`, `name`, `token_prefix`) |
 | `system_files`           | `/system/files`         | Uploaded file metadata (`id`, `filename_download`, `mime_type`, etc.)  |
 | `system_sessions`        | _(internal — no route)_ | Hashed refresh tokens (`refresh_token_hash`, `expires_at`)             |
 | `system_password_resets` | _(internal — no route)_ | Single-use hashed reset tokens (`token_hash`, `expires_at`, `used_at`) |
@@ -43,7 +44,7 @@ curl -s -X POST http://localhost:3000/system/users \
 ```
 
 - **Instant session kill:** Changing a user's `password` or setting `"status": "suspended"` via `PATCH /system/users/:id` deletes all of their `system_sessions` rows in the same transaction, logging them out right away. Suspended users also fail access-token checks on the very next call (`401 UNAUTHORIZED`).
-- **`human` vs `ai` users:** `"kind": "human"` accounts sign in with case-insensitive unique emails and passwords. `"kind": "ai"` accounts represent bots, scripts, or future MCP agents — they cannot use password login and run strictly under whatever roles and policies you grant them.
+- **`human` vs `ai` users:** `"kind": "human"` accounts sign in with case-insensitive unique emails and passwords. `"kind": "ai"` accounts represent bots, scripts, and MCP agents — they cannot use password login, authenticate via revocable `baas_...` API tokens, and run strictly under whatever roles and policies you grant them.
 
 ---
 
@@ -111,6 +112,31 @@ curl -s -X POST http://localhost:3000/system/password-reset/confirm \
 
 ---
 
+## Revocable API Tokens (`baas_...`)
+
+Short 15-minute JWTs fit browser sessions that rotate refresh tokens, while AI agents (Cursor, Claude Desktop), CLI tools, and CI jobs need a revocable Bearer token that doesn't expire mid-task.
+
+Mint a `baas_...` API token with `POST /system/api-tokens`. Admins can mint tokens for any `"ai"` or `"human"` `user_id`; signed-in human users can also mint personal tokens for their own scripts and CI pipelines by omitting `user_id` (or passing their own ID):
+
+```bash
+curl -s -X POST http://localhost:3000/system/api-tokens \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "user_id": "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
+    "name": "cursor-triage-agent",
+    "expires_in_seconds": 7776000
+  }'
+```
+
+- **Shown once, hashed at rest:** The plaintext `baas_...` token is returned **only** in the `201` creation response. Postgres stores only `token_prefix` (for identification) and a write-only SHA-256 `token_hash` in `system_api_tokens`, bumping `last_used_at` as requests arrive.
+- **Same Bearer header everywhere:** Pass `Authorization: Bearer baas_...` to any REST route, `POST /system/mcp`, or the local `@baas/mcp` stdio bridge (`BAAS_API_TOKEN`).
+- **Instant revocation:** List metadata rows at `GET /system/api_tokens` and revoke any token immediately with `DELETE /system/api_tokens/:id` (direct `POST` on `/system/api_tokens` is blocked so tokens are only ever minted through `POST /system/api-tokens`). Suspending a user also blocks all of their API tokens on the very next request.
+
+See [`ai-mcp.md`](ai-mcp.md) for the step-by-step AI user + MCP setup guide.
+
+---
+
 ## Allow-Only Roles & Policies
 
 Every policy in `system_policies` holds a JSON array of rule objects:
@@ -129,7 +155,7 @@ interface PolicyRuleDefinition {
 
 - **Additive allow-only:** A signed-in user receives the union of their roles (`system_user_roles` → `system_role_policies`), direct grants (`system_user_policies`), and any `"public"` role policies. Removing a direct grant in `system_user_policies` leaves their roles intact.
 - **The `"public"` role:** Create a role in `/system/roles` with `"name": "public"` and attach policies via `/system/role_policies` to grant anonymous (and signed-in) callers read or create access on specific tables and fields. (Keep `BOOTSTRAP_OPEN_ACCESS=false` anywhere outside local no-auth prototyping.)
-- **Wildcard `"table": "*"` protects `system_*`:** `"table": "*"` matches **user tables only** — it never opens `system_users`, `system_roles`, `system_policies`, or `system_files`. Granting non-admin access to a `system_*` table requires naming that `system_*` table explicitly.
+- **Wildcard `"table": "*"` protects `system_*`:** `"table": "*"` matches **user tables only** — it never opens `system_users`, `system_roles`, `system_policies`, `system_api_tokens`, or `system_files`. Granting non-admin access to a `system_*` table requires naming that `system_*` table explicitly.
 
 ### `rowFilter` vs After-Save `checkFilter`
 
@@ -189,5 +215,6 @@ Listing `/employees?fields=id,name,salary` returns `salary` on the caller's own 
 
 ## Next Steps
 
+- **Connect AI agents with `"ai"` users and MCP:** [`ai-mcp.md`](ai-mcp.md)
 - **Lock down production secrets, SSL, CORS, and email:** [`deploying.md`](deploying.md)
 - **Check every `system_*` column and auth setting:** [`reference.md`](reference.md) or `GET /system/docs`

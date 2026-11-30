@@ -2,6 +2,7 @@ export {
   bootstrapSystemTables,
   SYSTEM_TABLE_NAMES,
   type PolicyRuleDefinition,
+  type SystemApiTokenRow,
   type SystemFileRow,
   type SystemPolicyRow,
   type SystemRoleRow,
@@ -21,12 +22,16 @@ export {
 } from './db-policy-provider.js';
 
 export {
+  API_TOKEN_PREFIX,
   createAuthService,
   createPasswordSignInProvider,
   PasswordSignInProvider,
+  sha256Hex,
   type AuthService,
   type AuthServiceOptions,
   type LoginResult,
+  type MintApiTokenInput,
+  type MintApiTokenResult,
   type RefreshResult,
   type SignInProvider,
   type VerifiedUser,

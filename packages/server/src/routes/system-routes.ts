@@ -4,6 +4,7 @@ import type { RequestActor } from '../auth/request-actor.js';
 import type { ServerConfig } from '../config/server-config.js';
 import type { DatabaseClient } from '../db/database-types.js';
 import { AppError } from '../errors/app-error.js';
+import { createMcpServer, type McpServer } from '../mcp/index.js';
 import {
   buildScalarDocsHtml,
   resolveScalarStandaloneBundle,
@@ -38,6 +39,8 @@ const RESERVED_SYSTEM_SLUGS: ReadonlySet<string> = new Set([
   'refresh',
   'logout',
   'password-reset',
+  'api-tokens',
+  'mcp',
 ]);
 
 export function createSystemRouter(deps: SystemRouteDependencies): Router {
@@ -49,6 +52,20 @@ export function createSystemRouter(deps: SystemRouteDependencies): Router {
     enableSystemTables: deps.config.enableSystemTables,
     polymorphicRelations: deps.polymorphicRelations,
   });
+  const mcpServer =
+    deps.mcpServer ??
+    (deps.config.enableSystemTables
+      ? createMcpServer({
+          dbClient: deps.dbClient,
+          accessGate: deps.accessGate,
+          config: deps.config,
+          getSchemaRegistry: deps.getSchemaRegistry,
+          refreshSchema: deps.refreshSchema,
+          storageAdapter: deps.storageAdapter,
+          plugins: deps.plugins,
+          polymorphicRelations: deps.polymorphicRelations,
+        })
+      : undefined);
 
   const requireSchemaManage = async (actor: RequestActor): Promise<void> => {
     const allowed = await deps.accessGate.authorizeSystemAction(actor, 'schema:manage');
@@ -313,6 +330,66 @@ export function createSystemRouter(deps: SystemRouteDependencies): Router {
     await deps.fileService.handleDownloadContent(req, res, req.params.id);
   });
 
+  router.post('/api-tokens', async (req, res) => {
+    if (!deps.config.enableSystemTables || !deps.authService) {
+      throw new AppError('NOT_FOUND');
+    }
+    const writeCtx = {
+      schemaRegistry: deps.getSchemaRegistry(),
+      accessGate: deps.accessGate,
+      actor: req.actor,
+      compileFilter: compileFilterToSql,
+      maxNestingDepth: deps.config.maxNestingDepth,
+      storageAdapter: deps.storageAdapter,
+    };
+    const result = await deps.authService.mintApiToken(req.body, writeCtx, deps.plugins);
+    res.status(201).json({ data: result });
+  });
+
+  const requireMcpAiActor = (actor: RequestActor): McpServer => {
+    if (!deps.config.enableSystemTables || !mcpServer) {
+      throw new AppError('NOT_FOUND');
+    }
+    if (!actor.userId) {
+      throw new AppError('UNAUTHORIZED', 'Authentication is required for /system/mcp');
+    }
+    if (actor.userKind !== 'ai') {
+      throw new AppError(
+        'FORBIDDEN',
+        'Only "ai" users are permitted to access /system/mcp',
+      );
+    }
+    return mcpServer;
+  };
+
+  router.post('/mcp', async (req, res) => {
+    const server = requireMcpAiActor(req.actor);
+    const outcome = await server.handlePayload(req.body, req.actor);
+    if (outcome.kind === 'accepted') {
+      res.status(202).end();
+      return;
+    }
+    res.status(outcome.statusCode).json(outcome.payload);
+  });
+
+  router.get('/mcp', (req, res) => {
+    requireMcpAiActor(req.actor);
+    res
+      .status(405)
+      .setHeader('Allow', 'POST, DELETE')
+      .json({
+        error: {
+          code: 'BAD_REQUEST',
+          message: 'GET is not supported on /system/mcp; send JSON-RPC messages via POST',
+        },
+      });
+  });
+
+  router.delete('/mcp', (req, res) => {
+    requireMcpAiActor(req.actor);
+    res.status(204).end();
+  });
+
   const resolveSystemTable = (slug: string): TableSchema => {
     if (RESERVED_SYSTEM_SLUGS.has(slug.toLowerCase())) {
       throw new AppError('NOT_FOUND');
@@ -431,6 +508,7 @@ export interface SystemRouteDependencies {
   config: ServerConfig;
   authService?: AuthService;
   fileService?: FileService;
+  mcpServer?: McpServer;
   storageAdapter?: StorageAdapter;
   getSchemaRegistry: () => SchemaRegistry;
   getOpenApiDocument: (

@@ -29,6 +29,7 @@
     "pg": "^8.13.3"
   },
   "devDependencies": {
+    "@baas/mcp": "workspace:*",
     "@baas/test-harness": "workspace:*",
     "@scalar/api-reference": "^1.85.0",
     "@types/nodemailer": "^6.4.17"

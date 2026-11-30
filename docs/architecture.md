@@ -24,7 +24,7 @@ Caller → HTTP → Sign-In → Access Check → Query or Write → Postgres
 
 Permissions run in TypeScript right before the query or write engine instead of using Postgres Row-Level Security or database roles.
 
-- **Real-world impact:** Works out of the box with transaction poolers like PgBouncer and Supabase Pooler (zero `SET ROLE` session state), leaves your database clean, and lets future realtime streams, workflows, and AI tools share the exact same permission check.
+- **Real-world impact:** Works out of the box with transaction poolers like PgBouncer and Supabase Pooler (zero `SET ROLE` session state), leaves your database clean, and lets REST callers, AI agents over MCP, and future realtime streams or workflows share the exact same permission check.
 
 ### 2. Allow-only permissions
 
@@ -68,11 +68,11 @@ Single-row `POST`/`PATCH`/`DELETE`, nested relation payloads, and multi-step `PO
 
 - **Real-world impact:** Column allowlists, foreign-key checks, write-only secret stripping, and after-save `checkFilter` rollbacks behave identically everywhere. If step 4 or a nested child fails, the entire save rolls back cleanly.
 
-### 9. 15-minute access tokens + DB refresh sessions
+### 9. 15-minute access tokens, DB refresh sessions, and revocable API tokens
 
-Access tokens (`JWT_SECRET`, `15 min` default) carry only `{ sub: userId, iat, exp }` and verify in memory without hitting a session table. Refresh tokens (`30 days` default) store only a SHA-256 hash in `system_sessions` and rotate on every refresh.
+Access tokens (`JWT_SECRET`, `15 min` default) carry only `{ sub: userId, iat, exp }` and verify in memory without hitting a session table. Refresh tokens (`30 days` default) store only a SHA-256 hash in `system_sessions` and rotate on every refresh, while long-lived `baas_...` API tokens store only a SHA-256 hash in `system_api_tokens` for AI agents and scripts.
 
-- **Real-world impact:** Fast token verification on hot paths, while deleting a `system_sessions` row — or changing a password or suspending a user — kills refresh sessions right away.
+- **Real-world impact:** Fast JWT verification on browser hot paths, while deleting a `system_sessions` or `system_api_tokens` row — or suspending a user — cuts off sessions and agents right away.
 
 ### 10. Pooler-safe timeouts and string 64-bit IDs
 
@@ -104,6 +104,8 @@ Per-request SQL timeouts (`QUERY_TIMEOUT_MS`) stay scoped inside transactions ra
 | Multi-step batch writes   | `POST /system/batch`                                                                               |
 | Sign-in & session refresh | `POST /system/login`, `POST /system/refresh`, `POST /system/logout`                                |
 | Password reset            | `POST /system/password-reset/request`, `POST /system/password-reset/confirm`                       |
+| API tokens                | `POST /system/api-tokens`, `GET`, `DELETE /system/api_tokens`, `/system/api_tokens/:id`            |
+| AI / MCP server           | `POST /system/mcp`                                                                                 |
 
 ---
 
@@ -111,23 +113,23 @@ Per-request SQL timeouts (`QUERY_TIMEOUT_MS`) stay scoped inside transactions ra
 
 ### Built and Verified Today (V1)
 
-Tested across Postgres 14, 16, and 17 with 180 automated unit and real-Postgres integration tests:
+Tested across Postgres 14, 16, and 17 with 195 automated unit and real-Postgres integration tests:
 
 - **Database & schema discovery:** Live table/view/key/enum/link introspection, missing FK index warnings, SSL + custom CA support, boot retries, pooler-safe timeouts, and zero-restart `POST /system/schema/refresh`.
 - **Schema Builder API (`/system/schema/*`):** Admin-only HTTP creation, renaming, editing, and deletion of tables, fields, and `many-to-one`, `many-to-many`, and `many-to-any` relationships — with automatic FK indexes and row-count delete brakes.
 - **Instant REST API:** Full CRUD, filter-based deletes (including two-key join tables), single-query nested & polymorphic reads, full-word camelCase filtering, multi-column sorting, signed `after` bookmarks, grouped math summaries, transactional nested writes with exact error paths, and `$ref` batch writes.
-- **Auth, permissions & deploy:** `system_*` users (`human` and `ai`), roles, and allow-only policies with per-rule column masking and after-save `checkFilter` rollback; first-boot admin; email + password login, rotating refresh sessions, and password reset emails (`smtp`, `webhook`, `log`); caller-scoped OpenAPI + `/system/docs`; production Alpine `Dockerfile`.
+- **Auth, permissions & deploy:** `system_*` users (`human` and `ai`), roles, and allow-only policies with per-rule column masking and after-save `checkFilter` rollback; first-boot admin; email + password login, rotating refresh sessions, password reset emails (`smtp`, `webhook`, `log`), and revocable `baas_...` API tokens (`system_api_tokens`); caller-scoped OpenAPI + `/system/docs`; production Alpine `Dockerfile`.
+- **AI / MCP Server (`/system/mcp` & `@baas/mcp`):** Built-in Streamable HTTP MCP endpoint plus standalone zero-dependency stdio runner (`packages/mcp`) authenticating strictly as `"ai"` users via `baas_...` API tokens, scoping listed tools and schema visibility to that AI user's live policies, and enforcing `confirmDelete: true` brakes on destructive actions.
 - **File storage (`/system/files`):** Streaming `multipart/form-data` and binary uploads to local disk or zero-SDK SigV4 S3/R2/MinIO buckets, `system_files` policy governance + `checkFilter` orphan-free rollback, `ETag` + `Range` (`206`) downloads with XSS-safe headers, user-table FK links, and automatic storage cleanup on delete.
 
 ### Planned Next ([`TODO.md`](../TODO.md))
 
 These plug into the existing access gate and post-write hooks without changing how tables or policies work:
 
-- **AI / MCP Server:** Dedicated MCP endpoint authenticating as `"ai"` users under standard roles and policies.
 - **Admin UI & Docs Site:** Spreadsheet data grid, visual schema editor, and browser policy management.
 - **Realtime Subscriptions:** WebSockets / SSE streaming live row changes filtered by each subscriber's read policies.
 - **Workflows:** Postgres-backed `system_jobs` automations triggered by data changes, schedules, or webhooks (still zero Redis).
-- **Extended Access:** Revocable long-lived API tokens, magic links, Google/GitHub OAuth, Clerk/SSO, and expiring grants.
+- **Extended Access:** Magic links, Google/GitHub OAuth, Clerk/SSO, and expiring grants.
 
 ## Next Steps
 
@@ -135,5 +137,6 @@ These plug into the existing access gate and post-write hooks without changing h
 - **Query, filter, and page records:** [`reading-data.md`](reading-data.md)
 - **Save nested and batched data:** [`writing-data.md`](writing-data.md)
 - **Configure roles and row rules:** [`auth-and-permissions.md`](auth-and-permissions.md)
+- **Connect AI agents safely over MCP:** [`ai-mcp.md`](ai-mcp.md)
 - **Upload and stream files:** [`file-storage.md`](file-storage.md)
 - **Check full env vars, operators, and error codes:** [`reference.md`](reference.md) or `GET /system/docs`

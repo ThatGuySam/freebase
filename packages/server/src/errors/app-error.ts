@@ -8,6 +8,7 @@ export const ERROR_CATALOG = {
   },
   LIMIT_EXCEEDED: { status: 400, defaultMessage: 'Request exceeds server limits' },
   UNAUTHORIZED: { status: 401, defaultMessage: 'Authentication required' },
+  FORBIDDEN: { status: 403, defaultMessage: 'Access forbidden' },
   READ_ONLY_VIEW: { status: 403, defaultMessage: 'Views are read-only' },
   RESERVED_TABLE: {
     status: 403,
@@ -46,7 +47,9 @@ const ERROR_WHEN_SEEN: Readonly<Record<ErrorCode, string>> = {
   LIMIT_EXCEEDED:
     'Requested `limit`, `deep._limit`, `fields` count, or relation nesting depth exceeds configured server limits (`MAX_PAGE_LIMIT`, `MAX_FIELDS_PER_REQUEST`, `MAX_NESTING_DEPTH`).',
   UNAUTHORIZED:
-    'Missing/invalid/expired Bearer JWT when authenticating, invalid login credentials, or expired/revoked refresh token.',
+    'Missing/invalid/expired Bearer JWT or API token when authenticating, invalid login credentials, or expired/revoked refresh token.',
+  FORBIDDEN:
+    'Authenticated caller is not permitted to access an account-kind-restricted endpoint (such as calling `/system/mcp` with a `"human"` user token instead of an `"ai"` user token).',
   READ_ONLY_VIEW:
     'Caller attempted a `POST`, `PATCH`, `DELETE`, or Schema Builder mutation against a PostgreSQL view.',
   RESERVED_TABLE:
@@ -88,6 +91,16 @@ export class AppError extends Error {
     this.code = code;
     this.status = entry.status;
     this.details = details;
+  }
+
+  public toResponseBody(): ApiErrorBody {
+    return {
+      error: {
+        code: this.code,
+        message: this.message,
+        ...(this.details ? { details: this.details } : {}),
+      },
+    };
   }
 }
 

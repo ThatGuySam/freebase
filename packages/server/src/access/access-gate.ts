@@ -18,6 +18,7 @@ export const WRITE_ONLY_TABLE_COLUMNS: ReadonlyMap<string, ReadonlySet<string>> 
     ['system_users', new Set(['password_hash'])],
     ['system_sessions', new Set(['refresh_token_hash'])],
     ['system_password_resets', new Set(['token_hash'])],
+    ['system_api_tokens', new Set(['token_hash'])],
   ],
 );
 

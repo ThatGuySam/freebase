@@ -3,10 +3,16 @@ import { sql } from 'kysely';
 import type { ServerConfig } from '../config/server-config.js';
 import type { DatabaseClient } from '../db/database-types.js';
 import { createMailer, type Mailer } from '../email/mailer.js';
-import { AppError } from '../errors/app-error.js';
+import { AppError, mapDatabaseError } from '../errors/app-error.js';
+import type { ServerPlugin, WriteLifecycleEvent } from '../plugins/server-plugin.js';
+import {
+  insertMintedApiTokenInTransaction,
+  type WriteContext,
+} from '../write-engine/write-executor.js';
 import { signAccessToken } from './jwt.js';
 import { hashPassword, MAX_PASSWORD_BYTES, verifyPassword } from './password-hash.js';
 
+export const API_TOKEN_PREFIX = 'baas_';
 const TOKEN_RANDOM_BYTES = 32;
 const MIN_PASSWORD_LENGTH = 8;
 
@@ -35,6 +41,18 @@ export interface RefreshResult {
   expires_in: number;
 }
 
+export interface MintApiTokenInput {
+  user_id?: string;
+  name: string;
+  expires_at?: string | null;
+  expires_in_seconds?: number;
+}
+
+export interface MintApiTokenResult {
+  token: string;
+  api_token: Record<string, unknown>;
+}
+
 export interface AuthServiceOptions {
   dbClient: DatabaseClient;
   config: ServerConfig;
@@ -51,6 +69,11 @@ export interface AuthService {
   logout(refreshToken: string): Promise<{ success: true }>;
   requestPasswordReset(email: string): Promise<{ success: true }>;
   confirmPasswordReset(token: string, newPassword: string): Promise<{ success: true }>;
+  mintApiToken(
+    body: unknown,
+    writeCtx: WriteContext,
+    plugins?: readonly ServerPlugin[],
+  ): Promise<MintApiTokenResult>;
 }
 
 interface PasswordLookupRow {
@@ -62,7 +85,7 @@ interface PasswordLookupRow {
   status: 'active' | 'suspended';
 }
 
-function sha256Hex(raw: string): string {
+export function sha256Hex(raw: string): string {
   return createHash('sha256').update(raw, 'utf8').digest('hex');
 }
 
@@ -472,6 +495,52 @@ export function createAuthService(
       });
 
       return { success: true };
+    },
+
+    async mintApiToken(
+      body: unknown,
+      writeCtx: WriteContext,
+      plugins: readonly ServerPlugin[] = [],
+    ): Promise<MintApiTokenResult> {
+      const rawToken = `${API_TOKEN_PREFIX}${generateRandomToken()}`;
+      const tokenPrefix = rawToken.slice(0, 12);
+      const tokenHash = sha256Hex(rawToken);
+
+      let committed: { record: Record<string, unknown>; event: WriteLifecycleEvent };
+      try {
+        committed = await dbClient.withTimeout((trx) =>
+          insertMintedApiTokenInTransaction(
+            trx,
+            body,
+            { tokenPrefix, tokenHash },
+            writeCtx,
+          ),
+        );
+      } catch (err) {
+        throw mapDatabaseError(err);
+      }
+
+      for (const plugin of plugins) {
+        if (plugin.onAfterWrite) {
+          try {
+            await plugin.onAfterWrite([committed.event]);
+          } catch (err) {
+            console.error(
+              JSON.stringify({
+                level: 'error',
+                event: 'plugin.after_write_failed',
+                plugin: plugin.name,
+                message: err instanceof Error ? err.message : 'Unknown plugin error',
+              }),
+            );
+          }
+        }
+      }
+
+      return {
+        token: rawToken,
+        api_token: committed.record,
+      };
     },
   };
 }

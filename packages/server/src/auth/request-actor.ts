@@ -15,11 +15,21 @@ export function createAuthMiddleware(resolver?: AuthResolver): RequestHandler {
   };
 }
 
+export type UserKind = 'human' | 'ai';
+
+export const ANONYMOUS_ACTOR: RequestActor = {
+  userId: null,
+  isAdmin: false,
+  roleIds: [],
+  userKind: null,
+};
+
 export function createAnonymousActor(): RequestActor {
   return {
     userId: null,
     isAdmin: false,
     roleIds: [],
+    userKind: null,
   };
 }
 
@@ -27,6 +37,7 @@ export interface RequestActor {
   userId: string | null;
   isAdmin: boolean;
   roleIds: string[];
+  userKind?: UserKind | null;
 }
 
 export interface AuthResolver {

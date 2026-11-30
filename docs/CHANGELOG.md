@@ -2,6 +2,12 @@
 
 ## 2026-11-30
 
+### AI / MCP Server & Revocable API Tokens
+
+- **Revocable API tokens (`system_api_tokens`):** Mint revocable `baas_...` tokens for AI agents or human scripts at `POST /system/api-tokens` — raw token shown once, only its hash stored in Postgres, throttled `last_used_at` tracking for lock-free concurrency, and instant cutoff when revoked or suspended.
+- **Built-in & local MCP server (`/system/mcp` & `packages/mcp`):** Connect Cursor, Claude Desktop, or custom agents over HTTP (`POST /system/mcp`) or local stdio (`@baas/mcp`) authenticated strictly as `"ai"` users under the exact same roles and policies as the rest of your app.
+- **Policy-scoped tools & delete brakes:** Dynamically hides unpermitted tables, columns, and admin schema tools from the AI agent, requires explicit `confirmDelete: true` on single, filtered, batch, and nested deletes, and expands the suite to **195 passing tests**.
+
 ### File Storage
 
 - **Files tracked as real rows (`system_files`):** Upload files to local disk (in dev) or any S3-compatible bucket (AWS S3, R2, MinIO, Tigris) while tracking every file's name, title, type, byte size, checksum, uploader, and custom JSON metadata in Postgres.

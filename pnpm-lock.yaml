@@ -50,6 +50,8 @@ importers:
 
   packages/filters: {}
 
+  packages/mcp: {}
+
   packages/server:
     dependencies:
       '@baas/filters':
@@ -71,6 +73,9 @@ importers:
         specifier: ^8.13.3
         version: 8.23.1
     devDependencies:
+      '@baas/mcp':
+        specifier: workspace:*
+        version: link:../mcp
       '@baas/test-harness':
         specifier: workspace:*
         version: link:../../testing/postgres

@@ -1,0 +1,2367 @@
+import {
+  INTERNAL_SYSTEM_TABLES,
+  isWriteOnlyColumn,
+  type AccessDecision,
+  type TableAction,
+} from '../access/access-gate.js';
+import type { RequestActor } from '../auth/request-actor.js';
+import type { KyselyExecutor } from '../db/database-types.js';
+import { AppError, mapDatabaseError } from '../errors/app-error.js';
+import {
+  compileFilterToSql,
+  executeAggregateQuery,
+  executeGetByIdQuery,
+  executeListQuery,
+} from '../query-engine/index.js';
+import {
+  createSchemaManager,
+  MANAGED_FIELD_TYPES,
+  type CreateFieldInput,
+  type CreateFieldReferenceInput,
+  type CreateRelationshipRequest,
+  type CreateTableRequest,
+  type FieldDefaultValueInput,
+  type ManagedFieldType,
+  type MutableForeignKeyOnDelete,
+  type SchemaManager,
+  type UpdateFieldRequest,
+} from '../schema-manager/index.js';
+import type {
+  RelationSchema,
+  SchemaRegistry,
+  TableSchema,
+} from '../schema/schema-types.js';
+import {
+  executeBatchWrites,
+  executeFilterDelete,
+  executeSingleWrite,
+  IMMUTABLE_SYSTEM_API_TOKEN_COLUMNS,
+  IMMUTABLE_SYSTEM_FILE_COLUMNS,
+  type BatchOperationInput,
+  type WriteContext,
+} from '../write-engine/index.js';
+import {
+  DEFAULT_MCP_PROTOCOL_VERSION,
+  MAX_MCP_BATCH_SIZE,
+  MCP_JSONRPC_ERROR_CODES,
+  SUPPORTED_MCP_PROTOCOL_VERSIONS,
+  type McpAccessibleColumnInfo,
+  type McpAccessibleTableInfo,
+  type McpHandlePayloadResult,
+  type McpJsonRpcErrorResponse,
+  type McpJsonRpcId,
+  type McpJsonRpcResponse,
+  type McpJsonRpcSuccessResponse,
+  type McpProtocolVersion,
+  type McpServer,
+  type McpServerDependencies,
+  type McpToolCallResult,
+  type McpToolDefinition,
+} from './mcp-types.js';
+
+const MCP_SERVER_NAME = 'baas-mcp';
+const MCP_SERVER_VERSION = '0.1.0';
+const MAX_NESTED_DELETE_SCAN_DEPTH = 10;
+
+const MCP_SERVER_INSTRUCTIONS = [
+  'Call list_tables first to discover which tables, columns, primary keys, and relations your AI user policy permits.',
+  'Filter expressions use full-word camelCase operators (_equals, _notEquals, _in, _notIn, _lessThan, _lessThanOrEquals, _greaterThan, _greaterThanOrEquals, _isNull, _isNotNull, _contains, _notContains, _containsInsensitive, _startsWith, _endsWith, _and, _or, _not) plus $CURRENT_USER and $NOW.',
+  'Destructive record deletes (delete_record, delete_records_by_filter, and run_batch / nested payloads that delete rows) require confirmDelete: true.',
+].join(' ');
+
+interface CallerCapabilitiesSnapshot {
+  tables: McpAccessibleTableInfo[];
+  canReadAny: boolean;
+  canCreateAny: boolean;
+  canUpdateAny: boolean;
+  canDeleteAny: boolean;
+  canBatch: boolean;
+  canManageSchema: boolean;
+}
+
+interface RawTableAccessInfo {
+  table: TableSchema;
+  permittedActions: TableAction[];
+  readableColumns: McpAccessibleColumnInfo[];
+  readableColumnNames: Set<string>;
+  writableColumns: string[];
+  writableColumnNames: Set<string>;
+  canRead: boolean;
+  canCreate: boolean;
+  canUpdate: boolean;
+  canDelete: boolean;
+}
+
+type ValidatedInboundMessage =
+  | {
+      kind: 'invalid';
+      id: McpJsonRpcId;
+    }
+  | {
+      kind: 'notification';
+      method: string;
+    }
+  | {
+      kind: 'request';
+      id: McpJsonRpcId;
+      method: string;
+      params: unknown;
+    };
+
+export function createMcpServer(deps: McpServerDependencies): McpServer {
+  const schemaManager: SchemaManager = createSchemaManager({
+    dbClient: deps.dbClient,
+    getSchemaRegistry: deps.getSchemaRegistry,
+    refreshSchema: deps.refreshSchema,
+    enableSystemTables: deps.config.enableSystemTables,
+    polymorphicRelations: deps.polymorphicRelations,
+  });
+
+  const runWithOptionalExecutor = async <T>(
+    fn: (executor?: KyselyExecutor) => Promise<T>,
+  ): Promise<T> => {
+    if (typeof deps.dbClient.withTimeout === 'function') {
+      return deps.dbClient.withTimeout((trx) => fn(trx));
+    }
+    return fn(undefined);
+  };
+
+  const resolveCallerCapabilities = async (
+    actor: RequestActor,
+    includeSystemTablesOverride?: boolean,
+  ): Promise<CallerCapabilitiesSnapshot> => {
+    const schemaRegistry = deps.getSchemaRegistry();
+    const allowSystemTables =
+      deps.config.enableSystemTables && includeSystemTablesOverride !== false;
+
+    return runWithOptionalExecutor(async (executor) => {
+      const candidateTables = Array.from(schemaRegistry.tables.values())
+        .filter(
+          (table) =>
+            !table.isInternal &&
+            !INTERNAL_SYSTEM_TABLES.has(table.name.toLowerCase()) &&
+            (allowSystemTables || !table.isSystem),
+        )
+        .sort((a, b) => a.name.localeCompare(b.name));
+
+      const rawAccessMap = new Map<string, RawTableAccessInfo>();
+      let canReadAny = false;
+      let canCreateAny = false;
+      let canUpdateAny = false;
+      let canDeleteAny = false;
+
+      for (const table of candidateTables) {
+        const readDecision = await deps.accessGate.authorizeTableAction(
+          actor,
+          table.name,
+          'read',
+          executor,
+        );
+
+        const disallowDirectCreate =
+          table.isView ||
+          table.name === 'system_files' ||
+          table.name === 'system_api_tokens';
+
+        const createDecision: AccessDecision | undefined = disallowDirectCreate
+          ? undefined
+          : await deps.accessGate.authorizeTableAction(
+              actor,
+              table.name,
+              'create',
+              executor,
+            );
+
+        const updateDecision: AccessDecision | undefined = table.isView
+          ? undefined
+          : await deps.accessGate.authorizeTableAction(
+              actor,
+              table.name,
+              'update',
+              executor,
+            );
+
+        const deleteDecision: AccessDecision | undefined = table.isView
+          ? undefined
+          : await deps.accessGate.authorizeTableAction(
+              actor,
+              table.name,
+              'delete',
+              executor,
+            );
+
+        const canRead = readDecision.allowed;
+        const canCreate = createDecision?.allowed === true;
+        const canUpdate = updateDecision?.allowed === true;
+        const canDelete = deleteDecision?.allowed === true;
+
+        const permittedActions: TableAction[] = [];
+        if (canRead) {
+          permittedActions.push('read');
+          canReadAny = true;
+        }
+        if (canCreate) {
+          permittedActions.push('create');
+          canCreateAny = true;
+        }
+        if (canUpdate) {
+          permittedActions.push('update');
+          canUpdateAny = true;
+        }
+        if (canDelete) {
+          permittedActions.push('delete');
+          canDeleteAny = true;
+        }
+
+        if (permittedActions.length === 0) {
+          continue;
+        }
+
+        const readableColumns: McpAccessibleColumnInfo[] = [];
+        const readableColumnNames = new Set<string>();
+        const writableColumns: string[] = [];
+        const writableColumnNames = new Set<string>();
+
+        for (const col of table.columns.values()) {
+          if (isWriteOnlyColumn(table.name, col.name)) {
+            continue;
+          }
+
+          if (
+            canRead &&
+            (readDecision.allowedFields === '*' ||
+              readDecision.allowedFields.has(col.name))
+          ) {
+            readableColumns.push({
+              name: col.name,
+              type: col.udtName,
+              jsonType: col.isLargeInteger ? 'string' : col.jsonType,
+              nullable: col.isNullable,
+              hasDefault: col.hasDefault,
+              isPrimaryKey: col.isPrimaryKey,
+              ...(col.isEnum && col.enumValues
+                ? { enumValues: [...col.enumValues] }
+                : {}),
+            });
+            readableColumnNames.add(col.name);
+          }
+
+          const isAdminOnlySystemUsersColumn =
+            table.name === 'system_users' &&
+            !actor.isAdmin &&
+            (col.name === 'is_admin' || col.name === 'kind');
+
+          const creatableField =
+            canCreate &&
+            !isAdminOnlySystemUsersColumn &&
+            (createDecision.allowedFields === '*' ||
+              createDecision.allowedFields.has(col.name));
+
+          const isImmutableOnUpdate =
+            isAdminOnlySystemUsersColumn ||
+            (table.name === 'system_files' &&
+              IMMUTABLE_SYSTEM_FILE_COLUMNS.has(col.name)) ||
+            (table.name === 'system_api_tokens' &&
+              IMMUTABLE_SYSTEM_API_TOKEN_COLUMNS.has(col.name));
+
+          const updatableField =
+            canUpdate &&
+            !isImmutableOnUpdate &&
+            (updateDecision.allowedFields === '*' ||
+              updateDecision.allowedFields.has(col.name));
+
+          if (creatableField || updatableField) {
+            writableColumns.push(col.name);
+            writableColumnNames.add(col.name);
+          }
+        }
+
+        rawAccessMap.set(table.name, {
+          table,
+          permittedActions,
+          readableColumns,
+          readableColumnNames,
+          writableColumns,
+          writableColumnNames,
+          canRead,
+          canCreate,
+          canUpdate,
+          canDelete,
+        });
+      }
+
+      const tables: McpAccessibleTableInfo[] = [];
+      for (const info of rawAccessMap.values()) {
+        const permittedRelations: RelationSchema[] = [];
+
+        for (const rel of info.table.relations.values()) {
+          if (rel.kind === 'many-to-one') {
+            if (
+              rawAccessMap.has(rel.targetTable) &&
+              (info.readableColumnNames.has(rel.sourceColumn) ||
+                info.writableColumnNames.has(rel.sourceColumn))
+            ) {
+              permittedRelations.push({ ...rel });
+            }
+            continue;
+          }
+
+          if (rel.kind === 'one-to-many') {
+            if (rawAccessMap.has(rel.targetTable)) {
+              permittedRelations.push({ ...rel });
+            }
+            continue;
+          }
+
+          if (rel.kind === 'many-to-many') {
+            if (
+              rawAccessMap.has(rel.junctionTable) &&
+              rawAccessMap.has(rel.targetTable)
+            ) {
+              permittedRelations.push({ ...rel });
+            }
+            continue;
+          }
+
+          const permittedAllowedTables = rel.allowedTables.filter((targetName) =>
+            rawAccessMap.has(targetName),
+          );
+          const canReadPolymorphicPair =
+            info.readableColumnNames.has(rel.typeColumn) &&
+            info.readableColumnNames.has(rel.keyColumn);
+          const canWritePolymorphicPair =
+            info.writableColumnNames.has(rel.typeColumn) &&
+            info.writableColumnNames.has(rel.keyColumn);
+          if (
+            permittedAllowedTables.length > 0 &&
+            (canReadPolymorphicPair || canWritePolymorphicPair)
+          ) {
+            permittedRelations.push({
+              ...rel,
+              allowedTables: permittedAllowedTables,
+            });
+          }
+        }
+
+        tables.push({
+          name: info.table.name,
+          isView: info.table.isView,
+          isSystem: info.table.isSystem,
+          primaryKey: [...info.table.primaryKey],
+          permittedActions: info.permittedActions,
+          readableColumns: info.readableColumns,
+          writableColumns: info.writableColumns,
+          relations: permittedRelations,
+        });
+      }
+
+      const canBatch = await deps.accessGate.authorizeSystemAction(
+        actor,
+        'batch',
+        executor,
+      );
+      const canManageSchema = await deps.accessGate.authorizeSystemAction(
+        actor,
+        'schema:manage',
+        executor,
+      );
+
+      return {
+        tables,
+        canReadAny,
+        canCreateAny,
+        canUpdateAny,
+        canDeleteAny,
+        canBatch,
+        canManageSchema,
+      };
+    });
+  };
+
+  const listToolsForActor = async (actor: RequestActor): Promise<McpToolDefinition[]> => {
+    const capabilities = await resolveCallerCapabilities(actor);
+    return buildPermittedToolDefinitions(capabilities);
+  };
+
+  const buildWriteContext = (
+    actor: RequestActor,
+    schemaRegistry: SchemaRegistry,
+  ): WriteContext => ({
+    schemaRegistry,
+    accessGate: deps.accessGate,
+    actor,
+    compileFilter: compileFilterToSql,
+    maxNestingDepth: deps.config.maxNestingDepth,
+    storageAdapter: deps.storageAdapter,
+  });
+
+  const resolveExposedTableOrThrow = (
+    schemaRegistry: SchemaRegistry,
+    tableName: string,
+  ): TableSchema => {
+    const table = schemaRegistry.tables.get(tableName);
+    if (
+      !table ||
+      table.isInternal ||
+      INTERNAL_SYSTEM_TABLES.has(table.name.toLowerCase()) ||
+      (!deps.config.enableSystemTables && table.isSystem)
+    ) {
+      throw new AppError('NOT_FOUND');
+    }
+    return table;
+  };
+
+  const requireSchemaManage = async (actor: RequestActor): Promise<void> => {
+    const allowed = await deps.accessGate.authorizeSystemAction(actor, 'schema:manage');
+    if (!allowed) {
+      throw new AppError('NOT_FOUND');
+    }
+  };
+
+  const executeToolDispatch = async (
+    toolName: string,
+    args: Record<string, unknown>,
+    actor: RequestActor,
+  ): Promise<unknown> => {
+    switch (toolName) {
+      case 'list_tables': {
+        const includeSystemTables = readOptionalBooleanArg(args, 'includeSystemTables');
+        const snapshot = await resolveCallerCapabilities(actor, includeSystemTables);
+        return {
+          tables: snapshot.tables,
+        };
+      }
+
+      case 'query_records': {
+        const tableName = requireNonEmptyStringArg(args, 'table');
+        const schemaRegistry = deps.getSchemaRegistry();
+        const table = resolveExposedTableOrThrow(schemaRegistry, tableName);
+
+        const fields = readOptionalStringOrArrayArg(args, 'fields');
+        const filter = readOptionalFilterArg(args, 'filter');
+        const sort = readOptionalSortArg(args, 'sort');
+        const deep = readOptionalDeepArg(args, 'deep');
+        const limit = readOptionalNonNegativeIntArg(args, 'limit');
+        const offset = readOptionalNonNegativeIntArg(args, 'offset');
+        const after = readOptionalStringArg(args, 'after');
+        const meta = readOptionalStringOrArrayArg(args, 'meta');
+        const aggregate = readOptionalAggregateArg(args, 'aggregate');
+        const groupBy = readOptionalStringOrArrayArg(args, 'groupBy');
+
+        return deps.dbClient.withTimeout(async (trx) => {
+          const accessDecision = await deps.accessGate.authorizeTableAction(
+            actor,
+            table.name,
+            'read',
+            trx,
+          );
+          if (!accessDecision.allowed) {
+            throw new AppError('NOT_FOUND');
+          }
+
+          if (aggregate !== undefined) {
+            return executeAggregateQuery({
+              db: trx,
+              schemaRegistry,
+              accessGate: deps.accessGate,
+              config: deps.config,
+              actor,
+              table,
+              accessDecision,
+              aggregate,
+              groupBy,
+              filter,
+              limit,
+              offset,
+            });
+          }
+
+          return executeListQuery({
+            db: trx,
+            schemaRegistry,
+            accessGate: deps.accessGate,
+            config: deps.config,
+            actor,
+            table,
+            accessDecision,
+            fields,
+            filter,
+            sort,
+            limit,
+            offset,
+            after,
+            deep,
+            meta,
+          });
+        });
+      }
+
+      case 'get_record': {
+        const tableName = requireNonEmptyStringArg(args, 'table');
+        const id = requireRecordIdArg(args, 'id');
+        const fields = readOptionalStringOrArrayArg(args, 'fields');
+        const deep = readOptionalDeepArg(args, 'deep');
+
+        const schemaRegistry = deps.getSchemaRegistry();
+        const table = resolveExposedTableOrThrow(schemaRegistry, tableName);
+
+        const record = await deps.dbClient.withTimeout(async (trx) => {
+          const accessDecision = await deps.accessGate.authorizeTableAction(
+            actor,
+            table.name,
+            'read',
+            trx,
+          );
+          if (!accessDecision.allowed) {
+            throw new AppError('NOT_FOUND');
+          }
+
+          return executeGetByIdQuery({
+            db: trx,
+            schemaRegistry,
+            accessGate: deps.accessGate,
+            config: deps.config,
+            actor,
+            table,
+            accessDecision,
+            id,
+            fields,
+            deep,
+          });
+        });
+
+        return { data: record };
+      }
+
+      case 'create_record': {
+        const tableName = requireNonEmptyStringArg(args, 'table');
+        const data = requirePlainObjectArg(args, 'data');
+        const confirmDelete = readOptionalBooleanArg(args, 'confirmDelete');
+
+        const schemaRegistry = deps.getSchemaRegistry();
+        const table = resolveExposedTableOrThrow(schemaRegistry, tableName);
+        const maxScanDepth = Math.max(
+          MAX_NESTED_DELETE_SCAN_DEPTH,
+          deps.config.maxNestingDepth + 2,
+        );
+
+        if (
+          containsNestedRelationDelete(table, data, schemaRegistry, 0, maxScanDepth) &&
+          confirmDelete !== true
+        ) {
+          const decision = await deps.accessGate.authorizeTableAction(
+            actor,
+            table.name,
+            'create',
+          );
+          if (!decision.allowed) {
+            throw new AppError('NOT_FOUND');
+          }
+          if (table.isView) {
+            throw new AppError('READ_ONLY_VIEW', `View "${table.name}" is read-only`);
+          }
+          throw new AppError(
+            'BAD_REQUEST',
+            'Nested delete operations via MCP require confirmDelete: true',
+            { tool: 'create_record', confirmDeleteRequired: true },
+          );
+        }
+
+        const record = await executeSingleWrite(
+          deps.dbClient,
+          {
+            action: 'create',
+            table: table.name,
+            data,
+          },
+          buildWriteContext(actor, schemaRegistry),
+          deps.plugins,
+        );
+
+        return { data: record };
+      }
+
+      case 'update_record': {
+        const tableName = requireNonEmptyStringArg(args, 'table');
+        const id = requireRecordIdArg(args, 'id');
+        const data = requirePlainObjectArg(args, 'data');
+        const confirmDelete = readOptionalBooleanArg(args, 'confirmDelete');
+
+        const schemaRegistry = deps.getSchemaRegistry();
+        const table = resolveExposedTableOrThrow(schemaRegistry, tableName);
+        const maxScanDepth = Math.max(
+          MAX_NESTED_DELETE_SCAN_DEPTH,
+          deps.config.maxNestingDepth + 2,
+        );
+
+        if (
+          containsNestedRelationDelete(table, data, schemaRegistry, 0, maxScanDepth) &&
+          confirmDelete !== true
+        ) {
+          const decision = await deps.accessGate.authorizeTableAction(
+            actor,
+            table.name,
+            'update',
+          );
+          if (!decision.allowed) {
+            throw new AppError('NOT_FOUND');
+          }
+          if (table.isView) {
+            throw new AppError('READ_ONLY_VIEW', `View "${table.name}" is read-only`);
+          }
+          throw new AppError(
+            'BAD_REQUEST',
+            'Nested delete operations via MCP require confirmDelete: true',
+            { tool: 'update_record', confirmDeleteRequired: true },
+          );
+        }
+
+        const record = await executeSingleWrite(
+          deps.dbClient,
+          {
+            action: 'update',
+            table: table.name,
+            id,
+            data,
+          },
+          buildWriteContext(actor, schemaRegistry),
+          deps.plugins,
+        );
+
+        return { data: record };
+      }
+
+      case 'delete_record': {
+        const tableName = requireNonEmptyStringArg(args, 'table');
+        const id = requireRecordIdArg(args, 'id');
+        const confirmDelete = readOptionalBooleanArg(args, 'confirmDelete');
+
+        const schemaRegistry = deps.getSchemaRegistry();
+        const table = resolveExposedTableOrThrow(schemaRegistry, tableName);
+
+        const deleteDecision = await deps.accessGate.authorizeTableAction(
+          actor,
+          table.name,
+          'delete',
+        );
+        if (!deleteDecision.allowed) {
+          throw new AppError('NOT_FOUND');
+        }
+        if (table.isView) {
+          throw new AppError('READ_ONLY_VIEW', `View "${table.name}" is read-only`);
+        }
+
+        if (confirmDelete !== true) {
+          throw new AppError(
+            'BAD_REQUEST',
+            'Deleting a record via MCP requires confirmDelete: true',
+            { tool: 'delete_record', confirmDeleteRequired: true },
+          );
+        }
+
+        const record = await executeSingleWrite(
+          deps.dbClient,
+          {
+            action: 'delete',
+            table: table.name,
+            id,
+          },
+          buildWriteContext(actor, schemaRegistry),
+          deps.plugins,
+        );
+
+        return { data: record };
+      }
+
+      case 'delete_records_by_filter': {
+        const tableName = requireNonEmptyStringArg(args, 'table');
+        const rawFilter = args.filter;
+        const confirmDelete = readOptionalBooleanArg(args, 'confirmDelete');
+
+        const schemaRegistry = deps.getSchemaRegistry();
+        const table = resolveExposedTableOrThrow(schemaRegistry, tableName);
+
+        const deleteDecision = await deps.accessGate.authorizeTableAction(
+          actor,
+          table.name,
+          'delete',
+        );
+        if (!deleteDecision.allowed) {
+          throw new AppError('NOT_FOUND');
+        }
+        if (table.isView) {
+          throw new AppError('READ_ONLY_VIEW', `View "${table.name}" is read-only`);
+        }
+
+        if (
+          rawFilter === undefined ||
+          rawFilter === null ||
+          (typeof rawFilter !== 'string' && !isPlainObject(rawFilter))
+        ) {
+          throw new AppError(
+            'BAD_REQUEST',
+            'Argument "filter" is required and must be a filter object',
+          );
+        }
+
+        if (confirmDelete !== true) {
+          throw new AppError(
+            'BAD_REQUEST',
+            'Deleting records by filter via MCP requires confirmDelete: true',
+            { tool: 'delete_records_by_filter', confirmDeleteRequired: true },
+          );
+        }
+
+        const outcome = await executeFilterDelete(
+          deps.dbClient,
+          {
+            table: table.name,
+            filter: rawFilter,
+          },
+          buildWriteContext(actor, schemaRegistry),
+          { plugins: deps.plugins },
+        );
+
+        return {
+          data: outcome.records,
+          meta: { deleted_count: outcome.deletedCount },
+        };
+      }
+
+      case 'run_batch': {
+        const canBatch = await deps.accessGate.authorizeSystemAction(actor, 'batch');
+        if (!canBatch) {
+          throw new AppError('NOT_FOUND');
+        }
+
+        const rawOps = args.operations;
+        if (!Array.isArray(rawOps) || rawOps.length === 0) {
+          throw new AppError(
+            'BAD_REQUEST',
+            'Argument "operations" must be a non-empty array',
+          );
+        }
+
+        const confirmDelete = readOptionalBooleanArg(args, 'confirmDelete');
+        const schemaRegistry = deps.getSchemaRegistry();
+        const maxScanDepth = Math.max(
+          MAX_NESTED_DELETE_SCAN_DEPTH,
+          deps.config.maxNestingDepth + 2,
+        );
+
+        for (let i = 0; i < rawOps.length; i += 1) {
+          const step: unknown = rawOps[i];
+          if (!isPlainObject(step) || typeof step.table !== 'string') {
+            continue;
+          }
+          if (step.table.trim().length === 0) {
+            continue;
+          }
+          const stepAction = step.action;
+          if (
+            stepAction !== 'create' &&
+            stepAction !== 'update' &&
+            stepAction !== 'delete'
+          ) {
+            continue;
+          }
+          const target = schemaRegistry.tables.get(step.table);
+          if (
+            !target ||
+            target.isInternal ||
+            INTERNAL_SYSTEM_TABLES.has(target.name.toLowerCase()) ||
+            (!deps.config.enableSystemTables && target.isSystem)
+          ) {
+            throw new AppError('NOT_FOUND', undefined, {
+              stepIndex: i,
+              table: step.table,
+              action: stepAction,
+            });
+          }
+          const stepDecision = await deps.accessGate.authorizeTableAction(
+            actor,
+            target.name,
+            stepAction,
+          );
+          if (!stepDecision.allowed) {
+            throw new AppError('NOT_FOUND', undefined, {
+              stepIndex: i,
+              table: step.table,
+              action: stepAction,
+            });
+          }
+        }
+
+        if (
+          batchContainsDestructiveOperation(rawOps, schemaRegistry, maxScanDepth) &&
+          confirmDelete !== true
+        ) {
+          throw new AppError(
+            'BAD_REQUEST',
+            'Batch operations containing deletes require confirmDelete: true',
+            { tool: 'run_batch', confirmDeleteRequired: true },
+          );
+        }
+
+        const results = await executeBatchWrites(
+          deps.dbClient,
+          { operations: rawOps as BatchOperationInput[] },
+          buildWriteContext(actor, schemaRegistry),
+          { plugins: deps.plugins },
+        );
+
+        return { data: results };
+      }
+
+      case 'inspect_schema': {
+        await requireSchemaManage(actor);
+        const snapshot = await schemaManager.inspectSchema();
+        return { data: snapshot };
+      }
+
+      case 'create_table': {
+        await requireSchemaManage(actor);
+        const input = parseCreateTableArgs(args);
+        const created = await schemaManager.createTable(input);
+        return { data: created };
+      }
+
+      case 'rename_table': {
+        await requireSchemaManage(actor);
+        const table = requireNonEmptyStringArg(args, 'table');
+        const newName = requireNonEmptyStringArg(args, 'newName');
+        const renamed = await schemaManager.renameTable(table, { newName });
+        return { data: renamed };
+      }
+
+      case 'delete_table': {
+        await requireSchemaManage(actor);
+        const table = requireNonEmptyStringArg(args, 'table');
+        const confirmDelete = readOptionalBooleanArg(args, 'confirmDelete');
+        const cascade = readOptionalBooleanArg(args, 'cascade');
+        const deleted = await schemaManager.deleteTable(table, {
+          confirmDelete,
+          cascade,
+        });
+        return { data: deleted };
+      }
+
+      case 'add_field': {
+        await requireSchemaManage(actor);
+        const table = requireNonEmptyStringArg(args, 'table');
+        const fieldInput = parseCreateFieldArgs(args);
+        const created = await schemaManager.createField(table, fieldInput);
+        return { data: created };
+      }
+
+      case 'update_field': {
+        await requireSchemaManage(actor);
+        const table = requireNonEmptyStringArg(args, 'table');
+        const field = requireNonEmptyStringArg(args, 'field');
+        const updateInput = parseUpdateFieldArgs(args);
+        const updated = await schemaManager.updateField(table, field, updateInput);
+        return { data: updated };
+      }
+
+      case 'delete_field': {
+        await requireSchemaManage(actor);
+        const table = requireNonEmptyStringArg(args, 'table');
+        const field = requireNonEmptyStringArg(args, 'field');
+        const confirmDelete = readOptionalBooleanArg(args, 'confirmDelete');
+        const deleted = await schemaManager.deleteField(table, field, {
+          confirmDelete,
+        });
+        return { data: deleted };
+      }
+
+      case 'create_relationship': {
+        await requireSchemaManage(actor);
+        const relInput = parseCreateRelationshipArgs(args);
+        const created = await schemaManager.createRelationship(relInput);
+        return { data: created };
+      }
+
+      case 'delete_relationship': {
+        await requireSchemaManage(actor);
+        const table = requireNonEmptyStringArg(args, 'table');
+        const constraintName = requireNonEmptyStringArg(args, 'constraintName');
+        const dropColumn = readOptionalBooleanArg(args, 'dropColumn');
+        const confirmDelete = readOptionalBooleanArg(args, 'confirmDelete');
+        const deleted = await schemaManager.deleteRelationship(table, constraintName, {
+          dropColumn,
+          confirmDelete,
+        });
+        return { data: deleted };
+      }
+
+      default:
+        throw new AppError('NOT_FOUND', `Unknown or unpermitted MCP tool "${toolName}"`);
+    }
+  };
+
+  const callToolForActor = async (
+    toolName: string,
+    rawArgs: Record<string, unknown> | undefined,
+    actor: RequestActor,
+  ): Promise<McpToolCallResult> => {
+    try {
+      const payload = await executeToolDispatch(toolName, rawArgs ?? {}, actor);
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify(payload, null, 2),
+          },
+        ],
+      };
+    } catch (err) {
+      const mapped = mapDatabaseError(err);
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify(mapped.toResponseBody(), null, 2),
+          },
+        ],
+        isError: true,
+      };
+    }
+  };
+
+  const handleRequestMessage = async (
+    id: McpJsonRpcId,
+    method: string,
+    rawParams: unknown,
+    actor: RequestActor,
+  ): Promise<McpJsonRpcResponse> => {
+    if (method === 'initialize') {
+      const negotiatedVersion = negotiateProtocolVersion(rawParams);
+      return makeJsonRpcSuccess(id, {
+        protocolVersion: negotiatedVersion,
+        capabilities: {
+          tools: {
+            listChanged: false,
+          },
+        },
+        serverInfo: {
+          name: MCP_SERVER_NAME,
+          version: MCP_SERVER_VERSION,
+        },
+        instructions: MCP_SERVER_INSTRUCTIONS,
+      });
+    }
+
+    if (method === 'ping') {
+      return makeJsonRpcSuccess(id, {});
+    }
+
+    if (method === 'tools/list') {
+      const tools = await listToolsForActor(actor);
+      return makeJsonRpcSuccess(id, { tools });
+    }
+
+    if (method === 'tools/call') {
+      if (!isPlainObject(rawParams)) {
+        return makeJsonRpcError(
+          id,
+          MCP_JSONRPC_ERROR_CODES.INVALID_PARAMS,
+          'Invalid params: tools/call requires an object with "name"',
+        );
+      }
+
+      const rawName = rawParams.name;
+      if (typeof rawName !== 'string' || rawName.trim().length === 0) {
+        return makeJsonRpcError(
+          id,
+          MCP_JSONRPC_ERROR_CODES.INVALID_PARAMS,
+          'Invalid params: tool "name" must be a non-empty string',
+        );
+      }
+
+      const rawToolArgs = rawParams.arguments;
+      if (rawToolArgs !== undefined && !isPlainObject(rawToolArgs)) {
+        return makeJsonRpcError(
+          id,
+          MCP_JSONRPC_ERROR_CODES.INVALID_PARAMS,
+          'Invalid params: tool "arguments" must be a JSON object when provided',
+        );
+      }
+
+      const callResult = await callToolForActor(rawName.trim(), rawToolArgs, actor);
+      return makeJsonRpcSuccess(id, {
+        content: callResult.content,
+        ...(callResult.isError === true ? { isError: true } : {}),
+      });
+    }
+
+    return makeJsonRpcError(
+      id,
+      MCP_JSONRPC_ERROR_CODES.METHOD_NOT_FOUND,
+      `Method not found: ${method}`,
+    );
+  };
+
+  const handlePayload = async (
+    body: unknown,
+    actor: RequestActor,
+  ): Promise<McpHandlePayloadResult> => {
+    if (Array.isArray(body)) {
+      if (body.length === 0) {
+        return {
+          kind: 'json',
+          statusCode: 400,
+          payload: makeJsonRpcError(
+            null,
+            MCP_JSONRPC_ERROR_CODES.INVALID_REQUEST,
+            'Invalid Request: batch array must not be empty',
+          ),
+        };
+      }
+
+      if (body.length > MAX_MCP_BATCH_SIZE) {
+        return {
+          kind: 'json',
+          statusCode: 400,
+          payload: makeJsonRpcError(
+            null,
+            MCP_JSONRPC_ERROR_CODES.INVALID_REQUEST,
+            `Invalid Request: batch array exceeds maximum size of ${MAX_MCP_BATCH_SIZE}`,
+          ),
+        };
+      }
+
+      const batchResponses: McpJsonRpcResponse[] = [];
+      for (const item of body) {
+        const validated = validateSingleMessage(item);
+        if (validated.kind === 'invalid') {
+          batchResponses.push(
+            makeJsonRpcError(
+              validated.id,
+              MCP_JSONRPC_ERROR_CODES.INVALID_REQUEST,
+              'Invalid Request',
+            ),
+          );
+          continue;
+        }
+
+        if (validated.kind === 'notification') {
+          continue;
+        }
+
+        const response = await handleRequestMessage(
+          validated.id,
+          validated.method,
+          validated.params,
+          actor,
+        );
+        batchResponses.push(response);
+      }
+
+      if (batchResponses.length === 0) {
+        return { kind: 'accepted' };
+      }
+
+      return {
+        kind: 'json',
+        statusCode: 200,
+        payload: batchResponses,
+      };
+    }
+
+    const validated = validateSingleMessage(body);
+    if (validated.kind === 'invalid') {
+      return {
+        kind: 'json',
+        statusCode: 400,
+        payload: makeJsonRpcError(
+          validated.id,
+          MCP_JSONRPC_ERROR_CODES.INVALID_REQUEST,
+          'Invalid Request',
+        ),
+      };
+    }
+
+    if (validated.kind === 'notification') {
+      return { kind: 'accepted' };
+    }
+
+    const response = await handleRequestMessage(
+      validated.id,
+      validated.method,
+      validated.params,
+      actor,
+    );
+    return {
+      kind: 'json',
+      statusCode: 200,
+      payload: response,
+    };
+  };
+
+  return {
+    handlePayload,
+    listToolsForActor,
+    callToolForActor,
+  };
+}
+
+function buildPermittedToolDefinitions(
+  capabilities: CallerCapabilitiesSnapshot,
+): McpToolDefinition[] {
+  const tools: McpToolDefinition[] = [
+    {
+      name: 'list_tables',
+      description:
+        'List all tables and views your AI user is permitted to access, including permitted actions, readable/writable columns, primary keys, and permitted relations.',
+      annotations: {
+        title: 'List Accessible Tables',
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+      inputSchema: {
+        type: 'object',
+        properties: {
+          includeSystemTables: {
+            type: 'boolean',
+            description:
+              'Include permitted system_* platform tables in the listing (default: true).',
+          },
+        },
+        additionalProperties: false,
+      },
+    },
+  ];
+
+  if (capabilities.canReadAny) {
+    tools.push(
+      {
+        name: 'query_records',
+        description:
+          'Query, filter, sort, paginate, join nested/polymorphic relations, or aggregate records from a permitted table or view.',
+        annotations: {
+          title: 'Query Records',
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false,
+        },
+        inputSchema: {
+          type: 'object',
+          required: ['table'],
+          properties: {
+            table: {
+              type: 'string',
+              description: 'Target table or view name.',
+            },
+            fields: {
+              oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }],
+              description:
+                'Scalar fields and nested relation paths (e.g. ["id", "title", "author.name"]).',
+            },
+            filter: {
+              type: 'object',
+              description:
+                'CamelCase filter object (e.g. { "status": { "_equals": "published" } }).',
+              additionalProperties: true,
+            },
+            sort: {
+              oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }],
+              description:
+                'Sort fields; prefix with "-" for descending order (e.g. "-created_at,id").',
+            },
+            deep: {
+              type: 'object',
+              description:
+                'Per-relation nested options (_filter, _sort, _limit) keyed by relation name.',
+              additionalProperties: true,
+            },
+            limit: {
+              type: 'integer',
+              minimum: 0,
+              description: 'Maximum number of rows to return.',
+            },
+            offset: {
+              type: 'integer',
+              minimum: 0,
+              description: 'Row offset for offset pagination.',
+            },
+            after: {
+              type: 'string',
+              description: 'Signed keyset pagination bookmark from meta.next_cursor.',
+            },
+            meta: {
+              oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }],
+              description: 'Metadata flags to include ("total_count", "cursor").',
+            },
+            aggregate: {
+              type: 'object',
+              description:
+                'Aggregate specification (count, sum, avg, min, max), e.g. { "count": ["*"] }.',
+              additionalProperties: true,
+            },
+            groupBy: {
+              oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }],
+              description: 'Columns for grouped aggregations.',
+            },
+          },
+          additionalProperties: false,
+        },
+      },
+      {
+        name: 'get_record',
+        description:
+          'Fetch a single permitted record by its primary key ID, with optional nested relation fields.',
+        annotations: {
+          title: 'Get Record by ID',
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false,
+        },
+        inputSchema: {
+          type: 'object',
+          required: ['table', 'id'],
+          properties: {
+            table: {
+              type: 'string',
+              description: 'Target table or view name.',
+            },
+            id: {
+              oneOf: [{ type: 'string' }, { type: 'integer' }],
+              description: 'Primary key value of the record.',
+            },
+            fields: {
+              oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }],
+              description: 'Scalar fields and nested relation paths.',
+            },
+            deep: {
+              type: 'object',
+              description: 'Per-relation nested options (_filter, _sort, _limit).',
+              additionalProperties: true,
+            },
+          },
+          additionalProperties: false,
+        },
+      },
+    );
+  }
+
+  if (capabilities.canCreateAny) {
+    tools.push({
+      name: 'create_record',
+      description:
+        'Create a new record in a permitted table (supports transactional nested M2O, O2M, and M2M payloads).',
+      annotations: {
+        title: 'Create Record',
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+      inputSchema: {
+        type: 'object',
+        required: ['table', 'data'],
+        properties: {
+          table: {
+            type: 'string',
+            description: 'Target writable table name.',
+          },
+          data: {
+            type: 'object',
+            description: 'Column values and optional nested relation payloads.',
+            additionalProperties: true,
+          },
+          confirmDelete: {
+            type: 'boolean',
+            description: 'Set to true only when data includes nested relation deletes.',
+          },
+        },
+        additionalProperties: false,
+      },
+    });
+  }
+
+  if (capabilities.canUpdateAny) {
+    tools.push({
+      name: 'update_record',
+      description:
+        'Update an existing record by primary key ID in a permitted table (supports transactional nested relation payloads).',
+      annotations: {
+        title: 'Update Record',
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+      inputSchema: {
+        type: 'object',
+        required: ['table', 'id', 'data'],
+        properties: {
+          table: {
+            type: 'string',
+            description: 'Target writable table name.',
+          },
+          id: {
+            oneOf: [{ type: 'string' }, { type: 'integer' }],
+            description: 'Primary key value of the record to update.',
+          },
+          data: {
+            type: 'object',
+            description: 'Fields and optional nested relation updates to apply.',
+            additionalProperties: true,
+          },
+          confirmDelete: {
+            type: 'boolean',
+            description:
+              'Set to true when data includes nested relation deletes (delete or _delete: true).',
+          },
+        },
+        additionalProperties: false,
+      },
+    });
+  }
+
+  if (capabilities.canDeleteAny) {
+    tools.push(
+      {
+        name: 'delete_record',
+        description:
+          'Delete a single permitted record by primary key ID. Requires confirmDelete: true.',
+        annotations: {
+          title: 'Delete Record',
+          readOnlyHint: false,
+          destructiveHint: true,
+          idempotentHint: false,
+          openWorldHint: false,
+        },
+        inputSchema: {
+          type: 'object',
+          required: ['table', 'id', 'confirmDelete'],
+          properties: {
+            table: {
+              type: 'string',
+              description: 'Target table name.',
+            },
+            id: {
+              oneOf: [{ type: 'string' }, { type: 'integer' }],
+              description: 'Primary key value of the record to delete.',
+            },
+            confirmDelete: {
+              type: 'boolean',
+              description: 'Must be set to true to confirm permanent deletion.',
+            },
+          },
+          additionalProperties: false,
+        },
+      },
+      {
+        name: 'delete_records_by_filter',
+        description:
+          'Delete permitted records matching a non-empty camelCase filter expression. Requires confirmDelete: true.',
+        annotations: {
+          title: 'Delete Records by Filter',
+          readOnlyHint: false,
+          destructiveHint: true,
+          idempotentHint: false,
+          openWorldHint: false,
+        },
+        inputSchema: {
+          type: 'object',
+          required: ['table', 'filter', 'confirmDelete'],
+          properties: {
+            table: {
+              type: 'string',
+              description: 'Target table name.',
+            },
+            filter: {
+              type: 'object',
+              description: 'Non-empty camelCase filter selecting records to delete.',
+              additionalProperties: true,
+            },
+            confirmDelete: {
+              type: 'boolean',
+              description: 'Must be set to true to confirm bulk deletion.',
+            },
+          },
+          additionalProperties: false,
+        },
+      },
+    );
+  }
+
+  if (capabilities.canBatch) {
+    tools.push({
+      name: 'run_batch',
+      description:
+        'Execute multiple create, update, and delete steps atomically in one transaction with { "$ref": "steps[0].id" } references. Requires confirmDelete: true if any step or nested payload deletes rows.',
+      annotations: {
+        title: 'Run Atomic Batch Writes',
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+      inputSchema: {
+        type: 'object',
+        required: ['operations'],
+        properties: {
+          operations: {
+            type: 'array',
+            minItems: 1,
+            description: 'Ordered write steps executed in a single transaction.',
+            items: {
+              type: 'object',
+              required: ['action', 'table'],
+              properties: {
+                action: {
+                  type: 'string',
+                  enum: ['create', 'update', 'delete'],
+                },
+                table: { type: 'string' },
+                id: {},
+                data: { type: 'object', additionalProperties: true },
+                filter: { type: 'object', additionalProperties: true },
+              },
+              additionalProperties: false,
+            },
+          },
+          confirmDelete: {
+            type: 'boolean',
+            description:
+              'Required (must be true) when any step has action === "delete" or nested deletes.',
+          },
+        },
+        additionalProperties: false,
+      },
+    });
+  }
+
+  if (capabilities.canManageSchema) {
+    tools.push(...buildAdminSchemaToolDefinitions());
+  }
+
+  return tools;
+}
+
+function buildAdminSchemaToolDefinitions(): McpToolDefinition[] {
+  const managedTypeEnum = Array.from(MANAGED_FIELD_TYPES);
+
+  const createFieldProperties: Record<string, unknown> = {
+    name: { type: 'string', description: 'Column identifier.' },
+    type: {
+      type: 'string',
+      enum: managedTypeEnum,
+      description: 'Managed column type.',
+    },
+    nullable: { type: 'boolean' },
+    defaultValue: {},
+    unique: { type: 'boolean' },
+    indexed: { type: 'boolean' },
+    enumValues: { type: 'array', items: { type: 'string' } },
+    references: {
+      type: 'object',
+      required: ['table'],
+      properties: {
+        table: { type: 'string' },
+        column: { type: 'string' },
+        onDelete: { type: 'string', enum: ['restrict', 'cascade', 'set_null'] },
+      },
+      additionalProperties: false,
+    },
+  };
+
+  return [
+    {
+      name: 'inspect_schema',
+      description:
+        'Inspect full database schema metadata including tables, columns, defaults, indexes, foreign keys, and relations (admin only).',
+      annotations: {
+        title: 'Inspect Full Schema',
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+      inputSchema: {
+        type: 'object',
+        properties: {},
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'create_table',
+      description:
+        'Create a new user table with primary key ("bigint" or "uuid"), optional created_at/updated_at timestamps, and initial fields (admin only).',
+      annotations: {
+        title: 'Create Table',
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+      inputSchema: {
+        type: 'object',
+        required: ['name'],
+        properties: {
+          name: { type: 'string', description: 'New user table name.' },
+          primaryKey: { type: 'string', enum: ['bigint', 'uuid'] },
+          timestamps: { type: 'boolean' },
+          fields: {
+            type: 'array',
+            items: {
+              type: 'object',
+              required: ['name', 'type'],
+              properties: createFieldProperties,
+              additionalProperties: false,
+            },
+          },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'rename_table',
+      description: 'Rename an existing user table (admin only).',
+      annotations: {
+        title: 'Rename Table',
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+      inputSchema: {
+        type: 'object',
+        required: ['table', 'newName'],
+        properties: {
+          table: { type: 'string', description: 'Existing user table name.' },
+          newName: { type: 'string', description: 'New user table name.' },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'delete_table',
+      description:
+        'Drop a user table (enforces row-count brake requiring confirmDelete: true when table contains rows; admin only).',
+      annotations: {
+        title: 'Delete Table',
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+      inputSchema: {
+        type: 'object',
+        required: ['table'],
+        properties: {
+          table: { type: 'string', description: 'User table name to drop.' },
+          confirmDelete: {
+            type: 'boolean',
+            description: 'Required when the table contains one or more rows.',
+          },
+          cascade: {
+            type: 'boolean',
+            description: 'Drop dependent foreign key constraints automatically.',
+          },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'add_field',
+      description: 'Add a new column to an existing user table (admin only).',
+      annotations: {
+        title: 'Add Field',
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+      inputSchema: {
+        type: 'object',
+        required: ['table', 'name', 'type'],
+        properties: {
+          table: { type: 'string', description: 'Target user table name.' },
+          ...createFieldProperties,
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'update_field',
+      description:
+        'Rename, retype, or alter nullability/defaults/indexes on a non-primary-key column (admin only).',
+      annotations: {
+        title: 'Update Field',
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+      inputSchema: {
+        type: 'object',
+        required: ['table', 'field'],
+        properties: {
+          table: { type: 'string', description: 'Target user table name.' },
+          field: { type: 'string', description: 'Existing column name.' },
+          newName: { type: 'string' },
+          type: { type: 'string', enum: managedTypeEnum },
+          nullable: { type: 'boolean' },
+          defaultValue: {},
+          unique: { type: 'boolean' },
+          indexed: { type: 'boolean' },
+          enumValues: { type: 'array', items: { type: 'string' } },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'delete_field',
+      description:
+        'Drop a non-primary-key column from a user table (requires confirmDelete: true when table contains rows; admin only).',
+      annotations: {
+        title: 'Delete Field',
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+      inputSchema: {
+        type: 'object',
+        required: ['table', 'field'],
+        properties: {
+          table: { type: 'string', description: 'Target user table name.' },
+          field: { type: 'string', description: 'Column name to drop.' },
+          confirmDelete: {
+            type: 'boolean',
+            description: 'Required when the table contains one or more rows.',
+          },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'create_relationship',
+      description:
+        'Create a many-to-one, many-to-many, or many-to-any relationship with automatic covering indexes (admin only).',
+      annotations: {
+        title: 'Create Relationship',
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+      inputSchema: {
+        type: 'object',
+        required: ['kind', 'sourceTable'],
+        properties: {
+          kind: {
+            type: 'string',
+            enum: ['many-to-one', 'many-to-many', 'many-to-any'],
+          },
+          sourceTable: { type: 'string' },
+          sourceColumn: { type: 'string' },
+          targetTable: { type: 'string' },
+          targetColumn: { type: 'string' },
+          junctionTable: { type: 'string' },
+          nullable: { type: 'boolean' },
+          onDelete: { type: 'string', enum: ['restrict', 'cascade', 'set_null'] },
+          name: { type: 'string' },
+          typeColumn: { type: 'string' },
+          keyColumn: { type: 'string' },
+          allowedTables: { type: 'array', items: { type: 'string' } },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'delete_relationship',
+      description:
+        'Delete a foreign key or polymorphic relationship and optionally drop its underlying column(s) (admin only).',
+      annotations: {
+        title: 'Delete Relationship',
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+      inputSchema: {
+        type: 'object',
+        required: ['table', 'constraintName'],
+        properties: {
+          table: { type: 'string' },
+          constraintName: { type: 'string' },
+          dropColumn: { type: 'boolean' },
+          confirmDelete: { type: 'boolean' },
+        },
+        additionalProperties: false,
+      },
+    },
+  ];
+}
+
+function negotiateProtocolVersion(rawParams: unknown): McpProtocolVersion {
+  if (isPlainObject(rawParams) && typeof rawParams.protocolVersion === 'string') {
+    for (const supported of SUPPORTED_MCP_PROTOCOL_VERSIONS) {
+      if (rawParams.protocolVersion === supported) {
+        return supported;
+      }
+    }
+  }
+  return DEFAULT_MCP_PROTOCOL_VERSION;
+}
+
+function validateSingleMessage(raw: unknown): ValidatedInboundMessage {
+  if (!isPlainObject(raw)) {
+    return { kind: 'invalid', id: null };
+  }
+
+  const hasId = Object.prototype.hasOwnProperty.call(raw, 'id') && raw.id !== undefined;
+  const rawId = raw.id;
+
+  const isValidIdType =
+    typeof rawId === 'string' ||
+    (typeof rawId === 'number' && Number.isFinite(rawId)) ||
+    rawId === null;
+
+  if (hasId && !isValidIdType) {
+    return { kind: 'invalid', id: null };
+  }
+
+  const normalizedId: McpJsonRpcId = hasId ? (rawId as McpJsonRpcId) : null;
+
+  if (raw.jsonrpc !== '2.0') {
+    return { kind: 'invalid', id: normalizedId };
+  }
+
+  if (typeof raw.method !== 'string' || raw.method.trim().length === 0) {
+    return { kind: 'invalid', id: normalizedId };
+  }
+
+  if (
+    Object.prototype.hasOwnProperty.call(raw, 'params') &&
+    raw.params !== undefined &&
+    !isPlainObject(raw.params) &&
+    !Array.isArray(raw.params)
+  ) {
+    return { kind: 'invalid', id: normalizedId };
+  }
+
+  if (!hasId) {
+    return {
+      kind: 'notification',
+      method: raw.method,
+    };
+  }
+
+  return {
+    kind: 'request',
+    id: normalizedId,
+    method: raw.method,
+    params: raw.params,
+  };
+}
+
+function makeJsonRpcSuccess(
+  id: McpJsonRpcId,
+  result: Record<string, unknown>,
+): McpJsonRpcSuccessResponse {
+  return {
+    jsonrpc: '2.0',
+    id,
+    result,
+  };
+}
+
+function makeJsonRpcError(
+  id: McpJsonRpcId,
+  code: number,
+  message: string,
+  data?: unknown,
+): McpJsonRpcErrorResponse {
+  return {
+    jsonrpc: '2.0',
+    id,
+    error: {
+      code,
+      message,
+      ...(data !== undefined ? { data } : {}),
+    },
+  };
+}
+
+function batchContainsDestructiveOperation(
+  operations: readonly unknown[],
+  schemaRegistry: SchemaRegistry,
+  maxDepth: number,
+): boolean {
+  for (const rawOp of operations) {
+    if (!isPlainObject(rawOp)) {
+      continue;
+    }
+    if (rawOp.action === 'delete') {
+      return true;
+    }
+    if (
+      (rawOp.action === 'create' || rawOp.action === 'update') &&
+      isPlainObject(rawOp.data)
+    ) {
+      const targetTable =
+        typeof rawOp.table === 'string'
+          ? schemaRegistry.tables.get(rawOp.table)
+          : undefined;
+      if (
+        containsNestedRelationDelete(targetTable, rawOp.data, schemaRegistry, 0, maxDepth)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function containsNestedRelationDelete(
+  table: TableSchema | undefined,
+  data: Record<string, unknown>,
+  schemaRegistry: SchemaRegistry,
+  depth: number,
+  maxDepth: number,
+): boolean {
+  if (depth > maxDepth) {
+    return true;
+  }
+
+  for (const [key, value] of Object.entries(data)) {
+    if (value === undefined || value === null) {
+      continue;
+    }
+
+    if (
+      table &&
+      (table.columns.has(key) || (table.name === 'system_users' && key === 'password'))
+    ) {
+      continue;
+    }
+
+    const rel = table?.relations.get(key);
+    if (rel) {
+      if (rel.kind === 'many-to-any') {
+        continue;
+      }
+      const targetTable = schemaRegistry.tables.get(rel.targetTable);
+      if (rel.kind === 'many-to-one') {
+        if (isPlainObject(value)) {
+          const rawKeys = Object.keys(value);
+          if (
+            rawKeys.length === 1 &&
+            Object.prototype.hasOwnProperty.call(value, 'create') &&
+            !targetTable?.columns.has('create') &&
+            isPlainObject(value.create)
+          ) {
+            if (
+              containsNestedRelationDelete(
+                targetTable,
+                value.create,
+                schemaRegistry,
+                depth + 1,
+                maxDepth,
+              )
+            ) {
+              return true;
+            }
+            continue;
+          }
+          if (
+            rawKeys.length === 1 &&
+            Object.prototype.hasOwnProperty.call(value, 'update') &&
+            !targetTable?.columns.has('update') &&
+            isPlainObject(value.update)
+          ) {
+            if (
+              containsNestedRelationDelete(
+                targetTable,
+                value.update,
+                schemaRegistry,
+                depth + 1,
+                maxDepth,
+              )
+            ) {
+              return true;
+            }
+            continue;
+          }
+          if (
+            containsNestedRelationDelete(
+              targetTable,
+              value,
+              schemaRegistry,
+              depth + 1,
+              maxDepth,
+            )
+          ) {
+            return true;
+          }
+        }
+        continue;
+      }
+
+      if (Array.isArray(value)) {
+        for (const item of value) {
+          if (isPlainObject(item)) {
+            if (item._delete === true) {
+              return true;
+            }
+            if (
+              containsNestedRelationDelete(
+                targetTable,
+                item,
+                schemaRegistry,
+                depth + 1,
+                maxDepth,
+              )
+            ) {
+              return true;
+            }
+          }
+        }
+        continue;
+      }
+
+      if (isPlainObject(value)) {
+        if (Array.isArray(value.delete) && value.delete.length > 0) {
+          return true;
+        }
+        for (const subListKey of ['create', 'update'] as const) {
+          const subList = value[subListKey];
+          if (Array.isArray(subList)) {
+            for (const subItem of subList) {
+              if (isPlainObject(subItem)) {
+                if (subItem._delete === true) {
+                  return true;
+                }
+                if (
+                  containsNestedRelationDelete(
+                    targetTable,
+                    subItem,
+                    schemaRegistry,
+                    depth + 1,
+                    maxDepth,
+                  )
+                ) {
+                  return true;
+                }
+              }
+            }
+          }
+        }
+      }
+      continue;
+    }
+
+    if (containsUnscopedNestedDelete(value, depth + 1, maxDepth)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function containsUnscopedNestedDelete(
+  value: unknown,
+  depth: number,
+  maxDepth: number,
+): boolean {
+  if (depth > maxDepth) {
+    return true;
+  }
+  if (Array.isArray(value)) {
+    return value.some((item) => containsUnscopedNestedDelete(item, depth + 1, maxDepth));
+  }
+  if (isPlainObject(value)) {
+    if (value._delete === true) {
+      return true;
+    }
+    if (Array.isArray(value.delete) && value.delete.length > 0) {
+      return true;
+    }
+    return Object.values(value).some((child) =>
+      containsUnscopedNestedDelete(child, depth + 1, maxDepth),
+    );
+  }
+  return false;
+}
+
+function parseCreateTableArgs(args: Record<string, unknown>): CreateTableRequest {
+  const name = requireNonEmptyStringArg(args, 'name');
+  const primaryKeyRaw = readOptionalStringArg(args, 'primaryKey');
+  let primaryKey: 'bigint' | 'uuid' | undefined;
+  if (primaryKeyRaw !== undefined) {
+    if (primaryKeyRaw !== 'bigint' && primaryKeyRaw !== 'uuid') {
+      throw new AppError(
+        'BAD_REQUEST',
+        'Argument "primaryKey" must be "bigint" or "uuid"',
+      );
+    }
+    primaryKey = primaryKeyRaw;
+  }
+
+  const timestamps = readOptionalBooleanArg(args, 'timestamps');
+
+  let fields: CreateFieldInput[] | undefined;
+  if (args.fields !== undefined) {
+    if (!Array.isArray(args.fields)) {
+      throw new AppError('BAD_REQUEST', 'Argument "fields" must be an array');
+    }
+    fields = args.fields.map((item, idx) => {
+      if (!isPlainObject(item)) {
+        throw new AppError(
+          'BAD_REQUEST',
+          `Field definition at index ${idx} must be an object`,
+        );
+      }
+      return parseCreateFieldArgs(item);
+    });
+  }
+
+  return {
+    name,
+    ...(primaryKey !== undefined ? { primaryKey } : {}),
+    ...(timestamps !== undefined ? { timestamps } : {}),
+    ...(fields !== undefined ? { fields } : {}),
+  };
+}
+
+function parseCreateFieldArgs(args: Record<string, unknown>): CreateFieldInput {
+  const name = requireNonEmptyStringArg(args, 'name');
+  const rawType = requireNonEmptyStringArg(args, 'type');
+  const nullable = readOptionalBooleanArg(args, 'nullable');
+  const unique = readOptionalBooleanArg(args, 'unique');
+  const indexed = readOptionalBooleanArg(args, 'indexed');
+  const enumValues = readOptionalStringArrayArg(args, 'enumValues');
+  const hasDefaultValue = Object.prototype.hasOwnProperty.call(args, 'defaultValue');
+
+  let references: CreateFieldReferenceInput | undefined;
+  if (args.references !== undefined) {
+    const refObj = requirePlainObjectArg(args, 'references');
+    const refTable = requireNonEmptyStringArg(refObj, 'table');
+    const refColumn = readOptionalStringArg(refObj, 'column');
+    const onDelete = readOptionalOnDeleteArg(refObj, 'onDelete');
+    references = {
+      table: refTable,
+      ...(refColumn !== undefined ? { column: refColumn } : {}),
+      ...(onDelete !== undefined ? { onDelete } : {}),
+    };
+  }
+
+  return {
+    name,
+    type: rawType as ManagedFieldType,
+    ...(nullable !== undefined ? { nullable } : {}),
+    ...(hasDefaultValue
+      ? { defaultValue: args.defaultValue as FieldDefaultValueInput }
+      : {}),
+    ...(unique !== undefined ? { unique } : {}),
+    ...(indexed !== undefined ? { indexed } : {}),
+    ...(enumValues !== undefined ? { enumValues } : {}),
+    ...(references !== undefined ? { references } : {}),
+  };
+}
+
+function parseUpdateFieldArgs(args: Record<string, unknown>): UpdateFieldRequest {
+  const newName = readOptionalStringArg(args, 'newName');
+  const rawType = readOptionalStringArg(args, 'type');
+  const nullable = readOptionalBooleanArg(args, 'nullable');
+  const unique = readOptionalBooleanArg(args, 'unique');
+  const indexed = readOptionalBooleanArg(args, 'indexed');
+  const enumValues = readOptionalStringArrayArg(args, 'enumValues');
+  const hasDefaultValue = Object.prototype.hasOwnProperty.call(args, 'defaultValue');
+
+  return {
+    ...(newName !== undefined ? { newName } : {}),
+    ...(rawType !== undefined ? { type: rawType as ManagedFieldType } : {}),
+    ...(nullable !== undefined ? { nullable } : {}),
+    ...(hasDefaultValue
+      ? { defaultValue: args.defaultValue as FieldDefaultValueInput }
+      : {}),
+    ...(unique !== undefined ? { unique } : {}),
+    ...(indexed !== undefined ? { indexed } : {}),
+    ...(enumValues !== undefined ? { enumValues } : {}),
+  };
+}
+
+function parseCreateRelationshipArgs(
+  args: Record<string, unknown>,
+): CreateRelationshipRequest {
+  const kind = requireNonEmptyStringArg(args, 'kind');
+  const sourceTable = requireNonEmptyStringArg(args, 'sourceTable');
+
+  if (kind === 'many-to-one') {
+    const sourceColumn = requireNonEmptyStringArg(args, 'sourceColumn');
+    const targetTable = requireNonEmptyStringArg(args, 'targetTable');
+    const targetColumn = readOptionalStringArg(args, 'targetColumn');
+    const nullable = readOptionalBooleanArg(args, 'nullable');
+    const onDelete = readOptionalOnDeleteArg(args, 'onDelete');
+    return {
+      kind: 'many-to-one',
+      sourceTable,
+      sourceColumn,
+      targetTable,
+      ...(targetColumn !== undefined ? { targetColumn } : {}),
+      ...(nullable !== undefined ? { nullable } : {}),
+      ...(onDelete !== undefined ? { onDelete } : {}),
+    };
+  }
+
+  if (kind === 'many-to-many') {
+    const targetTable = requireNonEmptyStringArg(args, 'targetTable');
+    const junctionTable = readOptionalStringArg(args, 'junctionTable');
+    const sourceColumn = readOptionalStringArg(args, 'sourceColumn');
+    const targetColumn = readOptionalStringArg(args, 'targetColumn');
+    return {
+      kind: 'many-to-many',
+      sourceTable,
+      targetTable,
+      ...(junctionTable !== undefined ? { junctionTable } : {}),
+      ...(sourceColumn !== undefined ? { sourceColumn } : {}),
+      ...(targetColumn !== undefined ? { targetColumn } : {}),
+    };
+  }
+
+  if (kind === 'many-to-any') {
+    const name = requireNonEmptyStringArg(args, 'name');
+    const allowedTables = readOptionalStringArrayArg(args, 'allowedTables');
+    if (!allowedTables || allowedTables.length === 0) {
+      throw new AppError(
+        'BAD_REQUEST',
+        'Argument "allowedTables" must be a non-empty array of table names',
+      );
+    }
+    const typeColumn = readOptionalStringArg(args, 'typeColumn');
+    const keyColumn = readOptionalStringArg(args, 'keyColumn');
+    const nullable = readOptionalBooleanArg(args, 'nullable');
+    return {
+      kind: 'many-to-any',
+      name,
+      sourceTable,
+      allowedTables,
+      ...(typeColumn !== undefined ? { typeColumn } : {}),
+      ...(keyColumn !== undefined ? { keyColumn } : {}),
+      ...(nullable !== undefined ? { nullable } : {}),
+    };
+  }
+
+  throw new AppError(
+    'BAD_REQUEST',
+    `Unsupported relationship kind "${kind}" (expected "many-to-one", "many-to-many", or "many-to-any")`,
+  );
+}
+
+function requireNonEmptyStringArg(args: Record<string, unknown>, key: string): string {
+  const val = args[key];
+  if (typeof val !== 'string' || val.trim().length === 0) {
+    throw new AppError(
+      'BAD_REQUEST',
+      `Argument "${key}" is required and must be a non-empty string`,
+    );
+  }
+  return val.trim();
+}
+
+function readOptionalStringArg(
+  args: Record<string, unknown>,
+  key: string,
+): string | undefined {
+  const val = args[key];
+  if (val === undefined) {
+    return undefined;
+  }
+  if (typeof val !== 'string') {
+    throw new AppError('BAD_REQUEST', `Argument "${key}" must be a string`);
+  }
+  return val;
+}
+
+function readOptionalBooleanArg(
+  args: Record<string, unknown>,
+  key: string,
+): boolean | undefined {
+  const val = args[key];
+  if (val === undefined) {
+    return undefined;
+  }
+  if (typeof val !== 'boolean') {
+    throw new AppError('BAD_REQUEST', `Argument "${key}" must be a boolean`);
+  }
+  return val;
+}
+
+function readOptionalNonNegativeIntArg(
+  args: Record<string, unknown>,
+  key: string,
+): number | undefined {
+  const val = args[key];
+  if (val === undefined) {
+    return undefined;
+  }
+  if (typeof val !== 'number' || !Number.isInteger(val) || val < 0) {
+    throw new AppError('BAD_REQUEST', `Argument "${key}" must be a non-negative integer`);
+  }
+  return val;
+}
+
+function readOptionalStringArrayArg(
+  args: Record<string, unknown>,
+  key: string,
+): string[] | undefined {
+  const val = args[key];
+  if (val === undefined) {
+    return undefined;
+  }
+  if (
+    !Array.isArray(val) ||
+    !val.every((item): item is string => typeof item === 'string')
+  ) {
+    throw new AppError('BAD_REQUEST', `Argument "${key}" must be an array of strings`);
+  }
+  return val;
+}
+
+function readOptionalStringOrArrayArg(
+  args: Record<string, unknown>,
+  key: string,
+): string | string[] | undefined {
+  const val = args[key];
+  if (val === undefined) {
+    return undefined;
+  }
+  if (typeof val === 'string') {
+    return val;
+  }
+  if (
+    Array.isArray(val) &&
+    val.every((item): item is string => typeof item === 'string')
+  ) {
+    return val;
+  }
+  throw new AppError(
+    'BAD_REQUEST',
+    `Argument "${key}" must be a string or array of strings`,
+  );
+}
+
+function readOptionalSortArg(
+  args: Record<string, unknown>,
+  key: string,
+): string | null | undefined {
+  const val = args[key];
+  if (val === undefined || val === null) {
+    return val;
+  }
+  if (typeof val === 'string') {
+    return val;
+  }
+  if (
+    Array.isArray(val) &&
+    val.every((item): item is string => typeof item === 'string')
+  ) {
+    return val.join(',');
+  }
+  throw new AppError(
+    'BAD_REQUEST',
+    `Argument "${key}" must be a comma-separated string or array of strings`,
+  );
+}
+
+function readOptionalFilterArg(
+  args: Record<string, unknown>,
+  key: string,
+): Record<string, unknown> | string | null | undefined {
+  const val = args[key];
+  if (val === undefined || val === null) {
+    return val;
+  }
+  if (typeof val === 'string' || isPlainObject(val)) {
+    return val;
+  }
+  throw new AppError('BAD_REQUEST', `Argument "${key}" must be a filter JSON object`);
+}
+
+function readOptionalDeepArg(
+  args: Record<string, unknown>,
+  key: string,
+): Record<string, unknown> | string | null | undefined {
+  const val = args[key];
+  if (val === undefined || val === null) {
+    return val;
+  }
+  if (typeof val === 'string' || isPlainObject(val)) {
+    return val;
+  }
+  throw new AppError('BAD_REQUEST', `Argument "${key}" must be a JSON object`);
+}
+
+function readOptionalAggregateArg(
+  args: Record<string, unknown>,
+  key: string,
+): Record<string, unknown> | string | undefined {
+  const val = args[key];
+  if (val === undefined) {
+    return undefined;
+  }
+  if (typeof val === 'string' || isPlainObject(val)) {
+    return val;
+  }
+  throw new AppError('BAD_REQUEST', `Argument "${key}" must be an aggregate JSON object`);
+}
+
+function requirePlainObjectArg(
+  args: Record<string, unknown>,
+  key: string,
+): Record<string, unknown> {
+  const val = args[key];
+  if (!isPlainObject(val)) {
+    throw new AppError('BAD_REQUEST', `Argument "${key}" must be a JSON object`);
+  }
+  return val;
+}
+
+function requireRecordIdArg(args: Record<string, unknown>, key: string): string {
+  const val = args[key];
+  if (typeof val === 'string' && val.trim().length > 0) {
+    return val;
+  }
+  if (typeof val === 'number' && Number.isFinite(val)) {
+    return String(val);
+  }
+  throw new AppError(
+    'BAD_REQUEST',
+    `Argument "${key}" is required and must be a non-empty string or integer`,
+  );
+}
+
+function readOptionalOnDeleteArg(
+  args: Record<string, unknown>,
+  key: string,
+): MutableForeignKeyOnDelete | undefined {
+  const val = args[key];
+  if (val === undefined) {
+    return undefined;
+  }
+  if (val === 'restrict' || val === 'cascade' || val === 'set_null') {
+    return val;
+  }
+  throw new AppError(
+    'BAD_REQUEST',
+    `Argument "${key}" must be "restrict", "cascade", or "set_null"`,
+  );
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}

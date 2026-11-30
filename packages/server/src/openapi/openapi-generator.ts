@@ -4,12 +4,16 @@ import {
   type AccessGate,
 } from '../access/access-gate.js';
 import type { RequestActor } from '../auth/request-actor.js';
+import { MAX_MCP_BATCH_SIZE } from '../mcp/mcp-types.js';
 import type {
   ColumnSchema,
   SchemaRegistry,
   TableSchema,
 } from '../schema/schema-types.js';
-import { IMMUTABLE_SYSTEM_FILE_COLUMNS } from '../write-engine/write-executor.js';
+import {
+  IMMUTABLE_SYSTEM_API_TOKEN_COLUMNS,
+  IMMUTABLE_SYSTEM_FILE_COLUMNS,
+} from '../write-engine/write-executor.js';
 
 export type OpenApiDocument = Record<string, unknown>;
 
@@ -29,6 +33,7 @@ export interface OpenApiPermissionsSnapshot {
   canRefreshSchema: boolean;
   canManageSchema?: boolean;
   canBatch: boolean;
+  canUseMcp?: boolean;
   tables: ReadonlyMap<string, OpenApiTablePermissions>;
 }
 
@@ -64,6 +69,8 @@ const RESERVED_PLATFORM_PATHS: ReadonlySet<string> = new Set([
   '/system/password-reset/request',
   '/system/password-reset/confirm',
   '/system/files/upload',
+  '/system/api-tokens',
+  '/system/mcp',
 ]);
 
 function setSafeProperty(
@@ -137,6 +144,7 @@ export async function generateScopedOpenApiDocument(
       canRefreshSchema,
       canManageSchema,
       canBatch,
+      canUseMcp: actor.isAdmin || actor.userKind === 'ai',
       tables,
     },
   });
@@ -190,6 +198,8 @@ export function generateOpenApiDocument(
     const rowSchemaName = `${baseName}Row`;
     const writeSchemaName = `${baseName}WriteInput`;
     const isSystemFiles = table.name === 'system_files';
+    const isSystemApiTokens = table.name === 'system_api_tokens';
+    const disallowDirectCreate = isSystemFiles || isSystemApiTokens;
 
     const readAllowedFields: ReadonlySet<string> | '*' = permissions
       ? (tablePerms?.read.allowedFields ?? EMPTY_FIELD_SET)
@@ -202,12 +212,12 @@ export function generateOpenApiDocument(
       buildTableRowSchema(table, canRead, readAllowedFields),
     );
 
-    const needsWriteSchema = isSystemFiles ? canUpdate : canCreate || canUpdate;
+    const needsWriteSchema = disallowDirectCreate ? canUpdate : canCreate || canUpdate;
     if (needsWriteSchema) {
       const writeAllowedFields = resolveWriteAllowedFields(
         permissions,
         tablePerms,
-        isSystemFiles ? false : canCreate,
+        disallowDirectCreate ? false : canCreate,
         canUpdate,
       );
       usedNames.add(writeSchemaName);
@@ -230,7 +240,7 @@ export function generateOpenApiDocument(
       writeSchemaName,
       {
         canRead,
-        canCreate: isSystemFiles ? false : canCreate,
+        canCreate: disallowDirectCreate ? false : canCreate,
         canDelete,
       },
     );
@@ -243,6 +253,14 @@ export function generateOpenApiDocument(
         paths,
         '/system/files/upload',
         buildSystemFilesUploadPathItem(rowSchemaName),
+      );
+    }
+
+    if (isSystemApiTokens && canCreate) {
+      setSafeProperty(
+        paths,
+        '/system/api-tokens',
+        buildSystemApiTokensMintPathItem(rowSchemaName),
       );
     }
 
@@ -376,6 +394,12 @@ function buildTableWriteInputSchema(
     if (table.name === 'system_files' && IMMUTABLE_SYSTEM_FILE_COLUMNS.has(colName)) {
       continue;
     }
+    if (
+      table.name === 'system_api_tokens' &&
+      IMMUTABLE_SYSTEM_API_TOKEN_COLUMNS.has(colName)
+    ) {
+      continue;
+    }
     if (allowedFields !== '*' && !allowedFields.has(colName)) {
       continue;
     }
@@ -415,8 +439,10 @@ function buildTableWriteInputSchema(
     }
 
     const targetPerms = permissions?.tables.get(targetTable.name);
-    const isTargetSystemFiles = targetTable.name === 'system_files';
-    const targetCanCreate = !isTargetSystemFiles && targetPerms?.create.allowed === true;
+    const isTargetSpecialCreate =
+      targetTable.name === 'system_files' || targetTable.name === 'system_api_tokens';
+    const targetCanCreate =
+      !isTargetSpecialCreate && targetPerms?.create.allowed === true;
 
     if (rel.kind === 'many-to-one') {
       if (allowedFields !== '*' && !allowedFields.has(rel.sourceColumn)) {
@@ -447,7 +473,7 @@ function buildTableWriteInputSchema(
         continue;
       }
       const o2mActionProperties: Record<string, unknown> = {
-        ...(!isTargetSystemFiles
+        ...(!isTargetSpecialCreate
           ? {
               create: {
                 type: 'array',
@@ -521,7 +547,7 @@ function buildTableWriteInputSchema(
     };
 
     const m2mActionProperties: Record<string, unknown> = {
-      ...(!isTargetSystemFiles
+      ...(!isTargetSpecialCreate
         ? {
             create: {
               type: 'array',
@@ -1385,9 +1411,180 @@ function buildPlatformPaths(
         },
       },
     };
+
+    if (!permissions || permissions.canUseMcp !== false) {
+      paths['/system/mcp'] = buildSystemMcpPathItem();
+    }
   }
 
   return paths;
+}
+
+function buildSystemApiTokensMintPathItem(
+  rowSchemaName: string,
+): Record<string, unknown> {
+  return {
+    post: {
+      tags: ['Auth'],
+      summary: 'Mint a revocable baas_... API token for an AI or human user',
+      requestBody: {
+        required: true,
+        content: {
+          'application/json': {
+            schema: {
+              type: 'object',
+              required: ['name'],
+              properties: {
+                user_id: {
+                  type: 'string',
+                  format: 'uuid',
+                  description:
+                    'Target user ID (defaults to the authenticated caller when omitted)',
+                },
+                name: {
+                  type: 'string',
+                  minLength: 1,
+                  maxLength: 128,
+                  description: 'Human-readable label for the API token',
+                },
+                expires_at: {
+                  type: ['string', 'null'],
+                  format: 'date-time',
+                  description:
+                    'Optional UTC ISO-8601 expiration timestamp (mutually exclusive with expires_in_seconds)',
+                },
+                expires_in_seconds: {
+                  type: 'integer',
+                  minimum: 1,
+                  description:
+                    'Optional positive TTL in seconds (mutually exclusive with expires_at)',
+                },
+              },
+              additionalProperties: false,
+            },
+          },
+        },
+      },
+      responses: {
+        '201': {
+          description:
+            'Minted API token (plaintext token shown once) and metadata record',
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                required: ['data'],
+                properties: {
+                  data: {
+                    type: 'object',
+                    required: ['token', 'api_token'],
+                    properties: {
+                      token: {
+                        type: 'string',
+                        description: 'Plaintext baas_... API token (returned only once)',
+                      },
+                      api_token: {
+                        $ref: `#/components/schemas/${rowSchemaName}`,
+                      },
+                    },
+                    additionalProperties: false,
+                  },
+                },
+                additionalProperties: false,
+              },
+            },
+          },
+        },
+        '400': errorResponseRef(
+          'Missing name, unknown field, or conflicting expiration options',
+        ),
+        '403': errorResponseRef(
+          'Non-admin caller attempted to mint an API token for another user',
+        ),
+        '404': errorResponseRef('API tokens disabled or mint access denied'),
+        '422': errorResponseRef(
+          'Target user missing/suspended, invalid expiration, or policy check failure',
+        ),
+      },
+    },
+  };
+}
+
+function buildSystemMcpPathItem(): Record<string, unknown> {
+  const jsonRpcObjectSchema: Record<string, unknown> = {
+    type: 'object',
+    required: ['jsonrpc', 'method'],
+    properties: {
+      jsonrpc: { type: 'string', enum: ['2.0'] },
+      id: {
+        oneOf: [
+          { type: 'string' },
+          { type: 'integer' },
+          { type: 'number' },
+          { type: 'null' },
+        ],
+      },
+      method: { type: 'string' },
+      params: {
+        oneOf: [
+          { type: 'object', additionalProperties: true },
+          { type: 'array', items: {} },
+        ],
+      },
+    },
+    additionalProperties: false,
+  };
+
+  return {
+    post: {
+      tags: ['AI / MCP'],
+      summary:
+        'Streamable HTTP Model Context Protocol (MCP) JSON-RPC 2.0 endpoint for "ai" users',
+      requestBody: {
+        required: true,
+        content: {
+          'application/json': {
+            schema: {
+              oneOf: [
+                jsonRpcObjectSchema,
+                {
+                  type: 'array',
+                  minItems: 1,
+                  maxItems: MAX_MCP_BATCH_SIZE,
+                  items: jsonRpcObjectSchema,
+                },
+              ],
+            },
+          },
+        },
+      },
+      responses: {
+        '200': {
+          description: 'JSON-RPC 2.0 single response object or batch response array',
+          content: {
+            'application/json': {
+              schema: {
+                oneOf: [
+                  { type: 'object', additionalProperties: true },
+                  {
+                    type: 'array',
+                    items: { type: 'object', additionalProperties: true },
+                  },
+                ],
+              },
+            },
+          },
+        },
+        '202': {
+          description: 'Notification accepted (no response body)',
+        },
+        '400': errorResponseRef('Malformed JSON or invalid JSON-RPC 2.0 request'),
+        '401': errorResponseRef('Missing, invalid, expired, or revoked Bearer API token'),
+        '403': errorResponseRef('Authenticated caller is not an "ai" user'),
+        '404': errorResponseRef('System tables / MCP endpoint disabled'),
+      },
+    },
+  };
 }
 
 function buildSystemFilesUploadPathItem(rowSchemaName: string): Record<string, unknown> {

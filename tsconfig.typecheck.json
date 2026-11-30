@@ -5,12 +5,14 @@
     "baseUrl": ".",
     "paths": {
       "@baas/filters": ["./packages/filters/src/index.ts"],
+      "@baas/mcp": ["./packages/mcp/src/index.ts"],
       "@baas/test-harness": ["./testing/postgres/src/index.ts"]
     }
   },
   "include": [
     "vitest.config.ts",
     "packages/filters/src/**/*.ts",
+    "packages/mcp/src/**/*.ts",
     "packages/server/src/**/*.ts",
     "testing/postgres/src/**/*.ts",
     "scripts/**/*.ts"

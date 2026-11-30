@@ -9,15 +9,18 @@ WORKDIR /app
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
 COPY LICENSE ./
 COPY packages/filters/package.json ./packages/filters/package.json
+COPY packages/mcp/package.json ./packages/mcp/package.json
 COPY packages/server/package.json ./packages/server/package.json
 COPY testing/postgres/package.json ./testing/postgres/package.json
 
 RUN pnpm install --frozen-lockfile --ignore-scripts
 
 COPY packages/filters ./packages/filters
+COPY packages/mcp ./packages/mcp
 COPY packages/server ./packages/server
 
 RUN pnpm --filter @baas/filters build \
+  && pnpm --filter @baas/mcp build \
   && pnpm --filter @baas/server build \
   && pnpm --filter @baas/server --prod deploy --legacy /prod/server
 

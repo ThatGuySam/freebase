@@ -46,6 +46,20 @@ const SIGNED_INT_PATTERN = /^-?\d+$/;
 const CANONICAL_SIGNED_INT_PATTERN = /^(?:0|-?[1-9]\d*)$/;
 const NUMERIC_PATTERN = /^-?\d{1,200}(?:\.\d{1,200})?$/;
 const SCRYPT_PASSWORD_HASH_PATTERN = /^scrypt\$[0-9a-f]{32}\$[0-9a-f]{128}$/;
+const ISO_8601_TIMESTAMP_PATTERN =
+  /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}(?::?\d{2})?)?)?$/i;
+
+function parseIso8601TimestampMs(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!ISO_8601_TIMESTAMP_PATTERN.test(trimmed)) {
+    return null;
+  }
+  const parsedMs = Date.parse(trimmed);
+  if (Number.isNaN(parsedMs) || !Number.isFinite(parsedMs)) {
+    return null;
+  }
+  return parsedMs;
+}
 
 const INT2_MIN = -32_768n;
 const INT2_MAX = 32_767n;
@@ -64,6 +78,15 @@ export const IMMUTABLE_SYSTEM_FILE_COLUMNS: ReadonlySet<string> = new Set([
   'uploaded_by',
   'created_at',
   'updated_at',
+]);
+
+export const IMMUTABLE_SYSTEM_API_TOKEN_COLUMNS: ReadonlySet<string> = new Set([
+  'id',
+  'user_id',
+  'token_prefix',
+  'token_hash',
+  'last_used_at',
+  'created_at',
 ]);
 
 export interface WriteContext {
@@ -214,6 +237,12 @@ async function executeWriteStepCore(
   if (tableSchema.name === 'system_files' && op.action === 'create') {
     throw new AppError('BAD_REQUEST', 'Use POST /system/files/upload to create files', {
       table: 'system_files',
+    });
+  }
+
+  if (tableSchema.name === 'system_api_tokens' && op.action === 'create') {
+    throw new AppError('BAD_REQUEST', 'Use POST /system/api-tokens to mint API tokens', {
+      table: 'system_api_tokens',
     });
   }
 
@@ -441,6 +470,7 @@ async function executeWriteStepCore(
         'create',
         false,
         ctx.schemaRegistry,
+        ctx.actor.isAdmin,
       );
       const scopedFilters = resolveRuleScopedWriteFilters(
         'create',
@@ -493,6 +523,7 @@ async function executeWriteStepCore(
         'update',
         hasAnyNestedEntries,
         ctx.schemaRegistry,
+        ctx.actor.isAdmin,
       );
       const setAssignments = Object.entries(preparedData).map(
         ([col, val]) => sql`${sql.id(col)} = ${val}`,
@@ -534,7 +565,8 @@ async function executeWriteStepCore(
       if (
         tableSchema.name === 'system_users' &&
         (Object.prototype.hasOwnProperty.call(preparedData, 'password_hash') ||
-          preparedData.status === 'suspended')
+          preparedData.status === 'suspended' ||
+          preparedData.kind === 'ai')
       ) {
         revokeSessionsForUserId = op.id;
       }
@@ -844,6 +876,262 @@ export async function insertUploadedSystemFileInTransaction(
   };
 }
 
+export interface GeneratedApiTokenMaterial {
+  tokenPrefix: string;
+  tokenHash: string;
+}
+
+const ALLOWED_MINT_API_TOKEN_KEYS: ReadonlySet<string> = new Set([
+  'user_id',
+  'name',
+  'expires_at',
+  'expires_in_seconds',
+]);
+
+const MAX_API_TOKEN_NAME_LENGTH = 128;
+const MAX_API_TOKEN_TTL_SECONDS = 3_153_600_000;
+
+export async function insertMintedApiTokenInTransaction(
+  trx: Transaction<DynamicDatabase>,
+  rawBody: unknown,
+  generated: GeneratedApiTokenMaterial,
+  ctx: WriteContext,
+): Promise<{ record: Record<string, unknown>; event: WriteLifecycleEvent }> {
+  const maxDepth = ctx.maxNestingDepth ?? DEFAULT_MAX_NESTING_DEPTH;
+  const tableSchema = ctx.schemaRegistry.tables.get('system_api_tokens');
+  if (!tableSchema || tableSchema.isInternal) {
+    throw new AppError('NOT_FOUND');
+  }
+
+  const createDecision = await ctx.accessGate.authorizeTableAction(
+    ctx.actor,
+    'system_api_tokens',
+    'create',
+    trx,
+  );
+  if (!createDecision.allowed) {
+    throw new AppError('NOT_FOUND');
+  }
+
+  if (!isPlainObject(rawBody)) {
+    throw new AppError('BAD_REQUEST', 'Request body must be a JSON object');
+  }
+
+  for (const key of Object.keys(rawBody)) {
+    if (!ALLOWED_MINT_API_TOKEN_KEYS.has(key)) {
+      throw new AppError(
+        'BAD_REQUEST',
+        `Unknown field "${key}" in API token mint request`,
+      );
+    }
+  }
+
+  if (typeof rawBody.name !== 'string' || rawBody.name.trim().length === 0) {
+    throw new AppError('BAD_REQUEST', 'name is required and must be a non-empty string');
+  }
+  const trimmedName = rawBody.name.trim();
+  if (
+    trimmedName.length > MAX_API_TOKEN_NAME_LENGTH ||
+    containsControlCharacter(trimmedName)
+  ) {
+    throw new AppError(
+      'VALIDATION_ERROR',
+      `name must be a valid label up to ${MAX_API_TOKEN_NAME_LENGTH} characters without control characters`,
+      { table: 'system_api_tokens', field: 'name' },
+    );
+  }
+
+  const hasExpiresAt = rawBody.expires_at !== undefined;
+  const hasExpiresInSeconds = rawBody.expires_in_seconds !== undefined;
+  if (hasExpiresAt && hasExpiresInSeconds) {
+    throw new AppError(
+      'BAD_REQUEST',
+      'Cannot specify both "expires_at" and "expires_in_seconds"',
+    );
+  }
+
+  const hasExplicitExpiration = hasExpiresAt || hasExpiresInSeconds;
+  let resolvedExpiresAt: string | null = null;
+
+  if (hasExpiresAt) {
+    if (rawBody.expires_at === null) {
+      resolvedExpiresAt = null;
+    } else if (typeof rawBody.expires_at === 'string') {
+      const parsedMs = parseIso8601TimestampMs(rawBody.expires_at);
+      if (parsedMs === null) {
+        throw new AppError(
+          'BAD_REQUEST',
+          'expires_at must be a valid ISO-8601 timestamp or null',
+        );
+      }
+      if (parsedMs <= Date.now()) {
+        throw new AppError('VALIDATION_ERROR', 'expires_at must be in the future', {
+          table: 'system_api_tokens',
+          field: 'expires_at',
+        });
+      }
+      resolvedExpiresAt = new Date(parsedMs).toISOString();
+    } else {
+      throw new AppError(
+        'BAD_REQUEST',
+        'expires_at must be a valid ISO-8601 timestamp or null',
+      );
+    }
+  } else if (hasExpiresInSeconds) {
+    const ttl = rawBody.expires_in_seconds;
+    if (
+      typeof ttl !== 'number' ||
+      !Number.isInteger(ttl) ||
+      ttl <= 0 ||
+      ttl > MAX_API_TOKEN_TTL_SECONDS
+    ) {
+      throw new AppError('BAD_REQUEST', 'expires_in_seconds must be a positive integer');
+    }
+    resolvedExpiresAt = new Date(Date.now() + ttl * 1000).toISOString();
+  }
+
+  const hasExplicitUserId = rawBody.user_id !== undefined;
+  const candidateUserId = hasExplicitUserId ? rawBody.user_id : ctx.actor.userId;
+  if (typeof candidateUserId !== 'string' || candidateUserId.trim().length === 0) {
+    throw new AppError('BAD_REQUEST', 'user_id is required');
+  }
+  const targetUserId = candidateUserId.trim();
+  if (!UUID_PATTERN.test(targetUserId)) {
+    throw new AppError('VALIDATION_ERROR', 'user_id must be a valid UUID', {
+      table: 'system_api_tokens',
+      field: 'user_id',
+    });
+  }
+
+  if (!ctx.actor.isAdmin && (!ctx.actor.userId || targetUserId !== ctx.actor.userId)) {
+    throw new AppError(
+      'FORBIDDEN',
+      'Only administrators can mint API tokens for another user',
+      { table: 'system_api_tokens', field: 'user_id' },
+    );
+  }
+
+  const passedFields: string[] = [];
+  if (!isFieldAllowedInSet(createDecision.allowedFields, 'system_api_tokens', 'name')) {
+    throw new AppError(
+      'VALIDATION_ERROR',
+      'Field "name" is not writable on table "system_api_tokens"',
+      { table: 'system_api_tokens', field: 'name' },
+    );
+  }
+  passedFields.push('name');
+
+  if (hasExplicitUserId) {
+    const userIdWritable = isFieldAllowedInSet(
+      createDecision.allowedFields,
+      'system_api_tokens',
+      'user_id',
+    );
+    if (userIdWritable) {
+      passedFields.push('user_id');
+    } else if (targetUserId !== ctx.actor.userId) {
+      throw new AppError(
+        'VALIDATION_ERROR',
+        'Field "user_id" is not writable on table "system_api_tokens"',
+        { table: 'system_api_tokens', field: 'user_id' },
+      );
+    }
+  }
+
+  if (hasExplicitExpiration) {
+    if (
+      !isFieldAllowedInSet(
+        createDecision.allowedFields,
+        'system_api_tokens',
+        'expires_at',
+      )
+    ) {
+      throw new AppError(
+        'VALIDATION_ERROR',
+        'Field "expires_at" is not writable on table "system_api_tokens"',
+        { table: 'system_api_tokens', field: 'expires_at' },
+      );
+    }
+    passedFields.push('expires_at');
+  }
+
+  const scopedFilters = resolveRuleScopedWriteFilters(
+    'create',
+    passedFields,
+    createDecision,
+    'system_api_tokens',
+    ctx.actor.isAdmin,
+  );
+
+  const userLookup = await sql<{ id: string; status: string }>`
+    SELECT id, status
+    FROM ${sql.id(tableSchema.schemaName, 'system_users')}
+    WHERE id = ${targetUserId}::uuid
+    LIMIT 1
+    FOR KEY SHARE
+  `.execute(trx);
+
+  const targetUser = userLookup.rows[0];
+  if (!targetUser || targetUser.status !== 'active') {
+    throw new AppError('VALIDATION_ERROR', 'Target user does not exist or is suspended', {
+      table: 'system_api_tokens',
+      field: 'user_id',
+    });
+  }
+
+  const tableIdent = sql.id(tableSchema.schemaName, tableSchema.name);
+  const insertResult = await sql<Record<string, unknown>>`
+    INSERT INTO ${tableIdent} (
+      user_id,
+      name,
+      token_prefix,
+      token_hash,
+      expires_at
+    )
+    VALUES (
+      ${targetUserId}::uuid,
+      ${trimmedName},
+      ${generated.tokenPrefix},
+      ${generated.tokenHash},
+      ${resolvedExpiresAt}::timestamptz
+    )
+    RETURNING ctid::text AS ${sql.id(CTID_COLUMN_ALIAS)}, *
+  `.execute(trx);
+
+  const inserted = insertResult.rows[0];
+  if (!inserted) {
+    throw new AppError('INTERNAL_ERROR', 'Insert did not return a system_api_tokens row');
+  }
+
+  const { ctid, cleanedRow } = extractCtidAndCleanRow(inserted);
+
+  if (scopedFilters.checkFilter !== null) {
+    await verifyAfterSaveCheckFilter(
+      trx,
+      tableSchema,
+      ctid,
+      scopedFilters.checkFilter,
+      ctx,
+      maxDepth,
+    );
+  }
+
+  const sanitizedRow = normalizeReturnedRow(
+    cleanedRow,
+    getNonWriteOnlyColumns(tableSchema),
+  );
+
+  return {
+    record: sanitizedRow,
+    event: {
+      table: 'system_api_tokens',
+      action: 'create',
+      record: sanitizedRow,
+      actor: ctx.actor,
+    },
+  };
+}
+
 export async function cleanupDeletedStorageObjects(
   events: readonly WriteLifecycleEvent[],
   storageAdapter?: StorageAdapter,
@@ -955,6 +1243,9 @@ export async function executeFilterDeleteInTransaction(
     : await compilePolicyFilter(parsedAst, tableSchema, ctx, trx, maxDepth);
 
   const wherePredicates: Expression<SqlBool>[] = [sql<SqlBool>`(${clientWhereSql})`];
+  if (tableSchema.name === 'system_users' && !ctx.actor.isAdmin) {
+    wherePredicates.push(sql<SqlBool>`${sql.id('t', 'is_admin')} = false`);
+  }
   if (decision.rowFilter !== null) {
     const deleteRowExpr = await compilePolicyFilter(
       decision.rowFilter,
@@ -1062,6 +1353,9 @@ async function executeDeleteInTransaction(
   const wherePredicates: Expression<SqlBool>[] = [
     sql<SqlBool>`${sql.id('t', pkColumn)} = ${id}`,
   ];
+  if (tableSchema.name === 'system_users' && !ctx.actor.isAdmin) {
+    wherePredicates.push(sql<SqlBool>`${sql.id('t', 'is_admin')} = false`);
+  }
   if (decision.rowFilter !== null) {
     const deleteRowExpr = await compilePolicyFilter(
       decision.rowFilter,
@@ -1400,6 +1694,7 @@ async function validateAndPrepareWriteData(
   action: 'create' | 'update',
   allowEmptyScalarUpdate = false,
   schemaRegistry?: SchemaRegistry,
+  isAdmin = false,
 ): Promise<PreparedWritePayload> {
   if (!isPlainObject(data)) {
     throw new AppError('BAD_REQUEST', 'Write payload must be a JSON object');
@@ -1407,6 +1702,7 @@ async function validateAndPrepareWriteData(
 
   const isSystemUsers = tableSchema.name === 'system_users';
   const isSystemFiles = tableSchema.name === 'system_files';
+  const isSystemApiTokens = tableSchema.name === 'system_api_tokens';
   if (isSystemUsers) {
     const rawPassword = Object.prototype.hasOwnProperty.call(data, 'password')
       ? data.password
@@ -1487,6 +1783,23 @@ async function validateAndPrepareWriteData(
       continue;
     }
 
+    if (isSystemUsers && !isAdmin) {
+      if (key === 'is_admin' && (action === 'update' || rawValue !== false)) {
+        throw new AppError(
+          'FORBIDDEN',
+          'Only administrators can grant or modify "is_admin" on table "system_users"',
+          { table: 'system_users', field: 'is_admin' },
+        );
+      }
+      if (key === 'kind' && (action === 'update' || rawValue !== 'human')) {
+        throw new AppError(
+          'FORBIDDEN',
+          'Only administrators can create "ai" users or modify "kind" on table "system_users"',
+          { table: 'system_users', field: 'kind' },
+        );
+      }
+    }
+
     if (isSystemUsers && key === 'password_hash' && rawValue !== null) {
       if (typeof rawValue !== 'string' || !SCRYPT_PASSWORD_HASH_PATTERN.test(rawValue)) {
         throw new AppError(
@@ -1528,6 +1841,58 @@ async function validateAndPrepareWriteData(
           'metadata on table "system_files" must be a JSON object',
           { table: 'system_files', field: 'metadata' },
         );
+      }
+    }
+
+    if (isSystemApiTokens && action === 'update') {
+      if (IMMUTABLE_SYSTEM_API_TOKEN_COLUMNS.has(key)) {
+        throw new AppError(
+          'VALIDATION_ERROR',
+          `Column "${key}" on table "system_api_tokens" is immutable and cannot be modified`,
+          { table: 'system_api_tokens', field: key },
+        );
+      }
+      if (key === 'name') {
+        if (
+          typeof rawValue !== 'string' ||
+          rawValue.trim().length === 0 ||
+          rawValue.trim().length > MAX_API_TOKEN_NAME_LENGTH ||
+          containsControlCharacter(rawValue.trim())
+        ) {
+          throw new AppError(
+            'VALIDATION_ERROR',
+            `name on table "system_api_tokens" must be a non-empty string up to ${MAX_API_TOKEN_NAME_LENGTH} characters without control characters`,
+            { table: 'system_api_tokens', field: 'name' },
+          );
+        }
+        setSafeProperty(preparedData, 'name', rawValue.trim());
+        permissionKeys.push('name');
+        continue;
+      }
+      if (key === 'expires_at') {
+        if (rawValue === null) {
+          setSafeProperty(preparedData, 'expires_at', null);
+          permissionKeys.push('expires_at');
+          continue;
+        }
+        if (typeof rawValue !== 'string') {
+          throw new AppError(
+            'VALIDATION_ERROR',
+            'expires_at on table "system_api_tokens" must be a valid ISO-8601 timestamp or null',
+            { table: 'system_api_tokens', field: 'expires_at' },
+          );
+        }
+        const parsedMs = parseIso8601TimestampMs(rawValue);
+        if (parsedMs === null) {
+          throw new AppError(
+            'VALIDATION_ERROR',
+            'expires_at on table "system_api_tokens" must be a valid ISO-8601 timestamp or null',
+            { table: 'system_api_tokens', field: 'expires_at' },
+          );
+        }
+        setSafeProperty(preparedData, 'expires_at', new Date(parsedMs).toISOString());
+        permissionKeys.push('expires_at');
+        continue;
       }
     }
 
@@ -2223,6 +2588,9 @@ async function lockAndAuthorizeUpdateTargetRow(
     const lockPredicates: Expression<SqlBool>[] = [
       sql<SqlBool>`${sql.id('t', pkColumn)} = ${id}`,
     ];
+    if (tableSchema.name === 'system_users') {
+      lockPredicates.push(sql<SqlBool>`${sql.id('t', 'is_admin')} = false`);
+    }
     if (preUpdateFilters.rowFilter !== null) {
       const combinedRowExpr = await compilePolicyFilter(
         preUpdateFilters.rowFilter,
@@ -2305,6 +2673,9 @@ async function lockAndAuthorizeUpdateTargetRow(
   const wherePredicates: Expression<SqlBool>[] = [
     sql<SqlBool>`${sql.id('t', pkColumn)} = ${id}`,
   ];
+  if (tableSchema.name === 'system_users' && !ctx.actor.isAdmin) {
+    wherePredicates.push(sql<SqlBool>`${sql.id('t', 'is_admin')} = false`);
+  }
   if (decision.rowFilter !== null) {
     const rowExpr = await compilePolicyFilter(
       decision.rowFilter,
@@ -3235,6 +3606,7 @@ async function executeManyToManyNestedStep(
       'create',
       false,
       ctx.schemaRegistry,
+      ctx.actor.isAdmin,
     );
     const scopedJunctionFilters = resolveRuleScopedWriteFilters(
       'create',

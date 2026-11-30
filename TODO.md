@@ -17,24 +17,9 @@
 
 # Future Milestones
 
-### AI / MCP Server
-
-> goal: Let AI agents interact with the backend safely as `"ai"` users governed by the exact same roles and policies.
-
-- MCP server
-- Create an "AI User"
-- Assign it roles & permissions
-- Get access token for your AI
-- AI can do MCP stuff scoped as a User
-- no speculative features. just make all that happen.
-- [ ] Write AI tool selection & destructive-action safeguard spec
-- [ ] Build dedicated MCP server (`/system/mcp` and standalone package) authenticating with an AI user token
-      Definition of Done: An MCP client can inspect schema and read/write permitted tables strictly within its AI user's policies.
-      (NOTE: if this is straightforard, cool! if we are missing anything for this to be a1st class feature, then let me know.)
-
 ### Websockets / Realtime Subscriptions
 
-> goal: Push live row changes to subscribed clients filtered by each user's read policies.
+> goal: Push live row changes to subscribed clients filtered by each user's read/access policies.
 
 - [ ] Write realtime change-detection and per-user filtering spec
 - [ ] Stream policy-filtered live updates over WebSockets / SSE
@@ -64,15 +49,16 @@
   - [ ] Users
   - [ ] Settings
   - [ ] etc.
-- [ ] Build data grid, visual schema viewer/editor, content editing views, and policy assignment screens
+- [ ] data ERD grid
+- [ ] visual schema viewer/editor & content browsing + editing views
+- [ ] policy assignment screens
 - [ ] Build public docs site rendering our Diataxis `docs/` Markdown + interactive OpenAPI reference
       Definition of Done: Admins can browse/edit data in a grid, manage tables/fields/relationships visually, manage users/roles/policies in the browser, and browse the hosted docs site.
 
 ### Extended Access & Enterprise Auth
 
-> goal: Add revocable API tokens, social/magic-link sign-in, enterprise SSO, and expiring policy grants.
+> goal: Add social/magic-link sign-in, enterprise SSO, and expiring policy grants.
 
-- [ ] Add revocable long-lived access tokens per user (human or AI)
 - [ ] Add magic links, Google, and GitHub sign-in providers
 - [ ] Add Clerk and enterprise SSO token verification
 - [ ] Add expiring policy grants, approval flows, and optional policy lookup caching
@@ -81,6 +67,13 @@
 ---
 
 ## Backlog
+
+### Painless Payments
+
+> goal: (Near) One-click payment integration: supports Stripe & others.
+
+- [ ] tbd
+      Done When: We have sensible defaults for payments, Stripe as the default payment platform, and a clear & easy way to support other platforms.
 
 ### Advanced Database Capabilities
 
@@ -101,12 +94,14 @@ NOTE: Sounds interesting, but this was a speculative AI-added feature. DO NOT bu
 
 ### Platform Extensions
 
-NOTE: this was written by AI. I'm not sure what it all means. "Platform extensions" was supposed to be an effor to review th code base to make sure it was architected so we could easily add new services, system tables, UIs, etc.
+NOTE: this was written by AI. I'm not sure what it all means. "Platform extensions" was supposed to be an effort to review th code base to make sure it was architected so we could easily add new services, system tables, UIs, etc.
 
 > goal: Store UI/validation metadata, export config to git, migrate system tables across upgrades, and add rate limiting and caching.
 
+- [ ] Redis/Valkey for caching performance improvements
 - [ ] Store column display and validation settings in `system_fields`
 - [ ] Export and import `system_` configuration as version-controlled files
+- [ ] Ability to add columns to system tables.
 - [ ] Add safe `system_` table upgrade migrations, per-user/IP rate limiting, and optional Valkey caching
       Definition of Done: Operators can version-control config, upgrade safely across releases, and rate-limit public traffic.
 

@@ -10,6 +10,7 @@ import { createAuthMiddleware, type AuthResolver } from './auth/request-actor.js
 import { loadServerConfig, type ServerConfig } from './config/server-config.js';
 import { createDatabaseClient, type DatabaseClient } from './db/index.js';
 import { createMailer, type Mailer } from './email/index.js';
+import { createMcpServer, type McpServer } from './mcp/index.js';
 import { errorHandler, notFoundHandler } from './middleware/error-handler.js';
 import {
   createRequestLogger,
@@ -134,6 +135,19 @@ export async function createBaasServer(
     return nextRefresh;
   };
 
+  const mcpServer: McpServer | undefined = config.enableSystemTables
+    ? createMcpServer({
+        dbClient,
+        accessGate,
+        config,
+        getSchemaRegistry: () => currentSchema,
+        refreshSchema,
+        storageAdapter,
+        plugins,
+        polymorphicRelations: runtimePolymorphicRelations,
+      })
+    : undefined;
+
   const app = express();
   app.disable('x-powered-by');
 
@@ -170,6 +184,7 @@ export async function createBaasServer(
       config,
       authService,
       fileService,
+      mcpServer,
       storageAdapter,
       getSchemaRegistry: () => currentSchema,
       getOpenApiDocument: (actor) =>
@@ -215,6 +230,7 @@ export async function createBaasServer(
     mailer,
     storageAdapter,
     authService,
+    mcpServer,
     accessGate,
     getSchemaRegistry: () => currentSchema,
     getOpenApiDocument: () => currentOpenApi,
@@ -289,6 +305,7 @@ export interface BaasServerInstance {
   mailer: Mailer;
   storageAdapter: StorageAdapter;
   authService?: AuthService;
+  mcpServer?: McpServer;
   accessGate: AccessGate;
   getSchemaRegistry: () => SchemaRegistry;
   getOpenApiDocument: () => Record<string, unknown>;

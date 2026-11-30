@@ -131,3 +131,14 @@
 - [x] Confirm feature behavior & `system_files` schema and write guide (`docs/file-storage.md`)
 - [x] Build S3 / local-disk storage adapter and `system_files` metadata & upload/download endpoints
       Definition of Done: Authenticated users can upload and fetch files governed by `system_files` policies against S3 or local disk.
+
+### AI / MCP Server (Completed 2026-11-30)
+
+> goal: Let AI agents interact with the backend safely as `"ai"` users governed by the exact same roles and policies.
+
+- [x] Document AI user workflow, MCP tool scoping, and destructive-action safeguards (`docs/ai-mcp.md`)
+- [x] Add revocable long-lived API tokens (`system_api_tokens` + `POST /system/api-tokens`) for AI and human users
+- [x] Build built-in MCP server at `POST /system/mcp` enforcing `"ai"` user auth, role/policy tool scoping, and `confirmDelete` safeguards
+- [x] Build standalone stdio MCP package (`packages/mcp`) for local MCP clients (Cursor, Claude Desktop)
+- [x] Verify end-to-end on real Postgres: create `"ai"` user, assign roles & policies, mint token, and run scoped MCP calls
+      Definition of Done: An MCP client can inspect schema and read/write permitted tables strictly within its AI user's policies, and revoking the token or suspending the AI user cuts off access right away.

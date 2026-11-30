@@ -18,3 +18,4 @@ export * from './openapi/index.js';
 export * from './storage/index.js';
 export * from './system-access/index.js';
 export * from './email/index.js';
+export * from './mcp/index.js';

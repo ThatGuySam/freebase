@@ -293,14 +293,47 @@ function createSampleSchemaRegistry(): SchemaRegistry {
     relations: new Map(),
   };
 
+  const tokenNameCol: ColumnSchema = {
+    name: 'name',
+    dataType: 'text',
+    udtName: 'text',
+    jsonType: 'string',
+    isNullable: false,
+    hasDefault: false,
+    isPrimaryKey: false,
+    isEnum: false,
+    isLargeInteger: false,
+  };
+
+  const systemApiTokensTable: TableSchema = {
+    name: 'system_api_tokens',
+    schemaName: 'public',
+    routePath: '/system/api_tokens',
+    routeSlug: 'api_tokens',
+    isSystem: true,
+    isView: false,
+    isInternal: false,
+    primaryKey: ['id'],
+    columns: new Map([
+      ['id', fileIdCol],
+      ['name', tokenNameCol],
+    ]),
+    foreignKeys: [],
+    relations: new Map(),
+  };
+
   return {
     schemaName: 'public',
     tables: new Map([
       ['example_records', sampleTable],
       ['system_files', systemFilesTable],
+      ['system_api_tokens', systemApiTokensTable],
     ]),
     userRouteMap: new Map([['example_records', sampleTable]]),
-    systemRouteMap: new Map([['files', systemFilesTable]]),
+    systemRouteMap: new Map([
+      ['files', systemFilesTable],
+      ['api_tokens', systemApiTokensTable],
+    ]),
     warnings: [],
     refreshedAt: '2026-01-01T00:00:00.000Z',
   };
@@ -500,7 +533,7 @@ export function buildReferenceMarkdown(): string {
     '| User table (single-column PK) | `PATCH` | `/:table/:id` | Partially update a record (and optional nested relations) in a single transaction. |',
     '| User table (single-column PK) | `DELETE` | `/:table/:id` | Delete a single record by primary key and return the permitted deleted projection. |',
     '| PostgreSQL view | `GET` | `/:view`, `/:view/:id` | Read-only collection and single-row queries (`POST`, `PATCH`, and `DELETE` return `403 READ_ONLY_VIEW`). |',
-    '| Exposed system table | `GET`, `POST`, `PATCH`, `DELETE` | `/system/:slug`, `/system/:slug/:id` | Same CRUD contract for exposed `system_*` tables (such as `/system/users`, `/system/roles`, `/system/policies`, `/system/user_roles`, `/system/files`) when `ENABLE_SYSTEM_TABLES=true` (`system_files` creates go through `POST /system/files/upload`). Internal tables (`system_sessions`, `system_jobs`, `system_password_resets`, `system_relations`) are never exposed. |',
+    '| Exposed system table | `GET`, `POST`, `PATCH`, `DELETE` | `/system/:slug`, `/system/:slug/:id` | Same CRUD contract for exposed `system_*` tables (such as `/system/users`, `/system/roles`, `/system/policies`, `/system/user_roles`, `/system/files`, `/system/api_tokens`) when `ENABLE_SYSTEM_TABLES=true` (`system_files` creates go through `POST /system/files/upload`; `system_api_tokens` creates go through `POST /system/api-tokens`). Internal tables (`system_sessions`, `system_jobs`, `system_password_resets`, `system_relations`) are never exposed. |',
     '',
     '### Collection Query Parameters (`GET /:table` & `GET /system/:slug`)',
     '',
