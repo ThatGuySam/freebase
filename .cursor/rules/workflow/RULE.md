@@ -18,9 +18,8 @@ alwaysApply: true
 [ ] Implement increment 2: [describe]
 [ ] PAUSE - Test increment 2 with user
 [ ] Update TODO.md (mark complete, add new tasks)
-[ ] Update docs/CHANGELOG.md (add completed work)
-[ ] Update specs, remove cruft
-[ ] Commit changes
+[ ] Update docs, remove cruft
+[ ] Commit changes (`.githooks/post-commit` updates `docs/CHANGELOG.md` automatically)
 ```
 
 ## TodoWrite Rules
@@ -53,9 +52,8 @@ alwaysApply: true
 
 **5. Document & Commit:**
 - Update `TODO.md` (mark completed, add new tasks)
-- Update `docs/CHANGELOG.md` (add completed work with date)
-- Update specs, remove cruft
-- Commit with clear message
+- Update docs, remove cruft
+- Commit with a clear, plain-English message (`docs/CHANGELOG.md` updates automatically from the commit message via `.githooks/post-commit`)
 
 **6. Verify CI (after every push):**
 - Run `gh run list --branch <branch> --limit 3` to check workflow status
