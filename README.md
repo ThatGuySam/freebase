@@ -144,6 +144,7 @@ docker run --rm -p 3000:3000 \
 - **Check what's next to ship:** [`TODO.md`](TODO.md) — public release checklist and upcoming milestones
 - **Understand the architecture & tradeoffs:** [`docs/specs/design-decisions.md`](docs/specs/design-decisions.md)
 - **Look up API query, filter, and batch rules:** [`docs/specs/rest-api-and-foundation.md`](docs/specs/rest-api-and-foundation.md)
+- **Look up polymorphic links and nested writes:** [`docs/specs/polymorphic-and-nested-writes.md`](docs/specs/polymorphic-and-nested-writes.md)
 - **Look up table, field, and relationship management:** [`docs/specs/schema-management.md`](docs/specs/schema-management.md)
 - **Look up auth, policies, and deploy rules:** [`docs/specs/access-and-platform.md`](docs/specs/access-and-platform.md)
 

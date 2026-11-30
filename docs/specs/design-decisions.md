@@ -66,19 +66,19 @@ Realtime, workflows, and file storage plug into the same server later via post-w
 
 ## Current Implementation (✅ Built — V1)
 
-Full wire details live in [`rest-api-and-foundation.md`](rest-api-and-foundation.md), [`schema-management.md`](schema-management.md), and [`access-and-platform.md`](access-and-platform.md).
+Full wire details live in [`rest-api-and-foundation.md`](rest-api-and-foundation.md), [`polymorphic-and-nested-writes.md`](polymorphic-and-nested-writes.md), [`schema-management.md`](schema-management.md), and [`access-and-platform.md`](access-and-platform.md).
 
 ### Foundation & Database
 
 - **Live schema discovery:** Tables, views, columns, keys, and enums read at boot; warns on foreign keys missing an index.
 - **Connection pool:** Configurable pool size, SSL + custom CA cert, boot retries, per-request timeouts, clean shutdown.
 - **Errors & logs:** Secret-free request logs; clean database error mapping (`409` duplicate, `422` invalid data, `504` timeout).
-- **Tested on real Postgres:** 144 unit and integration tests against Postgres 14 and 16+.
+- **Tested on real Postgres:** 158 unit and integration tests against Postgres 14 and 16+.
 
 ### Instant REST API
 
-- **CRUD:** Every table gets list, read, create, update, and delete by ID or filter (including two-key join tables); views stay read-only; unknown fields rejected (`400`); writes return the saved row.
-- **Relations:** Parent, child, and join-table links fetched in one SQL query with per-link sort, filter, and limit.
+- **CRUD & nested writes:** Every table gets list, read, create, update, and delete by ID or filter (including two-key join tables), plus nested parent, child, and join-table writes in one transaction with exact nested error paths; views stay read-only; unknown fields rejected (`400`).
+- **Relations:** Parent, child, join-table, and polymorphic (many-to-any) links fetched in one SQL query with per-link sort, filter, limit, per-table permissions, and malformed-ID guards.
 - **Filtering & sorting:** Full-word camelCase operators, nested filters across links, field picking, and multi-column sorting.
 - **Paging & summaries:** Offset paging, signed bookmarks for deep pages, optional total counts, and grouped math summaries.
 - **Limits:** Configurable caps on page size, nesting depth, fields per call, filter depth, and list size.
@@ -104,6 +104,6 @@ Public V1 launch checklist and upcoming milestones live in [`TODO.md`](../../TOD
 
 After V1 ships:
 
-- **API & data:** Many-to-any links; nested writes compiled to batches; materialized views, partitions, scheduled refresh, read replicas, extra schemas.
+- **API & data:** Materialized views, partitions, scheduled refresh, read replicas, extra schemas.
 - **Access & ops:** Long-lived API tokens; magic links, Google, GitHub, Clerk, SSO; expiring grants & approvals; column display/validation settings; git config export; platform table upgrade migrations; rate limiting; optional Valkey cache.
 - **Built on top:** AI / MCP server running under normal user policies; spreadsheet Admin UI + visual schema editor; policy-filtered Realtime (WebSockets/SSE); Postgres-backed Workflows (no Redis); S3 / local File Storage.

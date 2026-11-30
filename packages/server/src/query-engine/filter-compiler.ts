@@ -19,7 +19,11 @@ import type {
   FilterSqlCompiler,
 } from '../access/filter-compiler-contract.js';
 import { AppError } from '../errors/app-error.js';
-import type { ColumnSchema, TableSchema } from '../schema/schema-types.js';
+import type {
+  ColumnSchema,
+  ManyToAnyRelation,
+  TableSchema,
+} from '../schema/schema-types.js';
 
 export interface ExtendedCompileFilterContext extends CompileFilterContext {
   /**
@@ -35,6 +39,17 @@ export interface ExtendedCompileFilterContext extends CompileFilterContext {
    * Optional timestamp used when resolving `$NOW`.
    */
   now?: Date;
+  /**
+   * Set when compiling the immediate inner filter of a `many-to-any` relation
+   * against one specific target table so `_table` pseudo-field comparisons work.
+   */
+  polymorphicTargetTableName?: string;
+  /**
+   * When true, fields/relations that belong to sibling target tables in a
+   * `many-to-any` relation evaluate to `false` on targets that lack them
+   * (after cross-target validation has already verified at least one readable target exposes them).
+   */
+  lenientPolymorphicFieldCheck?: boolean;
 }
 
 interface InternalCompileState {
@@ -44,6 +59,115 @@ interface InternalCompileState {
 }
 
 const DEFAULT_MAX_FILTER_DEPTH = 5;
+
+const UUID_SQL_REGEX = '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$';
+const INT2_SQL_REGEX = '^-?[0-9]{1,5}$';
+const INT4_SQL_REGEX = '^-?[0-9]{1,10}$';
+const INT8_SQL_REGEX = '^-?[0-9]{1,19}$';
+const NUMERIC_SQL_REGEX = '^-?[0-9]{1,200}(\\.[0-9]{1,200})?$';
+const INT8_MIN_STR = '-9223372036854775808';
+const INT8_MAX_STR = '9223372036854775807';
+
+const POLYMORPHIC_TABLE_PSEUDO_COLUMN: ColumnSchema = {
+  name: '_table',
+  dataType: 'text',
+  udtName: 'text',
+  jsonType: 'string',
+  isNullable: false,
+  hasDefault: false,
+  isPrimaryKey: false,
+  isEnum: false,
+  isLargeInteger: false,
+};
+
+/**
+ * Builds a crash-proof, index-friendly join predicate matching `(sourceAlias.typeColumn, sourceAlias.keyColumn)`
+ * against `(targetTable, targetAlias.<pk>)`.
+ *
+ * Uses sequential `CASE WHEN` branches so PostgreSQL NEVER evaluates `::uuid`, `::bigint`, `::integer`,
+ * `::smallint`, or `::numeric` on rows belonging to other target tables or on malformed/out-of-range IDs
+ * (preventing `22P02` and `22003`), while keeping `= targetAlias.<pk>` on the outside so PostgreSQL
+ * uses primary-key B-tree index scans.
+ */
+export function buildSafePolymorphicJoinCondition(
+  sourceAlias: string,
+  typeColumn: string,
+  keyColumn: string,
+  targetTable: TableSchema,
+  targetAlias: string,
+  typeExprOverride?: Expression<unknown>,
+  keyExprOverride?: Expression<unknown>,
+): Expression<SqlBool> {
+  const pkName = targetTable.primaryKey[0];
+  const pkCol = pkName ? targetTable.columns.get(pkName) : undefined;
+  if (targetTable.primaryKey.length !== 1 || !pkName || !pkCol) {
+    return toSafeExpression(sql<SqlBool>`false`);
+  }
+
+  const typeRef = typeExprOverride ?? sql.id(sourceAlias, typeColumn);
+  const keyRef = keyExprOverride ?? sql.id(sourceAlias, keyColumn);
+  const targetPkRef = sql.id(targetAlias, pkName);
+
+  if (pkCol.isEnum) {
+    if (!pkCol.enumValues || pkCol.enumValues.length === 0) {
+      return toSafeExpression(sql<SqlBool>`false`);
+    }
+    return toSafeExpression(
+      sql<SqlBool>`${typeRef} = ${targetTable.name} AND ${keyRef} IS NOT NULL AND ${keyRef} IN (${sql.join(
+        pkCol.enumValues.map((v) => sql`${v}`),
+        sql`, `,
+      )}) AND (${targetPkRef})::text = ${keyRef}`,
+    );
+  }
+
+  const udt = pkCol.udtName.toLowerCase();
+  const dataType = pkCol.dataType.toLowerCase();
+
+  if (udt === 'uuid' || dataType === 'uuid') {
+    return toSafeExpression(
+      sql<SqlBool>`${typeRef} = ${targetTable.name} AND ${keyRef} IS NOT NULL AND (CASE WHEN ${typeRef} IS DISTINCT FROM ${targetTable.name} OR ${keyRef} IS NULL THEN NULL WHEN ${keyRef} !~* ${UUID_SQL_REGEX} THEN NULL ELSE (${keyRef})::uuid END) = ${targetPkRef}`,
+    );
+  }
+
+  if (udt === 'int2' || dataType === 'smallint') {
+    return toSafeExpression(
+      sql<SqlBool>`${typeRef} = ${targetTable.name} AND ${keyRef} IS NOT NULL AND (CASE WHEN ${typeRef} IS DISTINCT FROM ${targetTable.name} OR ${keyRef} IS NULL THEN NULL WHEN ${keyRef} !~ ${INT2_SQL_REGEX} THEN NULL WHEN (${keyRef})::integer < -32768 OR (${keyRef})::integer > 32767 THEN NULL ELSE (${keyRef})::smallint END) = ${targetPkRef}`,
+    );
+  }
+
+  if (udt === 'int4' || dataType === 'integer') {
+    return toSafeExpression(
+      sql<SqlBool>`${typeRef} = ${targetTable.name} AND ${keyRef} IS NOT NULL AND (CASE WHEN ${typeRef} IS DISTINCT FROM ${targetTable.name} OR ${keyRef} IS NULL THEN NULL WHEN ${keyRef} !~ ${INT4_SQL_REGEX} THEN NULL WHEN (${keyRef})::bigint < -2147483648 OR (${keyRef})::bigint > 2147483647 THEN NULL ELSE (${keyRef})::integer END) = ${targetPkRef}`,
+    );
+  }
+
+  if (udt === 'int8' || dataType === 'bigint') {
+    return toSafeExpression(
+      sql<SqlBool>`${typeRef} = ${targetTable.name} AND ${keyRef} IS NOT NULL AND (CASE WHEN ${typeRef} IS DISTINCT FROM ${targetTable.name} OR ${keyRef} IS NULL THEN NULL WHEN ${keyRef} !~ ${INT8_SQL_REGEX} THEN NULL WHEN (${keyRef})::numeric < (${INT8_MIN_STR})::numeric OR (${keyRef})::numeric > (${INT8_MAX_STR})::numeric THEN NULL ELSE (${keyRef})::bigint END) = ${targetPkRef}`,
+    );
+  }
+
+  if (
+    udt === 'numeric' ||
+    udt === 'decimal' ||
+    dataType === 'numeric' ||
+    dataType === 'decimal'
+  ) {
+    return toSafeExpression(
+      sql<SqlBool>`${typeRef} = ${targetTable.name} AND ${keyRef} IS NOT NULL AND (CASE WHEN ${typeRef} IS DISTINCT FROM ${targetTable.name} OR ${keyRef} IS NULL THEN NULL WHEN ${keyRef} !~ ${NUMERIC_SQL_REGEX} THEN NULL ELSE (${keyRef})::numeric END) = ${targetPkRef}`,
+    );
+  }
+
+  if (udt === 'text' || udt === 'varchar' || udt === 'bpchar') {
+    return toSafeExpression(
+      sql<SqlBool>`${typeRef} = ${targetTable.name} AND ${keyRef} IS NOT NULL AND ${targetPkRef} = ${keyRef}`,
+    );
+  }
+
+  return toSafeExpression(
+    sql<SqlBool>`${typeRef} = ${targetTable.name} AND ${keyRef} IS NOT NULL AND (${targetPkRef})::text = ${keyRef}`,
+  );
+}
 
 class SafeSqlExpression<T> implements Expression<T> {
   readonly #node: OperationNode;
@@ -269,9 +393,27 @@ async function compileComparisonNode(
   context: ExtendedCompileFilterContext,
   state: InternalCompileState,
 ): Promise<Expression<SqlBool>> {
+  if (node.field === '_table' && context.polymorphicTargetTableName !== undefined) {
+    const resolvedTableVal = resolveFilterValue(node.value, {
+      currentUserId: context.actor.userId,
+      now: state.now,
+    });
+    assertValidPolymorphicTableFilterOperand(node.operator, resolvedTableVal, table.name);
+    return toSafeExpression(
+      buildComparisonSql(
+        sql`${context.polymorphicTargetTableName}::text`,
+        POLYMORPHIC_TABLE_PSEUDO_COLUMN,
+        node.operator,
+        resolvedTableVal,
+        table.name,
+        false,
+      ),
+    );
+  }
+
   const column = table.columns.get(node.field);
   if (!column) {
-    if (context.enforceFieldVisibility) {
+    if (context.enforceFieldVisibility && !context.lenientPolymorphicFieldCheck) {
       throw new AppError(
         'UNKNOWN_FIELD',
         `Unknown field "${node.field}" on table "${table.name}"`,
@@ -282,7 +424,7 @@ async function compileComparisonNode(
   }
 
   if (isWriteOnlyColumn(table.name, column.name)) {
-    if (context.enforceFieldVisibility) {
+    if (context.enforceFieldVisibility && !context.lenientPolymorphicFieldCheck) {
       throw new AppError(
         'UNKNOWN_FIELD',
         `Unknown field "${node.field}" on table "${table.name}"`,
@@ -299,6 +441,9 @@ async function compileComparisonNode(
       !decision.allowed ||
       (decision.allowedFields !== '*' && !decision.allowedFields.has(column.name))
     ) {
+      if (context.lenientPolymorphicFieldCheck) {
+        return toSafeExpression(sql<SqlBool>`false`);
+      }
       throw new AppError(
         'UNKNOWN_FIELD',
         `Unknown field "${node.field}" on table "${table.name}"`,
@@ -568,7 +713,7 @@ async function compileRelationNode(
 
   const relation = table.relations.get(node.relation);
   if (!relation) {
-    if (context.enforceFieldVisibility) {
+    if (context.enforceFieldVisibility && !context.lenientPolymorphicFieldCheck) {
       throw new AppError(
         'UNKNOWN_FIELD',
         `Unknown field "${node.relation}" on table "${table.name}"`,
@@ -578,9 +723,21 @@ async function compileRelationNode(
     return toSafeExpression(sql<SqlBool>`false`);
   }
 
+  if (relation.kind === 'many-to-any') {
+    return compileManyToAnyRelationNode(
+      node,
+      relation,
+      table,
+      nextDepth,
+      maxDepth,
+      context,
+      state,
+    );
+  }
+
   const targetTable = context.schemaRegistry.tables.get(relation.targetTable);
   if (!targetTable) {
-    if (context.enforceFieldVisibility) {
+    if (context.enforceFieldVisibility && !context.lenientPolymorphicFieldCheck) {
       throw new AppError(
         'UNKNOWN_FIELD',
         `Unknown field "${node.relation}" on table "${table.name}"`,
@@ -592,7 +749,7 @@ async function compileRelationNode(
 
   const targetDecision = await getCachedReadDecision(context, targetTable.name, state);
   if (!targetDecision.allowed) {
-    if (context.enforceFieldVisibility) {
+    if (context.enforceFieldVisibility && !context.lenientPolymorphicFieldCheck) {
       throw new AppError(
         'UNKNOWN_FIELD',
         `Unknown field "${node.relation}" on table "${table.name}"`,
@@ -607,7 +764,7 @@ async function compileRelationNode(
   if (relation.kind === 'many-to-many') {
     junctionTable = context.schemaRegistry.tables.get(relation.junctionTable);
     if (!junctionTable) {
-      if (context.enforceFieldVisibility) {
+      if (context.enforceFieldVisibility && !context.lenientPolymorphicFieldCheck) {
         throw new AppError(
           'UNKNOWN_FIELD',
           `Unknown field "${node.relation}" on table "${table.name}"`,
@@ -619,7 +776,7 @@ async function compileRelationNode(
 
     junctionDecision = await getCachedReadDecision(context, junctionTable.name, state);
     if (!junctionDecision.allowed) {
-      if (context.enforceFieldVisibility) {
+      if (context.enforceFieldVisibility && !context.lenientPolymorphicFieldCheck) {
         throw new AppError(
           'UNKNOWN_FIELD',
           `Unknown field "${node.relation}" on table "${table.name}"`,
@@ -643,6 +800,7 @@ async function compileRelationNode(
       alias: subAlias,
       depth: nextDepth,
       maxDepth,
+      polymorphicTargetTableName: undefined,
     },
     state,
   );
@@ -660,6 +818,8 @@ async function compileRelationNode(
         depth: nextDepth,
         maxDepth,
         enforceFieldVisibility: false,
+        polymorphicTargetTableName: undefined,
+        lenientPolymorphicFieldCheck: false,
       },
       state,
     );
@@ -713,6 +873,365 @@ async function compileRelationNode(
       sql` AND `,
     )})`,
   );
+}
+
+interface PermittedPolymorphicTarget {
+  table: TableSchema;
+  decision: AccessDecision;
+}
+
+function canReadPolymorphicSourceColumns(
+  sourceTable: TableSchema,
+  sourceDecision: AccessDecision,
+  relation: ManyToAnyRelation,
+): boolean {
+  if (!sourceDecision.allowed) {
+    return false;
+  }
+  if (
+    isWriteOnlyColumn(sourceTable.name, relation.typeColumn) ||
+    isWriteOnlyColumn(sourceTable.name, relation.keyColumn)
+  ) {
+    return false;
+  }
+  return (
+    sourceDecision.allowedFields === '*' ||
+    (sourceDecision.allowedFields.has(relation.typeColumn) &&
+      sourceDecision.allowedFields.has(relation.keyColumn))
+  );
+}
+
+async function compileManyToAnyRelationNode(
+  node: RelationFilterNode,
+  relation: ManyToAnyRelation,
+  sourceTable: TableSchema,
+  nextDepth: number,
+  maxDepth: number,
+  context: ExtendedCompileFilterContext,
+  state: InternalCompileState,
+): Promise<Expression<SqlBool>> {
+  let typeExprOverride: Expression<unknown> | undefined;
+  let keyExprOverride: Expression<unknown> | undefined;
+
+  if (context.enforceFieldVisibility) {
+    const sourceDecision = await getCachedReadDecision(context, sourceTable.name, state);
+    if (!canReadPolymorphicSourceColumns(sourceTable, sourceDecision, relation)) {
+      if (!context.lenientPolymorphicFieldCheck) {
+        throw new AppError(
+          'UNKNOWN_FIELD',
+          `Unknown field "${node.relation}" on table "${sourceTable.name}"`,
+          { table: sourceTable.name, field: node.relation },
+        );
+      }
+      return toSafeExpression(sql<SqlBool>`false`);
+    }
+
+    if (
+      columnRequiresRuleMasking(
+        relation.typeColumn,
+        sourceDecision,
+        context.actor.isAdmin,
+      )
+    ) {
+      typeExprOverride = await buildInternalRuleMaskedColumnSql(
+        sql.id(context.alias, relation.typeColumn),
+        relation.typeColumn,
+        sourceTable,
+        sourceDecision,
+        context,
+        state,
+      );
+    }
+
+    if (
+      columnRequiresRuleMasking(relation.keyColumn, sourceDecision, context.actor.isAdmin)
+    ) {
+      keyExprOverride = await buildInternalRuleMaskedColumnSql(
+        sql.id(context.alias, relation.keyColumn),
+        relation.keyColumn,
+        sourceTable,
+        sourceDecision,
+        context,
+        state,
+      );
+    }
+  }
+
+  const permittedTargets: PermittedPolymorphicTarget[] = [];
+
+  for (const allowedName of relation.allowedTables) {
+    const targetTable = context.schemaRegistry.tables.get(allowedName);
+    if (!targetTable || targetTable.primaryKey.length !== 1) {
+      continue;
+    }
+    const targetDecision = await getCachedReadDecision(context, targetTable.name, state);
+    if (!targetDecision.allowed) {
+      continue;
+    }
+    permittedTargets.push({ table: targetTable, decision: targetDecision });
+  }
+
+  if (permittedTargets.length === 0) {
+    if (context.enforceFieldVisibility && !context.lenientPolymorphicFieldCheck) {
+      throw new AppError(
+        'UNKNOWN_FIELD',
+        `Unknown field "${node.relation}" on table "${sourceTable.name}"`,
+        { table: sourceTable.name, field: node.relation },
+      );
+    }
+    return toSafeExpression(sql<SqlBool>`false`);
+  }
+
+  if (context.enforceFieldVisibility) {
+    await validatePolymorphicFilterFields(
+      node.filter,
+      permittedTargets,
+      sourceTable.name,
+      node.relation,
+      true,
+      nextDepth,
+      maxDepth,
+      context,
+      state,
+    );
+  }
+
+  const existsBranches: Expression<SqlBool>[] = [];
+
+  for (const { table: targetTable, decision: targetDecision } of permittedTargets) {
+    state.nextSubqueryId += 1;
+    const subId = state.nextSubqueryId;
+    const subAlias = `__fsub_${subId}`;
+
+    const compiledNestedFilter = await compileFilterNode(
+      node.filter,
+      targetTable,
+      {
+        ...context,
+        executor: context.executor,
+        alias: subAlias,
+        depth: nextDepth,
+        maxDepth,
+        polymorphicTargetTableName: targetTable.name,
+        lenientPolymorphicFieldCheck: true,
+      },
+      state,
+    );
+
+    const safeJoinCond = buildSafePolymorphicJoinCondition(
+      context.alias,
+      relation.typeColumn,
+      relation.keyColumn,
+      targetTable,
+      subAlias,
+      typeExprOverride,
+      keyExprOverride,
+    );
+
+    const predicates: Expression<SqlBool>[] = [safeJoinCond, compiledNestedFilter];
+
+    if (targetDecision.rowFilter) {
+      const compiledTargetPolicy = await compileFilterNode(
+        targetDecision.rowFilter,
+        targetTable,
+        {
+          ...context,
+          executor: context.executor,
+          alias: subAlias,
+          depth: nextDepth,
+          maxDepth,
+          enforceFieldVisibility: false,
+          polymorphicTargetTableName: undefined,
+          lenientPolymorphicFieldCheck: false,
+        },
+        state,
+      );
+      predicates.push(compiledTargetPolicy);
+    }
+
+    const targetTableIdent = sql.id(targetTable.schemaName, targetTable.name);
+    existsBranches.push(
+      toSafeExpression(
+        sql<SqlBool>`EXISTS (SELECT 1 FROM ${targetTableIdent} AS ${sql.id(subAlias)} WHERE ${sql.join(
+          predicates,
+          sql` AND `,
+        )})`,
+      ),
+    );
+  }
+
+  if (existsBranches.length === 1 && existsBranches[0]) {
+    return existsBranches[0];
+  }
+
+  return toSafeExpression(sql<SqlBool>`(${sql.join(existsBranches, sql` OR `)})`);
+}
+
+async function validatePolymorphicFilterFields(
+  filter: FilterNode,
+  candidateTargets: readonly PermittedPolymorphicTarget[],
+  sourceTableName: string,
+  relationName: string,
+  allowTablePseudoField: boolean,
+  currentDepth: number,
+  maxDepth: number,
+  context: ExtendedCompileFilterContext,
+  state: InternalCompileState,
+): Promise<void> {
+  if (currentDepth > maxDepth) {
+    throw new AppError(
+      'LIMIT_EXCEEDED',
+      `Filter relation nesting exceeds maximum depth of ${maxDepth}`,
+      { maxDepth },
+    );
+  }
+
+  switch (filter.kind) {
+    case 'logical': {
+      for (const child of filter.children) {
+        await validatePolymorphicFilterFields(
+          child,
+          candidateTargets,
+          sourceTableName,
+          relationName,
+          allowTablePseudoField,
+          currentDepth,
+          maxDepth,
+          context,
+          state,
+        );
+      }
+      return;
+    }
+
+    case 'not': {
+      await validatePolymorphicFilterFields(
+        filter.child,
+        candidateTargets,
+        sourceTableName,
+        relationName,
+        allowTablePseudoField,
+        currentDepth,
+        maxDepth,
+        context,
+        state,
+      );
+      return;
+    }
+
+    case 'comparison': {
+      if (allowTablePseudoField && filter.field === '_table') {
+        return;
+      }
+
+      const matchedAny = candidateTargets.some(({ table, decision }) => {
+        const col = table.columns.get(filter.field);
+        if (!col || isWriteOnlyColumn(table.name, col.name)) {
+          return false;
+        }
+        return decision.allowedFields === '*' || decision.allowedFields.has(col.name);
+      });
+
+      if (!matchedAny) {
+        throw new AppError(
+          'UNKNOWN_FIELD',
+          `Unknown field "${filter.field}" on polymorphic relation "${relationName}"`,
+          { table: sourceTableName, relation: relationName, field: filter.field },
+        );
+      }
+      return;
+    }
+
+    case 'relation': {
+      const nextDepth = currentDepth + 1;
+      if (nextDepth > maxDepth) {
+        throw new AppError(
+          'LIMIT_EXCEEDED',
+          `Filter relation nesting exceeds maximum depth of ${maxDepth}`,
+          { maxDepth },
+        );
+      }
+
+      const nextTargets: PermittedPolymorphicTarget[] = [];
+      let nextAllowTablePseudo = false;
+
+      for (const { table, decision } of candidateTargets) {
+        const subRel = table.relations.get(filter.relation);
+        if (!subRel) {
+          continue;
+        }
+
+        if (subRel.kind === 'many-to-any') {
+          if (!canReadPolymorphicSourceColumns(table, decision, subRel)) {
+            continue;
+          }
+          nextAllowTablePseudo = true;
+          for (const allowedName of subRel.allowedTables) {
+            const subTarget = context.schemaRegistry.tables.get(allowedName);
+            if (!subTarget || subTarget.primaryKey.length !== 1) {
+              continue;
+            }
+            const subDecision = await getCachedReadDecision(
+              context,
+              subTarget.name,
+              state,
+            );
+            if (subDecision.allowed) {
+              nextTargets.push({ table: subTarget, decision: subDecision });
+            }
+          }
+          continue;
+        }
+
+        const subTarget = context.schemaRegistry.tables.get(subRel.targetTable);
+        if (!subTarget) {
+          continue;
+        }
+        const subDecision = await getCachedReadDecision(context, subTarget.name, state);
+        if (!subDecision.allowed) {
+          continue;
+        }
+
+        if (subRel.kind === 'many-to-many') {
+          const juncTable = context.schemaRegistry.tables.get(subRel.junctionTable);
+          if (!juncTable) {
+            continue;
+          }
+          const juncDecision = await getCachedReadDecision(
+            context,
+            juncTable.name,
+            state,
+          );
+          if (!juncDecision.allowed) {
+            continue;
+          }
+        }
+
+        nextTargets.push({ table: subTarget, decision: subDecision });
+      }
+
+      if (nextTargets.length === 0) {
+        throw new AppError(
+          'UNKNOWN_FIELD',
+          `Unknown field "${filter.relation}" on polymorphic relation "${relationName}"`,
+          { table: sourceTableName, relation: relationName, field: filter.relation },
+        );
+      }
+
+      await validatePolymorphicFilterFields(
+        filter.filter,
+        nextTargets,
+        sourceTableName,
+        filter.relation,
+        nextAllowTablePseudo,
+        nextDepth,
+        maxDepth,
+        context,
+        state,
+      );
+      return;
+    }
+  }
 }
 
 function getCachedReadDecision(
@@ -783,6 +1302,62 @@ function assertStringOperand(
       'INVALID_FILTER',
       `Filter operator "${operator}" on "${fieldName}" requires a string value`,
       { table: tableName, field: fieldName, operator },
+    );
+  }
+}
+
+function assertValidPolymorphicTableFilterOperand(
+  operator: ComparisonOperator,
+  value: unknown,
+  tableName: string,
+): void {
+  if (operator === '_isNull' || operator === '_isNotNull') {
+    if (typeof value !== 'boolean') {
+      throw new AppError(
+        'INVALID_FILTER',
+        `Filter operator "${operator}" on "_table" requires a boolean`,
+        { table: tableName, field: '_table', operator },
+      );
+    }
+    return;
+  }
+
+  if (operator === '_in' || operator === '_notIn') {
+    if (!Array.isArray(value)) {
+      throw new AppError(
+        'INVALID_FILTER',
+        `Filter operator "${operator}" on "_table" requires an array`,
+        { table: tableName, field: '_table', operator },
+      );
+    }
+    for (const item of value) {
+      if (item !== null && typeof item !== 'string') {
+        throw new AppError(
+          'INVALID_FILTER',
+          `Filter operator "${operator}" on "_table" requires string values`,
+          { table: tableName, field: '_table', operator },
+        );
+      }
+    }
+    return;
+  }
+
+  if (operator === '_equals' || operator === '_notEquals') {
+    if (value !== null && typeof value !== 'string') {
+      throw new AppError(
+        'INVALID_FILTER',
+        `Filter operator "${operator}" on "_table" requires a string or null value`,
+        { table: tableName, field: '_table', operator },
+      );
+    }
+    return;
+  }
+
+  if (typeof value !== 'string') {
+    throw new AppError(
+      'INVALID_FILTER',
+      `Filter operator "${operator}" on "_table" requires a string value`,
+      { table: tableName, field: '_table', operator },
     );
   }
 }

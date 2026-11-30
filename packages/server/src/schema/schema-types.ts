@@ -27,7 +27,7 @@ export interface ForeignKeyMetadata {
   hasCoveringIndex: boolean;
 }
 
-export type RelationKind = 'many-to-one' | 'one-to-many' | 'many-to-many';
+export type RelationKind = 'many-to-one' | 'one-to-many' | 'many-to-many' | 'many-to-any';
 
 export interface ManyToOneRelation {
   kind: 'many-to-one';
@@ -59,7 +59,25 @@ export interface ManyToManyRelation {
   targetColumn: string;
 }
 
-export type RelationSchema = ManyToOneRelation | OneToManyRelation | ManyToManyRelation;
+export interface ManyToAnyRelation {
+  kind: 'many-to-any';
+  name: string;
+  sourceTable: string;
+  typeColumn: string;
+  keyColumn: string;
+  allowedTables: string[];
+}
+
+export interface PolymorphicRelationConfig {
+  name: string;
+  sourceTable: string;
+  typeColumn?: string;
+  keyColumn?: string;
+  allowedTables: string[];
+}
+
+export type RelationSchema =
+  ManyToOneRelation | OneToManyRelation | ManyToManyRelation | ManyToAnyRelation;
 
 export interface TableSchema {
   name: string;
@@ -68,7 +86,7 @@ export interface TableSchema {
   routeSlug: string; // e.g. 'posts' or 'users' (under /system)
   isSystem: boolean;
   isView: boolean;
-  isInternal: boolean; // true for system_sessions, system_jobs, system_password_resets
+  isInternal: boolean; // true for system_sessions, system_jobs, system_password_resets, system_relations
   primaryKey: string[];
   columns: ReadonlyMap<string, ColumnSchema>;
   foreignKeys: ForeignKeyMetadata[];

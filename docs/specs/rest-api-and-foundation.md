@@ -189,7 +189,7 @@ Runs multiple creates, updates, and deletes in one transaction. If any step fail
 
 ---
 
-## Planned Next
+## Related Specs
 
-- Many-to-any links
-- Nested create/update payloads turned into batches under the hood
+- Polymorphic (many-to-any) links & nested writes: [`polymorphic-and-nested-writes.md`](polymorphic-and-nested-writes.md)
+- Schema Builder API: [`schema-management.md`](schema-management.md)

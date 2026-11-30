@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-11-29
+
+### Polymorphic Relations & Nested Writes
+
+- **Many-to-any polymorphic links:** One link field can now point to rows across multiple tables in a single SQL query — enforcing each target table's read rules and column masking, and safely returning `null` instead of crashing when dirty rows hold malformed IDs.
+- **All-or-nothing nested writes:** Create, update, link, unlink, and delete parent, child, and join-table records inside a single request (or batch step) — rolling back cleanly and reporting the exact failing path (like `posts.author` or `organizations.authors[0].posts[1]`) when anything goes wrong.
+- **Hardened & verified on real Postgres:** Locked parent rows before running nested updates, enforced join-table rules and cross-parent child ownership checks, synced polymorphic rules across column renames/deletes, and expanded the suite to **158 passing tests** (including concurrent nested writes).
+
 ## 2026-11-26
 
 ### Schema Builder API

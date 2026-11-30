@@ -12,6 +12,7 @@ export const SYSTEM_TABLE_NAMES = [
   'system_user_policies',
   'system_sessions',
   'system_password_resets',
+  'system_relations',
 ] as const;
 
 export type SystemTableName = (typeof SYSTEM_TABLE_NAMES)[number];
@@ -183,6 +184,24 @@ export async function bootstrapSystemTables(
     await sql`
       CREATE INDEX IF NOT EXISTS ${sql.id('idx_system_password_resets_user_id')}
       ON ${sql.id(schema, 'system_password_resets')} (user_id)
+    `.execute(trx);
+
+    await sql`
+      CREATE TABLE IF NOT EXISTS ${sql.id(schema, 'system_relations')} (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        name text NOT NULL,
+        source_table text NOT NULL,
+        type_column text NOT NULL,
+        key_column text NOT NULL,
+        allowed_tables text[] NOT NULL,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (source_table, name)
+      )
+    `.execute(trx);
+
+    await sql`
+      CREATE INDEX IF NOT EXISTS ${sql.id('idx_system_relations_source_table')}
+      ON ${sql.id(schema, 'system_relations')} (source_table)
     `.execute(trx);
   });
 

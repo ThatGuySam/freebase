@@ -49,8 +49,8 @@ export function mapDatabaseError(
   if (err instanceof AppError) {
     if (contextDetails) {
       return new AppError(err.code, err.message, {
-        ...err.details,
         ...contextDetails,
+        ...err.details,
       });
     }
     return err;

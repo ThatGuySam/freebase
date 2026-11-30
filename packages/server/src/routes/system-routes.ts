@@ -14,7 +14,11 @@ import {
   type RenameTableRequest,
   type UpdateFieldRequest,
 } from '../schema-manager/index.js';
-import type { SchemaRegistry, TableSchema } from '../schema/schema-types.js';
+import type {
+  PolymorphicRelationConfig,
+  SchemaRegistry,
+  TableSchema,
+} from '../schema/schema-types.js';
 import type { AuthService } from '../system-access/index.js';
 import { executeBatchWrites, type BatchWriteRequest } from '../write-engine/index.js';
 import type { TableHandlers } from './table-routes.js';
@@ -37,6 +41,7 @@ export function createSystemRouter(deps: SystemRouteDependencies): Router {
     getSchemaRegistry: deps.getSchemaRegistry,
     refreshSchema: deps.refreshSchema,
     enableSystemTables: deps.config.enableSystemTables,
+    polymorphicRelations: deps.polymorphicRelations,
   });
 
   const requireSchemaManage = async (actor: RequestActor): Promise<void> => {
@@ -383,4 +388,5 @@ export interface SystemRouteDependencies {
   refreshSchema: () => Promise<SchemaRegistry>;
   tableHandlers: TableHandlers;
   plugins: ServerPlugin[];
+  polymorphicRelations?: PolymorphicRelationConfig[];
 }

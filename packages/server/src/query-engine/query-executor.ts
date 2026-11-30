@@ -23,6 +23,7 @@ import type { KyselyExecutor } from '../db/database-types.js';
 import { AppError, mapDatabaseError } from '../errors/app-error.js';
 import type {
   ColumnSchema,
+  ManyToAnyRelation,
   RelationSchema,
   SchemaRegistry,
   TableSchema,
@@ -39,6 +40,7 @@ import {
 } from './cursor.js';
 import {
   buildRuleMaskedColumnSql,
+  buildSafePolymorphicJoinCondition,
   columnRequiresRuleMasking,
   compileFilterToSql,
 } from './filter-compiler.js';
@@ -131,14 +133,23 @@ interface ParsedDeepNode {
   children: Map<string, ParsedDeepNode>;
 }
 
-interface ResolvedRelationSelection {
-  name: string;
-  relation: RelationSchema;
-  targetNode: ResolvedSelectionNode;
-  deepNode?: ParsedDeepNode;
-  junctionTable?: TableSchema;
-  junctionDecision?: AccessDecision;
-}
+type ResolvedRelationSelection =
+  | {
+      kind: 'standard';
+      name: string;
+      relation: Exclude<RelationSchema, ManyToAnyRelation>;
+      targetNode: ResolvedSelectionNode;
+      deepNode?: ParsedDeepNode;
+      junctionTable?: TableSchema;
+      junctionDecision?: AccessDecision;
+    }
+  | {
+      kind: 'polymorphic';
+      name: string;
+      relation: ManyToAnyRelation;
+      targets: ResolvedSelectionNode[];
+      deepNode?: ParsedDeepNode;
+    };
 
 interface ResolvedSelectionNode {
   table: TableSchema;
@@ -1058,6 +1069,54 @@ export async function executeAggregateQuery(
         );
       }
 
+      if (rel.kind === 'many-to-any') {
+        const currentTableDecision = await getOrLoadReadDecision(
+          params.accessGate,
+          params.actor,
+          currentTable.name,
+          readDecisionCache,
+          params.db,
+        );
+        if (!canReadPolymorphicColumnsOnSource(currentTable, currentTableDecision, rel)) {
+          throw new AppError(
+            'UNKNOWN_FIELD',
+            `Unknown relation "${relName}" on table "${currentTable.name}"`,
+            { table: currentTable.name, field: relName },
+          );
+        }
+
+        let anyTargetAllowed = false;
+        for (const allowedName of rel.allowedTables) {
+          const allowedTbl = params.schemaRegistry.tables.get(allowedName);
+          if (!allowedTbl || allowedTbl.primaryKey.length !== 1) {
+            continue;
+          }
+          const allowedDecision = await getOrLoadReadDecision(
+            params.accessGate,
+            params.actor,
+            allowedTbl.name,
+            readDecisionCache,
+            params.db,
+          );
+          if (allowedDecision.allowed) {
+            anyTargetAllowed = true;
+            break;
+          }
+        }
+        if (!anyTargetAllowed) {
+          throw new AppError(
+            'UNKNOWN_FIELD',
+            `Unknown relation "${relName}" on table "${currentTable.name}"`,
+            { table: currentTable.name, field: relName },
+          );
+        }
+        throw new AppError(
+          'BAD_REQUEST',
+          `groupBy relation "${relName}" on table "${currentTable.name}" must be a many-to-one relation`,
+          { table: currentTable.name, relation: relName },
+        );
+      }
+
       const targetTable = params.schemaRegistry.tables.get(rel.targetTable);
       if (!targetTable) {
         throw new AppError(
@@ -1323,6 +1382,7 @@ async function resolveSelectionNode(
   deepNode: ParsedDeepNode | undefined,
   depth: number,
   ctx: SelectionBuildContext,
+  allowEmptyForPolymorphicTarget = false,
 ): Promise<ResolvedSelectionNode> {
   if (depth > ctx.config.maxNestingDepth) {
     throw new AppError(
@@ -1335,6 +1395,18 @@ async function resolveSelectionNode(
   const selectedScalarNames = new Set<string>();
   const scalarColumns: ColumnSchema[] = [];
   const relationRequests = new Map<string, RawFieldTree>();
+
+  const getOrInitRelationRequest = (relName: string): RawFieldTree => {
+    let existing = relationRequests.get(relName);
+    if (!existing) {
+      existing = {
+        includeWildcard: false,
+        explicitEntries: new Map(),
+      };
+      relationRequests.set(relName, existing);
+    }
+    return existing;
+  };
 
   // Expand wildcard first if requested, preserving schema column order
   if (rawTree.includeWildcard) {
@@ -1352,6 +1424,30 @@ async function resolveSelectionNode(
   }
 
   for (const [entryName, subTree] of rawTree.explicitEntries.entries()) {
+    // Support target-qualified polymorphic paths e.g. `subject:posts.title` or `subject:posts`
+    if (!table.columns.has(entryName) && !table.relations.has(entryName)) {
+      const colonIdx = entryName.indexOf(':');
+      if (colonIdx > 0 && colonIdx < entryName.length - 1) {
+        const baseRelName = entryName.slice(0, colonIdx);
+        const targetQualifier = entryName.slice(colonIdx + 1);
+        const m2aRel = table.relations.get(baseRelName);
+        if (m2aRel && m2aRel.kind === 'many-to-any') {
+          const reqTree = getOrInitRelationRequest(baseRelName);
+          if (subTree === null) {
+            reqTree.explicitEntries.set(`${targetQualifier}:*`, null);
+          } else {
+            if (subTree.includeWildcard) {
+              reqTree.explicitEntries.set(`${targetQualifier}:*`, null);
+            }
+            for (const [subKey, subVal] of subTree.explicitEntries.entries()) {
+              reqTree.explicitEntries.set(`${targetQualifier}:${subKey}`, subVal);
+            }
+          }
+          continue;
+        }
+      }
+    }
+
     if (subTree !== null) {
       // Explicit nested path e.g. `author.name` or `comments.*`
       const rel = table.relations.get(entryName);
@@ -1362,7 +1458,17 @@ async function resolveSelectionNode(
           { table: table.name, field: entryName },
         );
       }
-      relationRequests.set(entryName, subTree);
+      const existing = relationRequests.get(entryName);
+      if (existing) {
+        if (subTree.includeWildcard) {
+          existing.includeWildcard = true;
+        }
+        for (const [subKey, subVal] of subTree.explicitEntries.entries()) {
+          existing.explicitEntries.set(subKey, subVal);
+        }
+      } else {
+        relationRequests.set(entryName, subTree);
+      }
       continue;
     }
 
@@ -1436,6 +1542,24 @@ async function resolveSelectionNode(
         { table: table.name, field: relName },
       );
     }
+
+    const childDeep = deepNode?.children.get(relName);
+
+    if (relSchema.kind === 'many-to-any') {
+      const polySelection = await resolvePolymorphicRelationSelection(
+        table,
+        decision,
+        relName,
+        relSchema,
+        relSubTree,
+        childDeep,
+        nextDepth,
+        ctx,
+      );
+      relations.push(polySelection);
+      continue;
+    }
+
     const targetTable = ctx.schemaRegistry.tables.get(relSchema.targetTable);
     if (!targetTable) {
       throw new AppError(
@@ -1488,7 +1612,6 @@ async function resolveSelectionNode(
       }
     }
 
-    const childDeep = deepNode?.children.get(relName);
     const targetNode = await resolveSelectionNode(
       targetTable,
       targetDecision,
@@ -1499,6 +1622,7 @@ async function resolveSelectionNode(
     );
 
     relations.push({
+      kind: 'standard',
       name: relName,
       relation: relSchema,
       targetNode,
@@ -1508,7 +1632,11 @@ async function resolveSelectionNode(
     });
   }
 
-  if (scalarColumns.length === 0 && relations.length === 0) {
+  if (
+    !allowEmptyForPolymorphicTarget &&
+    scalarColumns.length === 0 &&
+    relations.length === 0
+  ) {
     throw new AppError('NOT_FOUND');
   }
 
@@ -1517,6 +1645,326 @@ async function resolveSelectionNode(
     decision,
     scalarColumns,
     relations,
+  };
+}
+
+function tableHasAnyReadableColumn(
+  table: TableSchema,
+  decision: AccessDecision,
+): boolean {
+  if (!decision.allowed) {
+    return false;
+  }
+  for (const col of table.columns.values()) {
+    if (isWriteOnlyColumn(table.name, col.name)) {
+      continue;
+    }
+    if (decision.allowedFields === '*' || decision.allowedFields.has(col.name)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function canReadPolymorphicColumnsOnSource(
+  table: TableSchema,
+  decision: AccessDecision,
+  rel: ManyToAnyRelation,
+): boolean {
+  return (
+    decision.allowed &&
+    isReadableColumnOnTable(table, decision, rel.typeColumn) &&
+    isReadableColumnOnTable(table, decision, rel.keyColumn)
+  );
+}
+
+async function isRelationReadableOnTable(
+  table: TableSchema,
+  relName: string,
+  ctx: SelectionBuildContext,
+): Promise<boolean> {
+  const rel = table.relations.get(relName);
+  if (!rel) {
+    return false;
+  }
+
+  if (rel.kind === 'many-to-any') {
+    const srcDecision = await getOrLoadReadDecision(
+      ctx.accessGate,
+      ctx.actor,
+      table.name,
+      ctx.readDecisionCache,
+      ctx.executor,
+    );
+    if (!canReadPolymorphicColumnsOnSource(table, srcDecision, rel)) {
+      return false;
+    }
+
+    for (const allowedName of rel.allowedTables) {
+      const dst = ctx.schemaRegistry.tables.get(allowedName);
+      if (!dst || dst.primaryKey.length !== 1) {
+        continue;
+      }
+      const dstDecision = await getOrLoadReadDecision(
+        ctx.accessGate,
+        ctx.actor,
+        dst.name,
+        ctx.readDecisionCache,
+        ctx.executor,
+      );
+      if (tableHasAnyReadableColumn(dst, dstDecision)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  const dst = ctx.schemaRegistry.tables.get(rel.targetTable);
+  if (!dst) {
+    return false;
+  }
+  const dstDecision = await getOrLoadReadDecision(
+    ctx.accessGate,
+    ctx.actor,
+    dst.name,
+    ctx.readDecisionCache,
+    ctx.executor,
+  );
+  if (!dstDecision.allowed) {
+    return false;
+  }
+
+  if (rel.kind === 'many-to-many') {
+    const junc = ctx.schemaRegistry.tables.get(rel.junctionTable);
+    if (!junc) {
+      return false;
+    }
+    const juncDecision = await getOrLoadReadDecision(
+      ctx.accessGate,
+      ctx.actor,
+      junc.name,
+      ctx.readDecisionCache,
+      ctx.executor,
+    );
+    if (!juncDecision.allowed) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+function isReadableColumnOnTable(
+  table: TableSchema,
+  decision: AccessDecision,
+  colName: string,
+): boolean {
+  const col = table.columns.get(colName);
+  if (!col || isWriteOnlyColumn(table.name, col.name)) {
+    return false;
+  }
+  return decision.allowedFields === '*' || decision.allowedFields.has(col.name);
+}
+
+async function resolvePolymorphicRelationSelection(
+  sourceTable: TableSchema,
+  sourceDecision: AccessDecision,
+  relName: string,
+  relSchema: ManyToAnyRelation,
+  relSubTree: RawFieldTree,
+  childDeep: ParsedDeepNode | undefined,
+  nextDepth: number,
+  ctx: SelectionBuildContext,
+): Promise<ResolvedRelationSelection> {
+  if (!canReadPolymorphicColumnsOnSource(sourceTable, sourceDecision, relSchema)) {
+    throw new AppError(
+      'UNKNOWN_FIELD',
+      `Unknown field "${relName}" on table "${sourceTable.name}"`,
+      { table: sourceTable.name, field: relName },
+    );
+  }
+
+  const permittedTargets: Array<{ table: TableSchema; decision: AccessDecision }> = [];
+
+  for (const allowedName of relSchema.allowedTables) {
+    const targetTable = ctx.schemaRegistry.tables.get(allowedName);
+    if (!targetTable || targetTable.primaryKey.length !== 1) {
+      continue;
+    }
+    const targetDecision = await getOrLoadReadDecision(
+      ctx.accessGate,
+      ctx.actor,
+      targetTable.name,
+      ctx.readDecisionCache,
+      ctx.executor,
+    );
+    if (!tableHasAnyReadableColumn(targetTable, targetDecision)) {
+      continue;
+    }
+    permittedTargets.push({ table: targetTable, decision: targetDecision });
+  }
+
+  if (permittedTargets.length === 0) {
+    throw new AppError(
+      'UNKNOWN_FIELD',
+      `Unknown field "${relName}" on table "${sourceTable.name}"`,
+      { table: sourceTable.name, field: relName },
+    );
+  }
+
+  // Validate that every explicit sub-field / target-qualified sub-field matches >= 1 permitted target
+  for (const [rawSubKey, subChildTree] of relSubTree.explicitEntries.entries()) {
+    if (rawSubKey === '_table' && subChildTree === null) {
+      continue;
+    }
+
+    const colonIdx = rawSubKey.indexOf(':');
+    if (colonIdx > 0 && colonIdx < rawSubKey.length - 1) {
+      const qualTargetName = rawSubKey.slice(0, colonIdx);
+      const qualFieldName = rawSubKey.slice(colonIdx + 1);
+      const matchedTarget = permittedTargets.find(
+        (pt) => pt.table.name === qualTargetName,
+      );
+      if (!matchedTarget) {
+        throw new AppError(
+          'UNKNOWN_FIELD',
+          `Unknown target "${qualTargetName}" on polymorphic relation "${relName}"`,
+          { table: sourceTable.name, relation: relName, target: qualTargetName },
+        );
+      }
+
+      if (
+        qualFieldName !== '*' &&
+        !(qualFieldName === '_table' && subChildTree === null)
+      ) {
+        const matchesCol =
+          subChildTree === null &&
+          isReadableColumnOnTable(
+            matchedTarget.table,
+            matchedTarget.decision,
+            qualFieldName,
+          );
+        const matchesRel = await isRelationReadableOnTable(
+          matchedTarget.table,
+          qualFieldName,
+          ctx,
+        );
+        if (!matchesCol && !matchesRel) {
+          throw new AppError(
+            'UNKNOWN_FIELD',
+            `Unknown field "${qualFieldName}" on target "${qualTargetName}" of polymorphic relation "${relName}"`,
+            {
+              table: sourceTable.name,
+              relation: relName,
+              target: qualTargetName,
+              field: qualFieldName,
+            },
+          );
+        }
+      }
+      continue;
+    }
+
+    let matchedAny = false;
+    for (const pt of permittedTargets) {
+      if (
+        subChildTree === null &&
+        isReadableColumnOnTable(pt.table, pt.decision, rawSubKey)
+      ) {
+        matchedAny = true;
+        break;
+      }
+      if (await isRelationReadableOnTable(pt.table, rawSubKey, ctx)) {
+        matchedAny = true;
+        break;
+      }
+    }
+
+    if (!matchedAny) {
+      throw new AppError(
+        'UNKNOWN_FIELD',
+        `Unknown field "${rawSubKey}" on polymorphic relation "${relName}"`,
+        { table: sourceTable.name, relation: relName, field: rawSubKey },
+      );
+    }
+  }
+
+  const baseLeafFields = ctx.totalLeafFields;
+  let maxBranchLeafFields = baseLeafFields + 1; // +1 for `_table`
+  if (maxBranchLeafFields > ctx.config.maxFieldsPerRequest) {
+    throw new AppError(
+      'LIMIT_EXCEEDED',
+      `Requested field count (${maxBranchLeafFields}) exceeds maximum of ${ctx.config.maxFieldsPerRequest}`,
+      { maxFieldsPerRequest: ctx.config.maxFieldsPerRequest },
+    );
+  }
+
+  const targetNodes: ResolvedSelectionNode[] = [];
+
+  for (const { table: ptTable, decision: ptDecision } of permittedTargets) {
+    const targetTree: RawFieldTree = {
+      includeWildcard: relSubTree.includeWildcard,
+      explicitEntries: new Map(),
+    };
+
+    for (const [rawSubKey, subChildTree] of relSubTree.explicitEntries.entries()) {
+      if (rawSubKey === '_table' && subChildTree === null) {
+        continue;
+      }
+
+      const colonIdx = rawSubKey.indexOf(':');
+      if (colonIdx > 0 && colonIdx < rawSubKey.length - 1) {
+        const qualTargetName = rawSubKey.slice(0, colonIdx);
+        const qualFieldName = rawSubKey.slice(colonIdx + 1);
+        if (qualTargetName !== ptTable.name) {
+          continue;
+        }
+        if (qualFieldName === '*') {
+          targetTree.includeWildcard = true;
+        } else if (!(qualFieldName === '_table' && subChildTree === null)) {
+          targetTree.explicitEntries.set(qualFieldName, subChildTree);
+        }
+        continue;
+      }
+
+      if (
+        subChildTree === null &&
+        isReadableColumnOnTable(ptTable, ptDecision, rawSubKey)
+      ) {
+        targetTree.explicitEntries.set(rawSubKey, null);
+        continue;
+      }
+
+      if (await isRelationReadableOnTable(ptTable, rawSubKey, ctx)) {
+        targetTree.explicitEntries.set(rawSubKey, subChildTree);
+      }
+    }
+
+    // Account for `_table` on this target branch
+    ctx.totalLeafFields = baseLeafFields + 1;
+    const resolvedTarget = await resolveSelectionNode(
+      ptTable,
+      ptDecision,
+      targetTree,
+      childDeep,
+      nextDepth,
+      ctx,
+      true,
+    );
+    if (ctx.totalLeafFields > maxBranchLeafFields) {
+      maxBranchLeafFields = ctx.totalLeafFields;
+    }
+    targetNodes.push(resolvedTarget);
+  }
+
+  ctx.totalLeafFields = maxBranchLeafFields;
+
+  return {
+    kind: 'polymorphic',
+    name: relName,
+    relation: relSchema,
+    targets: targetNodes,
+    deepNode: childDeep,
   };
 }
 
@@ -1549,8 +1997,14 @@ async function buildSelectionJsonSql(
   alias: string,
   depth: number,
   state: SqlGenState,
+  prependEntries?: ReadonlyArray<readonly [string, Expression<unknown>]>,
 ): Promise<Expression<Record<string, unknown>>> {
   const entries: Array<[string, Expression<unknown>]> = [];
+  if (prependEntries) {
+    for (const [k, v] of prependEntries) {
+      entries.push([k, v]);
+    }
+  }
   const rules = node.decision.rules;
   const checkRuleMasking =
     !state.actor.isAdmin && rules !== undefined && rules.length > 1;
@@ -1623,6 +2077,7 @@ async function buildSelectionJsonSql(
     const relExpr = await buildRelationSubquerySql(
       alias,
       node.table,
+      node.decision,
       relSel,
       depth + 1,
       state,
@@ -1636,10 +2091,166 @@ async function buildSelectionJsonSql(
 async function buildRelationSubquerySql(
   parentAlias: string,
   parentTable: TableSchema,
+  parentDecision: AccessDecision,
   relSel: ResolvedRelationSelection,
   depth: number,
   state: SqlGenState,
 ): Promise<Expression<unknown>> {
+  if (relSel.kind === 'polymorphic') {
+    if (relSel.targets.length === 0) {
+      return toSafeExpression(sql`NULL`);
+    }
+
+    const parentDepth = Math.max(0, depth - 1);
+    const typeExpr = columnRequiresRuleMasking(
+      relSel.relation.typeColumn,
+      parentDecision,
+      state.actor.isAdmin,
+    )
+      ? await buildRuleMaskedColumnSql(
+          sql.id(parentAlias, relSel.relation.typeColumn),
+          relSel.relation.typeColumn,
+          parentTable,
+          parentDecision,
+          {
+            schemaRegistry: state.schemaRegistry,
+            accessGate: state.accessGate,
+            actor: state.actor,
+            executor: state.executor,
+            alias: parentAlias,
+            depth: parentDepth,
+            maxDepth: state.config.maxNestingDepth,
+            enforceFieldVisibility: false,
+            now: state.now,
+          },
+        )
+      : toSafeExpression(sql.id(parentAlias, relSel.relation.typeColumn));
+
+    const keyExpr = columnRequiresRuleMasking(
+      relSel.relation.keyColumn,
+      parentDecision,
+      state.actor.isAdmin,
+    )
+      ? await buildRuleMaskedColumnSql(
+          sql.id(parentAlias, relSel.relation.keyColumn),
+          relSel.relation.keyColumn,
+          parentTable,
+          parentDecision,
+          {
+            schemaRegistry: state.schemaRegistry,
+            accessGate: state.accessGate,
+            actor: state.actor,
+            executor: state.executor,
+            alias: parentAlias,
+            depth: parentDepth,
+            maxDepth: state.config.maxNestingDepth,
+            enforceFieldVisibility: false,
+            now: state.now,
+          },
+        )
+      : toSafeExpression(sql.id(parentAlias, relSel.relation.keyColumn));
+
+    if (relSel.deepNode?.filter) {
+      // Validate deep._filter across the polymorphic relation's permitted targets once
+      const syntheticRelFilter: FilterNode = {
+        kind: 'relation',
+        relation: relSel.name,
+        filter: relSel.deepNode.filter,
+      };
+      await compileFilterToSql(syntheticRelFilter, parentTable, {
+        schemaRegistry: state.schemaRegistry,
+        accessGate: state.accessGate,
+        actor: state.actor,
+        executor: state.executor,
+        alias: parentAlias,
+        depth: parentDepth,
+        maxDepth: state.config.maxNestingDepth,
+        enforceFieldVisibility: true,
+        now: state.now,
+      });
+    }
+
+    const whenClauses: RawBuilder<unknown>[] = [];
+
+    for (const targetNode of relSel.targets) {
+      state.nextAliasId += 1;
+      const relId = state.nextAliasId;
+      const relAlias = `__rel_${relId}`;
+      const targetTable = targetNode.table;
+      const targetDecision = targetNode.decision;
+      const targetTableIdent = sql.id(targetTable.schemaName, targetTable.name);
+
+      const nestedJsonSql = await buildSelectionJsonSql(
+        targetNode,
+        relAlias,
+        depth,
+        state,
+        [['_table', sql`${targetTable.name}::text`]],
+      );
+
+      const safeJoinCond = buildSafePolymorphicJoinCondition(
+        parentAlias,
+        relSel.relation.typeColumn,
+        relSel.relation.keyColumn,
+        targetTable,
+        relAlias,
+        typeExpr,
+        keyExpr,
+      );
+
+      const preds: Expression<SqlBool>[] = [safeJoinCond];
+
+      if (targetDecision.rowFilter) {
+        const policySql = await compileFilterToSql(
+          targetDecision.rowFilter,
+          targetTable,
+          {
+            schemaRegistry: state.schemaRegistry,
+            accessGate: state.accessGate,
+            actor: state.actor,
+            executor: state.executor,
+            alias: relAlias,
+            depth,
+            maxDepth: state.config.maxNestingDepth,
+            enforceFieldVisibility: false,
+            now: state.now,
+          },
+        );
+        preds.push(policySql);
+      }
+
+      if (relSel.deepNode?.filter) {
+        const deepFilterSql = await compileFilterToSql(
+          relSel.deepNode.filter,
+          targetTable,
+          {
+            schemaRegistry: state.schemaRegistry,
+            accessGate: state.accessGate,
+            actor: state.actor,
+            executor: state.executor,
+            alias: relAlias,
+            depth,
+            maxDepth: state.config.maxNestingDepth,
+            enforceFieldVisibility: true,
+            polymorphicTargetTableName: targetTable.name,
+            lenientPolymorphicFieldCheck: true,
+            now: state.now,
+          },
+        );
+        preds.push(deepFilterSql);
+      }
+
+      const subSql = sql`(SELECT ${nestedJsonSql} FROM ${targetTableIdent} AS ${sql.id(relAlias)} WHERE ${sql.join(
+        preds,
+        sql` AND `,
+      )} LIMIT 1)`;
+
+      whenClauses.push(sql`WHEN ${typeExpr} = ${targetTable.name} THEN ${subSql}`);
+    }
+
+    return toSafeExpression(sql`(CASE ${sql.join(whenClauses, sql` `)} ELSE NULL END)`);
+  }
+
   state.nextAliasId += 1;
   const relId = state.nextAliasId;
   const relAlias = `__rel_${relId}`;

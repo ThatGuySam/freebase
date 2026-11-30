@@ -208,7 +208,13 @@ export function generateOpenApiDocument(
       setSafeProperty(
         schemas,
         writeSchemaName,
-        buildTableWriteInputSchema(table, writeAllowedFields),
+        buildTableWriteInputSchema(
+          table,
+          writeAllowedFields,
+          schemaRegistry,
+          includeSystemTables,
+          permissions,
+        ),
       );
     }
 
@@ -338,6 +344,9 @@ function buildTableRowSchema(
 function buildTableWriteInputSchema(
   table: TableSchema,
   allowedFields: ReadonlySet<string> | '*',
+  schemaRegistry: SchemaRegistry,
+  includeSystemTables: boolean,
+  permissions?: OpenApiPermissionsSnapshot,
 ): Record<string, unknown> {
   const properties: Record<string, unknown> = {};
 
@@ -359,6 +368,160 @@ function buildTableWriteInputSchema(
       minLength: 8,
       maxLength: 256,
       description: 'Plaintext password hashed server-side before saving',
+    });
+  }
+
+  for (const [relName, rel] of table.relations.entries()) {
+    if (
+      rel.kind === 'many-to-any' ||
+      Object.prototype.hasOwnProperty.call(properties, relName)
+    ) {
+      continue;
+    }
+
+    const targetTable = schemaRegistry.tables.get(rel.targetTable);
+    if (
+      !targetTable ||
+      targetTable.isInternal ||
+      INTERNAL_SYSTEM_TABLES.has(targetTable.name.toLowerCase()) ||
+      (!includeSystemTables && targetTable.isSystem)
+    ) {
+      continue;
+    }
+
+    const targetPerms = permissions?.tables.get(targetTable.name);
+
+    if (rel.kind === 'many-to-one') {
+      if (allowedFields !== '*' && !allowedFields.has(rel.sourceColumn)) {
+        continue;
+      }
+      if (
+        permissions &&
+        targetPerms?.create.allowed !== true &&
+        targetPerms?.update.allowed !== true &&
+        targetPerms?.read.allowed !== true
+      ) {
+        continue;
+      }
+      setSafeProperty(properties, relName, {
+        oneOf: [{ type: 'object', additionalProperties: true }, { type: 'null' }],
+        description: `Nested many-to-one write payload for "${relName}"`,
+      });
+      continue;
+    }
+
+    if (rel.kind === 'one-to-many') {
+      if (
+        permissions &&
+        targetPerms?.create.allowed !== true &&
+        targetPerms?.update.allowed !== true &&
+        targetPerms?.delete.allowed !== true
+      ) {
+        continue;
+      }
+      setSafeProperty(properties, relName, {
+        oneOf: [
+          {
+            type: 'array',
+            items: { type: 'object', additionalProperties: true },
+          },
+          {
+            type: 'object',
+            properties: {
+              create: {
+                type: 'array',
+                items: { type: 'object', additionalProperties: true },
+              },
+              update: {
+                type: 'array',
+                items: { type: 'object', additionalProperties: true },
+              },
+              delete: {
+                type: 'array',
+                items: {
+                  oneOf: [
+                    { type: 'string' },
+                    { type: 'integer' },
+                    { type: 'object', additionalProperties: true },
+                  ],
+                },
+              },
+            },
+            additionalProperties: false,
+          },
+        ],
+        description: `Nested one-to-many write payload for "${relName}"`,
+      });
+      continue;
+    }
+
+    // many-to-many
+    const junctionTable = schemaRegistry.tables.get(rel.junctionTable);
+    if (
+      !junctionTable ||
+      junctionTable.isInternal ||
+      INTERNAL_SYSTEM_TABLES.has(junctionTable.name.toLowerCase()) ||
+      (!includeSystemTables && junctionTable.isSystem)
+    ) {
+      continue;
+    }
+
+    if (permissions) {
+      const junctionPerms = permissions.tables.get(junctionTable.name);
+      const canMutateJunction =
+        junctionPerms?.create.allowed === true || junctionPerms?.delete.allowed === true;
+      const canAccessTarget =
+        targetPerms?.create.allowed === true ||
+        targetPerms?.update.allowed === true ||
+        targetPerms?.delete.allowed === true ||
+        targetPerms?.read.allowed === true;
+      if (!canMutateJunction || !canAccessTarget) {
+        continue;
+      }
+    }
+
+    const idOrObjectItem = {
+      oneOf: [
+        { type: 'string' },
+        { type: 'integer' },
+        { type: 'object', additionalProperties: true },
+      ],
+    };
+
+    setSafeProperty(properties, relName, {
+      oneOf: [
+        {
+          type: 'array',
+          items: { type: 'object', additionalProperties: true },
+        },
+        {
+          type: 'object',
+          properties: {
+            create: {
+              type: 'array',
+              items: { type: 'object', additionalProperties: true },
+            },
+            connect: {
+              type: 'array',
+              items: idOrObjectItem,
+            },
+            update: {
+              type: 'array',
+              items: { type: 'object', additionalProperties: true },
+            },
+            disconnect: {
+              type: 'array',
+              items: idOrObjectItem,
+            },
+            delete: {
+              type: 'array',
+              items: idOrObjectItem,
+            },
+          },
+          additionalProperties: false,
+        },
+      ],
+      description: `Nested many-to-many write payload for "${relName}"`,
     });
   }
 
@@ -1490,7 +1653,7 @@ function buildSchemaBuilderPaths(): Record<string, unknown> {
       post: {
         tags: ['Schema Builder'],
         summary:
-          'Create a many-to-one foreign key or many-to-many join table with covering indexes',
+          'Create a many-to-one, many-to-many, or many-to-any relationship with covering indexes',
         requestBody: {
           required: true,
           content: {
@@ -1524,6 +1687,24 @@ function buildSchemaBuilderPaths(): Record<string, unknown> {
                       junctionTable: { type: 'string' },
                       sourceColumn: { type: 'string' },
                       targetColumn: { type: 'string' },
+                    },
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    required: ['kind', 'name', 'sourceTable', 'allowedTables'],
+                    properties: {
+                      kind: { type: 'string', enum: ['many-to-any'] },
+                      name: { type: 'string' },
+                      sourceTable: { type: 'string' },
+                      typeColumn: { type: 'string' },
+                      keyColumn: { type: 'string' },
+                      allowedTables: {
+                        type: 'array',
+                        minItems: 1,
+                        items: { type: 'string' },
+                      },
+                      nullable: { type: 'boolean' },
                     },
                     additionalProperties: false,
                   },

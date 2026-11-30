@@ -6,6 +6,7 @@ export const INTERNAL_SYSTEM_TABLES = new Set([
   'system_sessions',
   'system_jobs',
   'system_password_resets',
+  'system_relations',
 ]);
 
 /**

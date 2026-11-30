@@ -27,6 +27,9 @@ import type { ServerPlugin, WriteLifecycleEvent } from '../plugins/server-plugin
 import type { ExtendedCompileFilterContext } from '../query-engine/filter-compiler.js';
 import type {
   ColumnSchema,
+  ManyToManyRelation,
+  ManyToOneRelation,
+  OneToManyRelation,
   SchemaRegistry,
   TableSchema,
 } from '../schema/schema-types.js';
@@ -39,7 +42,8 @@ const MAX_PASSWORD_BYTE_LENGTH = 256;
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SIGNED_INT_PATTERN = /^-?\d+$/;
-const NUMERIC_PATTERN = /^-?\d+(?:\.\d+)?$/;
+const CANONICAL_SIGNED_INT_PATTERN = /^(?:0|-?[1-9]\d*)$/;
+const NUMERIC_PATTERN = /^-?\d{1,200}(?:\.\d{1,200})?$/;
 const SCRYPT_PASSWORD_HASH_PATTERN = /^scrypt\$[0-9a-f]{32}\$[0-9a-f]{128}$/;
 
 const INT2_MIN = -32_768n;
@@ -70,11 +74,16 @@ export type WriteOperationInput =
 export interface WriteOperationResult {
   record: Record<string, unknown>;
   event: WriteLifecycleEvent;
+  events: WriteLifecycleEvent[];
 }
 
 export interface FilterDeleteParams {
   table: string;
   filter: unknown;
+}
+
+export interface FilterDeleteInternalOptions {
+  enforceFilterFieldVisibility?: boolean;
 }
 
 export interface FilterDeleteOutcome {
@@ -92,8 +101,19 @@ export interface FilterDeleteResult {
   deletedCount: number;
 }
 
+interface InternalWriteOutcome {
+  record: Record<string, unknown>;
+  rawRow: Record<string, unknown>;
+  event: WriteLifecycleEvent;
+  events: WriteLifecycleEvent[];
+  isReadable: boolean;
+}
+
+type NestedWritableRelation = ManyToOneRelation | OneToManyRelation | ManyToManyRelation;
+
 /**
- * Executes a single create, update, or delete operation inside an existing Kysely transaction.
+ * Executes a single create, update, or delete operation (plus any nested M2O, O2M, and M2M
+ * relation payloads) inside an existing Kysely transaction.
  * Used directly by both single-record CRUD routes (via `executeSingleWrite`) and `POST /system/batch`.
  */
 export async function executeWriteInTransaction(
@@ -101,6 +121,55 @@ export async function executeWriteInTransaction(
   op: WriteOperationInput,
   ctx: WriteContext,
 ): Promise<WriteOperationResult> {
+  const outcome = await executeWriteInternal(trx, op, ctx, op.table, 0);
+  return {
+    record: outcome.record,
+    event: outcome.event,
+    events: outcome.events,
+  };
+}
+
+function mapNestedWriteError(err: unknown, path: string, tableName: string): AppError {
+  if (err instanceof AppError && err.code === 'NOT_FOUND') {
+    const existingPath = typeof err.details?.path === 'string' ? err.details.path : path;
+    return new AppError('NOT_FOUND', undefined, { path: existingPath });
+  }
+  return mapDatabaseError(err, { path, table: tableName });
+}
+
+async function executeWriteInternal(
+  trx: Transaction<DynamicDatabase>,
+  op: WriteOperationInput,
+  ctx: WriteContext,
+  currentPath: string,
+  currentDepth: number,
+): Promise<InternalWriteOutcome> {
+  if (currentDepth >= 1) {
+    try {
+      return await executeWriteStepCore(trx, op, ctx, currentPath, currentDepth);
+    } catch (err) {
+      throw mapNestedWriteError(err, currentPath, op.table);
+    }
+  }
+  return executeWriteStepCore(trx, op, ctx, currentPath, currentDepth);
+}
+
+async function executeWriteStepCore(
+  trx: Transaction<DynamicDatabase>,
+  op: WriteOperationInput,
+  ctx: WriteContext,
+  currentPath: string,
+  currentDepth: number,
+): Promise<InternalWriteOutcome> {
+  const maxDepth = ctx.maxNestingDepth ?? DEFAULT_MAX_NESTING_DEPTH;
+  if (currentDepth > maxDepth) {
+    throw new AppError(
+      'LIMIT_EXCEEDED',
+      `Nested write depth exceeds maximum of ${maxDepth}`,
+      { maxNestingDepth: maxDepth, path: currentPath },
+    );
+  }
+
   if (typeof op.table !== 'string' || op.table.trim().length === 0) {
     throw new AppError('BAD_REQUEST', 'Table name is required');
   }
@@ -128,17 +197,10 @@ export async function executeWriteInTransaction(
     throw new AppError('READ_ONLY_VIEW', `View "${tableSchema.name}" is read-only`);
   }
 
-  if (op.action === 'create' || op.action === 'update') {
-    if (!isPlainObject(op.data)) {
-      throw new AppError('BAD_REQUEST', 'Write payload must be a JSON object');
-    }
-  }
-
-  const maxDepth = ctx.maxNestingDepth ?? DEFAULT_MAX_NESTING_DEPTH;
   const tableIdent = sql.id(tableSchema.schemaName, tableSchema.name);
 
   if (op.action === 'delete') {
-    return executeDeleteInTransaction(
+    const delResult = await executeDeleteInTransaction(
       trx,
       op.id,
       tableSchema,
@@ -147,54 +209,82 @@ export async function executeWriteInTransaction(
       ctx,
       maxDepth,
     );
+    return {
+      record: delResult.record,
+      rawRow: delResult.event.record,
+      event: delResult.event,
+      events: [delResult.event],
+      isReadable: Object.keys(delResult.record).length > 0,
+    };
   }
 
-  let savedRow: Record<string, unknown>;
-  let savedCtid: string;
-  let effectiveCheckFilter: FilterNode | null = decision.checkFilter;
-  let revokeSessionsForUserId: string | null = null;
+  if (!isPlainObject(op.data)) {
+    throw new AppError('BAD_REQUEST', 'Write payload must be a JSON object');
+  }
 
-  if (op.action === 'create') {
-    const { preparedData, permissionKeys } = await validateAndPrepareWriteData(
-      op.data,
-      tableSchema,
-      decision.allowedFields,
-      'create',
-    );
-    const scopedFilters = resolveRuleScopedWriteFilters(
-      'create',
-      permissionKeys,
-      decision,
-      tableSchema.name,
-      ctx.actor.isAdmin,
-    );
-    effectiveCheckFilter = scopedFilters.checkFilter;
+  // Separate incoming keys into scalar columns vs nested writable relations
+  const scalarData: Record<string, unknown> = {};
+  const m2oEntries: Array<{ rel: ManyToOneRelation; rawValue: unknown }> = [];
+  const afterSaveEntries: Array<{
+    rel: OneToManyRelation | ManyToManyRelation;
+    rawValue: unknown;
+  }> = [];
 
-    const entries = Object.entries(preparedData);
-    const insertQuery =
-      entries.length === 0
-        ? sql<
-            Record<string, unknown>
-          >`INSERT INTO ${tableIdent} DEFAULT VALUES RETURNING ctid::text AS ${sql.id(
-            CTID_COLUMN_ALIAS,
-          )}, *`
-        : sql<Record<string, unknown>>`INSERT INTO ${tableIdent} (${sql.join(
-            entries.map(([col]) => sql.id(col)),
-            sql`, `,
-          )}) VALUES (${sql.join(
-            entries.map(([, val]) => sql`${val}`),
-            sql`, `,
-          )}) RETURNING ctid::text AS ${sql.id(CTID_COLUMN_ALIAS)}, *`;
-
-    const insertResult = await insertQuery.execute(trx);
-    const inserted = insertResult.rows[0];
-    if (!inserted) {
-      throw new AppError('INTERNAL_ERROR', 'Insert did not return a row');
+  for (const [key, rawValue] of Object.entries(op.data)) {
+    if (
+      tableSchema.columns.has(key) ||
+      (tableSchema.name === 'system_users' && key === 'password')
+    ) {
+      setSafeProperty(scalarData, key, rawValue);
+      continue;
     }
-    const extracted = extractCtidAndCleanRow(inserted);
-    savedCtid = extracted.ctid;
-    savedRow = extracted.cleanedRow;
-  } else {
+
+    const rel = tableSchema.relations.get(key);
+    if (rel && isNestedWritableRelation(rel)) {
+      if (rawValue === undefined) {
+        continue;
+      }
+      if (rel.kind === 'many-to-one') {
+        m2oEntries.push({ rel, rawValue });
+      } else {
+        afterSaveEntries.push({ rel, rawValue });
+      }
+      continue;
+    }
+
+    throw new AppError(
+      'UNKNOWN_FIELD',
+      `Unknown column "${key}" on table "${tableSchema.name}"`,
+      {
+        table: tableSchema.name,
+        field: key,
+        ...(currentDepth >= 1 ? { path: currentPath } : {}),
+      },
+    );
+  }
+
+  const hasAnyNestedEntries = m2oEntries.length > 0 || afterSaveEntries.length > 0;
+  const beforeEvents: WriteLifecycleEvent[] = [];
+  const afterEvents: WriteLifecycleEvent[] = [];
+  const attachedOutputs = new Map<string, unknown>();
+  const deferredM2OConnectProjections: Array<{
+    relName: string;
+    targetTable: TableSchema;
+    targetPkCol: string;
+    targetPkVal: string;
+  }> = [];
+  const m2oPathBySourceColumn = new Map<string, { path: string; targetTable: string }>();
+
+  // For updates, validate preliminary writability & lock the target parent row BEFORE running M2O steps
+  // so missing/unpermitted parent rows return 404 immediately without touching M2O targets or leaking side-channels.
+  let lockedUpdateState: {
+    pkColumn: string;
+    ctid: string;
+    cleanedRow: Record<string, unknown>;
+    effectiveCheckFilter: FilterNode | null;
+  } | null = null;
+
+  if (op.action === 'update') {
     const pkColumn = requireSinglePkColumn(tableSchema, 'update');
     validateRecordId(op.id);
 
@@ -203,157 +293,245 @@ export async function executeWriteInTransaction(
       throw new AppError('NOT_FOUND');
     }
 
-    const { preparedData, permissionKeys } = await validateAndPrepareWriteData(
-      op.data,
+    for (const { rel } of m2oEntries) {
+      const nestedPath = `${currentPath}.${rel.name}`;
+      if (currentDepth + 1 > maxDepth) {
+        throw new AppError(
+          'LIMIT_EXCEEDED',
+          `Nested write depth exceeds maximum of ${maxDepth}`,
+          { maxNestingDepth: maxDepth, path: nestedPath },
+        );
+      }
+      if (
+        Object.prototype.hasOwnProperty.call(scalarData, rel.sourceColumn) &&
+        scalarData[rel.sourceColumn] !== undefined
+      ) {
+        throw new AppError(
+          'BAD_REQUEST',
+          `Cannot specify both foreign key "${rel.sourceColumn}" and nested relation "${rel.name}"`,
+          { table: tableSchema.name, field: rel.name, path: nestedPath },
+        );
+      }
+      assertForeignKeyColumnWritable(
+        tableSchema.name,
+        rel.sourceColumn,
+        decision,
+        ctx.actor.isAdmin,
+        nestedPath,
+      );
+    }
+
+    const previewScalarKeys = collectPreliminaryUpdatePermissionKeys(
+      scalarData,
       tableSchema,
       decision.allowedFields,
-      'update',
+      hasAnyNestedEntries,
     );
-    const setAssignments = Object.entries(preparedData).map(
-      ([col, val]) => sql`${sql.id(col)} = ${val}`,
-    );
+    const allUpdatePermissionKeys = [
+      ...previewScalarKeys,
+      ...m2oEntries.map(({ rel }) => rel.sourceColumn),
+    ];
 
-    if (!ctx.actor.isAdmin && decision.rules && decision.rules.length > 0) {
-      const rules = decision.rules;
-      const preUpdateFilters = resolveRuleScopedWriteFilters(
-        'update',
+    lockedUpdateState = await lockAndAuthorizeUpdateTargetRow(
+      trx,
+      tableSchema,
+      tableIdent,
+      pkColumn,
+      op.id,
+      allUpdatePermissionKeys,
+      decision,
+      ctx,
+      maxDepth,
+    );
+  }
+
+  // 1. Execute Many-to-One (parent) nested writes BEFORE saving current row
+  for (const { rel, rawValue } of m2oEntries) {
+    const nestedPath = `${currentPath}.${rel.name}`;
+    try {
+      if (currentDepth + 1 > maxDepth) {
+        throw new AppError(
+          'LIMIT_EXCEEDED',
+          `Nested write depth exceeds maximum of ${maxDepth}`,
+          { maxNestingDepth: maxDepth, path: nestedPath },
+        );
+      }
+
+      if (
+        Object.prototype.hasOwnProperty.call(scalarData, rel.sourceColumn) &&
+        scalarData[rel.sourceColumn] !== undefined
+      ) {
+        throw new AppError(
+          'BAD_REQUEST',
+          `Cannot specify both foreign key "${rel.sourceColumn}" and nested relation "${rel.name}"`,
+          { table: tableSchema.name, field: rel.name, path: nestedPath },
+        );
+      }
+
+      assertForeignKeyColumnWritable(
+        tableSchema.name,
+        rel.sourceColumn,
+        decision,
+        ctx.actor.isAdmin,
+        nestedPath,
+      );
+
+      const m2oOutcome = await executeManyToOneNestedStep(
+        trx,
+        rel,
+        rawValue,
+        ctx,
+        nestedPath,
+        currentDepth + 1,
+        maxDepth,
+      );
+
+      setSafeProperty(scalarData, rel.sourceColumn, m2oOutcome.fkValue);
+      m2oPathBySourceColumn.set(rel.sourceColumn, {
+        path: nestedPath,
+        targetTable: rel.targetTable,
+      });
+      beforeEvents.push(...m2oOutcome.events);
+
+      if (m2oOutcome.deferredConnectProjection) {
+        deferredM2OConnectProjections.push({
+          relName: rel.name,
+          ...m2oOutcome.deferredConnectProjection,
+        });
+      } else {
+        attachedOutputs.set(rel.name, m2oOutcome.outputValue);
+      }
+    } catch (err) {
+      throw mapNestedWriteError(err, nestedPath, rel.targetTable);
+    }
+  }
+
+  // 2. Save current row (`create` or `update`)
+  let savedRow: Record<string, unknown>;
+  let savedCtid: string;
+  let effectiveCheckFilter: FilterNode | null = decision.checkFilter;
+  let revokeSessionsForUserId: string | null = null;
+
+  try {
+    if (op.action === 'create') {
+      const { preparedData, permissionKeys } = await validateAndPrepareWriteData(
+        scalarData,
+        tableSchema,
+        decision.allowedFields,
+        'create',
+        false,
+        ctx.schemaRegistry,
+      );
+      const scopedFilters = resolveRuleScopedWriteFilters(
+        'create',
         permissionKeys,
         decision,
         tableSchema.name,
-        false,
+        ctx.actor.isAdmin,
       );
+      effectiveCheckFilter = scopedFilters.checkFilter;
 
-      const ruleCaseSelects: RawBuilder<unknown>[] = [];
-      for (let i = 0; i < rules.length; i += 1) {
-        const rule = rules[i];
-        if (!rule || rule.rowFilter === null) {
-          ruleCaseSelects.push(sql`true AS ${sql.id(`__r${i}`)}`);
-        } else {
-          const ruleRowExpr = await compilePolicyFilter(
-            rule.rowFilter,
-            tableSchema,
-            ctx,
-            trx,
-            maxDepth,
-          );
-          ruleCaseSelects.push(
-            sql`(CASE WHEN (${ruleRowExpr}) THEN true ELSE false END) AS ${sql.id(
-              `__r${i}`,
-            )}`,
-          );
-        }
+      const entries = Object.entries(preparedData);
+      const insertQuery =
+        entries.length === 0
+          ? sql<
+              Record<string, unknown>
+            >`INSERT INTO ${tableIdent} DEFAULT VALUES RETURNING ctid::text AS ${sql.id(
+              CTID_COLUMN_ALIAS,
+            )}, *`
+          : sql<Record<string, unknown>>`INSERT INTO ${tableIdent} (${sql.join(
+              entries.map(([col]) => sql.id(col)),
+              sql`, `,
+            )}) VALUES (${sql.join(
+              entries.map(([, val]) => sql`${val}`),
+              sql`, `,
+            )}) RETURNING ctid::text AS ${sql.id(CTID_COLUMN_ALIAS)}, *`;
+
+      const insertResult = await insertQuery.execute(trx);
+      const inserted = insertResult.rows[0];
+      if (!inserted) {
+        throw new AppError('INTERNAL_ERROR', 'Insert did not return a row');
+      }
+      const extracted = extractCtidAndCleanRow(inserted);
+      savedCtid = extracted.ctid;
+      savedRow = extracted.cleanedRow;
+      validateManyToAnyColumnsPostSave(
+        savedRow,
+        preparedData,
+        tableSchema,
+        ctx.schemaRegistry,
+      );
+    } else {
+      if (!lockedUpdateState) {
+        throw new AppError('INTERNAL_ERROR', 'Missing locked update state');
       }
 
-      const lockPredicates: Expression<SqlBool>[] = [
-        sql<SqlBool>`${sql.id('t', pkColumn)} = ${op.id}`,
-      ];
-      if (preUpdateFilters.rowFilter !== null) {
-        const combinedRowExpr = await compilePolicyFilter(
-          preUpdateFilters.rowFilter,
-          tableSchema,
-          ctx,
+      const { preparedData } = await validateAndPrepareWriteData(
+        scalarData,
+        tableSchema,
+        decision.allowedFields,
+        'update',
+        hasAnyNestedEntries,
+        ctx.schemaRegistry,
+      );
+      const setAssignments = Object.entries(preparedData).map(
+        ([col, val]) => sql`${sql.id(col)} = ${val}`,
+      );
+
+      effectiveCheckFilter = lockedUpdateState.effectiveCheckFilter;
+
+      if (setAssignments.length === 0) {
+        savedCtid = lockedUpdateState.ctid;
+        savedRow = lockedUpdateState.cleanedRow;
+      } else {
+        const updateResult = await sql<
+          Record<string, unknown>
+        >`UPDATE ${tableIdent} AS ${sql.id(
+          't',
+        )} SET ${sql.join(setAssignments, sql`, `)} WHERE ${sql.id(
+          't',
+          lockedUpdateState.pkColumn,
+        )} = ${op.id} RETURNING ctid::text AS ${sql.id(CTID_COLUMN_ALIAS)}, *`.execute(
           trx,
-          maxDepth,
         );
-        lockPredicates.push(sql<SqlBool>`(${combinedRowExpr})`);
-      }
 
-      const lockResult = await sql<Record<string, unknown>>`SELECT ${sql.join(
-        ruleCaseSelects,
-        sql`, `,
-      )} FROM ${tableIdent} AS ${sql.id('t')} WHERE ${sql.join(
-        lockPredicates,
-        sql` AND `,
-      )} FOR UPDATE`.execute(trx);
-
-      const lockRow = lockResult.rows[0];
-      if (!lockRow) {
-        throw new AppError('NOT_FOUND');
-      }
-
-      const matchedRules = rules.filter(
-        (rule, idx) => rule.rowFilter === null || lockRow[`__r${idx}`] === true,
-      );
-      if (matchedRules.length === 0) {
-        throw new AppError('NOT_FOUND');
-      }
-
-      const perKeyCheckFilters: FilterNode[] = [];
-      for (const key of permissionKeys) {
-        const matchedRulesForKey = matchedRules.filter((r) =>
-          isFieldAllowedInSet(r.fields, tableSchema.name, key),
-        );
-        if (matchedRulesForKey.length === 0) {
+        const updated = updateResult.rows[0];
+        if (!updated) {
           throw new AppError('NOT_FOUND');
         }
-        if (!matchedRulesForKey.some((r) => r.checkFilter === null)) {
-          const combinedKeyCheck = combineFiltersWithOr(
-            matchedRulesForKey.map((r) => r.checkFilter),
-          );
-          if (combinedKeyCheck) {
-            perKeyCheckFilters.push(combinedKeyCheck);
-          }
-        }
-      }
-      effectiveCheckFilter = combineFiltersWithAnd(perKeyCheckFilters);
-
-      const updateResult = await sql<
-        Record<string, unknown>
-      >`UPDATE ${tableIdent} AS ${sql.id(
-        't',
-      )} SET ${sql.join(setAssignments, sql`, `)} WHERE ${sql.id(
-        't',
-        pkColumn,
-      )} = ${op.id} RETURNING ctid::text AS ${sql.id(CTID_COLUMN_ALIAS)}, *`.execute(trx);
-
-      const updated = updateResult.rows[0];
-      if (!updated) {
-        throw new AppError('NOT_FOUND');
-      }
-      const extracted = extractCtidAndCleanRow(updated);
-      savedCtid = extracted.ctid;
-      savedRow = extracted.cleanedRow;
-    } else {
-      const wherePredicates: Expression<SqlBool>[] = [
-        sql<SqlBool>`${sql.id('t', pkColumn)} = ${op.id}`,
-      ];
-      if (decision.rowFilter !== null) {
-        const rowExpr = await compilePolicyFilter(
-          decision.rowFilter,
-          tableSchema,
-          ctx,
-          trx,
-          maxDepth,
-        );
-        wherePredicates.push(sql<SqlBool>`(${rowExpr})`);
+        const extracted = extractCtidAndCleanRow(updated);
+        savedCtid = extracted.ctid;
+        savedRow = extracted.cleanedRow;
       }
 
-      const updateResult = await sql<
-        Record<string, unknown>
-      >`UPDATE ${tableIdent} AS ${sql.id(
-        't',
-      )} SET ${sql.join(setAssignments, sql`, `)} WHERE ${sql.join(
-        wherePredicates,
-        sql` AND `,
-      )} RETURNING ctid::text AS ${sql.id(CTID_COLUMN_ALIAS)}, *`.execute(trx);
+      validateManyToAnyColumnsPostSave(
+        savedRow,
+        preparedData,
+        tableSchema,
+        ctx.schemaRegistry,
+      );
 
-      const updated = updateResult.rows[0];
-      if (!updated) {
-        throw new AppError('NOT_FOUND');
+      if (
+        tableSchema.name === 'system_users' &&
+        (Object.prototype.hasOwnProperty.call(preparedData, 'password_hash') ||
+          preparedData.status === 'suspended')
+      ) {
+        revokeSessionsForUserId = op.id;
       }
-      const extracted = extractCtidAndCleanRow(updated);
-      savedCtid = extracted.ctid;
-      savedRow = extracted.cleanedRow;
-      effectiveCheckFilter = decision.checkFilter;
     }
-
-    if (
-      tableSchema.name === 'system_users' &&
-      (Object.prototype.hasOwnProperty.call(preparedData, 'password_hash') ||
-        preparedData.status === 'suspended')
-    ) {
-      revokeSessionsForUserId = op.id;
+  } catch (err) {
+    const matchedM2O = matchForeignKeyErrorToM2OPath(
+      err,
+      tableSchema,
+      m2oPathBySourceColumn,
+    );
+    if (matchedM2O) {
+      throw mapDatabaseError(err, {
+        path: matchedM2O.path,
+        table: matchedM2O.targetTable,
+      });
     }
+    throw err;
   }
 
   if (effectiveCheckFilter !== null) {
@@ -374,11 +552,69 @@ export async function executeWriteInTransaction(
     )} WHERE user_id = ${revokeSessionsForUserId}::uuid`.execute(trx);
   }
 
+  for (const deferred of deferredM2OConnectProjections) {
+    const projected = await projectExistingRowByPkForCaller(
+      trx,
+      deferred.targetTable,
+      deferred.targetPkCol,
+      deferred.targetPkVal,
+      ctx,
+      maxDepth,
+    );
+    attachedOutputs.set(deferred.relName, projected);
+  }
+
+  // 3 & 4. Execute One-to-Many and Many-to-Many nested writes AFTER saving current row
+  for (const { rel, rawValue } of afterSaveEntries) {
+    const relBasePath = `${currentPath}.${rel.name}`;
+    try {
+      if (currentDepth + 1 > maxDepth) {
+        throw new AppError(
+          'LIMIT_EXCEEDED',
+          `Nested write depth exceeds maximum of ${maxDepth}`,
+          { maxNestingDepth: maxDepth, path: relBasePath },
+        );
+      }
+
+      if (rel.kind === 'one-to-many') {
+        const o2mOutcome = await executeOneToManyNestedStep(
+          trx,
+          tableSchema,
+          savedRow,
+          rel,
+          rawValue,
+          ctx,
+          relBasePath,
+          currentDepth,
+          maxDepth,
+        );
+        attachedOutputs.set(rel.name, o2mOutcome.records);
+        afterEvents.push(...o2mOutcome.events);
+      } else {
+        const m2mOutcome = await executeManyToManyNestedStep(
+          trx,
+          tableSchema,
+          savedRow,
+          rel,
+          rawValue,
+          ctx,
+          relBasePath,
+          currentDepth,
+          maxDepth,
+        );
+        attachedOutputs.set(rel.name, m2mOutcome.records);
+        afterEvents.push(...m2mOutcome.events);
+      }
+    } catch (err) {
+      throw mapNestedWriteError(err, relBasePath, rel.targetTable);
+    }
+  }
+
   const sanitizedRow = normalizeReturnedRow(
     savedRow,
     getNonWriteOnlyColumns(tableSchema),
   );
-  const visibleRecord = await projectSavedRowForCaller(
+  const projection = await projectSavedRowWithVisibility(
     trx,
     tableSchema,
     savedRow,
@@ -387,7 +623,14 @@ export async function executeWriteInTransaction(
     maxDepth,
   );
 
-  const event: WriteLifecycleEvent = {
+  const visibleRecord = projection.record;
+  if (projection.isReadable) {
+    for (const [relName, relOutput] of attachedOutputs.entries()) {
+      setSafeProperty(visibleRecord, relName, relOutput);
+    }
+  }
+
+  const selfEvent: WriteLifecycleEvent = {
     table: tableSchema.name,
     action: op.action,
     record: sanitizedRow,
@@ -396,7 +639,10 @@ export async function executeWriteInTransaction(
 
   return {
     record: visibleRecord,
-    event,
+    rawRow: savedRow,
+    event: selfEvent,
+    events: [...beforeEvents, selfEvent, ...afterEvents],
+    isReadable: projection.isReadable,
   };
 }
 
@@ -422,19 +668,21 @@ export async function executeSingleWrite(
     throw mapDatabaseError(err);
   }
 
-  for (const plugin of plugins) {
-    if (plugin.onAfterWrite) {
-      try {
-        await plugin.onAfterWrite([result.event]);
-      } catch (err) {
-        console.error(
-          JSON.stringify({
-            level: 'error',
-            event: 'plugin.after_write_failed',
-            plugin: plugin.name,
-            message: err instanceof Error ? err.message : 'Unknown plugin error',
-          }),
-        );
+  if (result.events.length > 0) {
+    for (const plugin of plugins) {
+      if (plugin.onAfterWrite) {
+        try {
+          await plugin.onAfterWrite(result.events);
+        } catch (err) {
+          console.error(
+            JSON.stringify({
+              level: 'error',
+              event: 'plugin.after_write_failed',
+              plugin: plugin.name,
+              message: err instanceof Error ? err.message : 'Unknown plugin error',
+            }),
+          );
+        }
       }
     }
   }
@@ -449,6 +697,7 @@ export async function executeFilterDeleteInTransaction(
   trx: Transaction<DynamicDatabase>,
   params: FilterDeleteParams,
   ctx: WriteContext,
+  internalOptions?: FilterDeleteInternalOptions,
 ): Promise<FilterDeleteOutcome> {
   if (typeof params.table !== 'string' || params.table.trim().length === 0) {
     throw new AppError('BAD_REQUEST', 'Table name is required');
@@ -510,13 +759,10 @@ export async function executeFilterDeleteInTransaction(
     );
   }
 
-  const clientWhereSql = await compileClientDeleteFilter(
-    parsedAst,
-    tableSchema,
-    ctx,
-    trx,
-    maxDepth,
-  );
+  const enforceVisibility = internalOptions?.enforceFilterFieldVisibility !== false;
+  const clientWhereSql = enforceVisibility
+    ? await compileClientDeleteFilter(parsedAst, tableSchema, ctx, trx, maxDepth)
+    : await compilePolicyFilter(parsedAst, tableSchema, ctx, trx, maxDepth);
 
   const wherePredicates: Expression<SqlBool>[] = [sql<SqlBool>`(${clientWhereSql})`];
   if (decision.rowFilter !== null) {
@@ -653,6 +899,7 @@ async function executeDeleteInTransaction(
   return {
     record: visibleRecord,
     event,
+    events: [event],
   };
 }
 
@@ -959,6 +1206,8 @@ async function validateAndPrepareWriteData(
   tableSchema: TableSchema,
   allowedFields: ReadonlySet<string> | '*',
   action: 'create' | 'update',
+  allowEmptyScalarUpdate = false,
+  schemaRegistry?: SchemaRegistry,
 ): Promise<PreparedWritePayload> {
   if (!isPlainObject(data)) {
     throw new AppError('BAD_REQUEST', 'Write payload must be a JSON object');
@@ -1064,10 +1313,15 @@ async function validateAndPrepareWriteData(
 
   if (
     action === 'update' &&
+    !allowEmptyScalarUpdate &&
     Object.keys(preparedData).length === 0 &&
     pendingPlaintextPassword === undefined
   ) {
     throw new AppError('BAD_REQUEST', 'Update payload cannot be empty');
+  }
+
+  if (schemaRegistry) {
+    validateManyToAnyColumnsPreSave(preparedData, tableSchema, schemaRegistry);
   }
 
   if (pendingPlaintextPassword !== undefined) {
@@ -1078,6 +1332,7 @@ async function validateAndPrepareWriteData(
   if (
     isSystemUsers &&
     action === 'update' &&
+    (Object.keys(preparedData).length > 0 || !allowEmptyScalarUpdate) &&
     !Object.prototype.hasOwnProperty.call(preparedData, 'updated_at')
   ) {
     setSafeProperty(preparedData, 'updated_at', new Date().toISOString());
@@ -1312,14 +1567,14 @@ async function buildReadableColumnSelectExpressions(
   return selects;
 }
 
-async function projectSavedRowForCaller(
+async function projectSavedRowWithVisibility(
   trx: Transaction<DynamicDatabase>,
   tableSchema: TableSchema,
   savedRow: Record<string, unknown>,
   savedCtid: string,
   ctx: WriteContext,
   maxDepth: number,
-): Promise<Record<string, unknown>> {
+): Promise<{ record: Record<string, unknown>; isReadable: boolean }> {
   const readDecision = await ctx.accessGate.authorizeTableAction(
     ctx.actor,
     tableSchema.name,
@@ -1328,12 +1583,12 @@ async function projectSavedRowForCaller(
   );
 
   if (!readDecision.allowed) {
-    return {};
+    return { record: {}, isReadable: false };
   }
 
   const readableColumns = getReadableColumns(tableSchema, readDecision);
   if (readableColumns.length === 0) {
-    return {};
+    return { record: {}, isReadable: false };
   }
 
   const needsRuleMasking = hasAnyRuleMaskedColumn(
@@ -1343,7 +1598,10 @@ async function projectSavedRowForCaller(
   );
 
   if (readDecision.rowFilter === null && !needsRuleMasking) {
-    return normalizeReturnedRow(savedRow, readableColumns);
+    return {
+      record: normalizeReturnedRow(savedRow, readableColumns),
+      isReadable: true,
+    };
   }
 
   const selectItems = await buildReadableColumnSelectExpressions(
@@ -1381,10 +1639,2021 @@ async function projectSavedRowForCaller(
 
   const projRow = projResult.rows[0];
   if (!projRow) {
+    return { record: {}, isReadable: false };
+  }
+
+  return {
+    record: normalizeIndexedRow(projRow, readableColumns, '__v'),
+    isReadable: true,
+  };
+}
+
+function isNestedWritableRelation(rel: { kind: string }): rel is NestedWritableRelation {
+  return (
+    rel.kind === 'many-to-one' ||
+    rel.kind === 'one-to-many' ||
+    rel.kind === 'many-to-many'
+  );
+}
+
+function assertForeignKeyColumnWritable(
+  tableName: string,
+  fkColumn: string,
+  decision: AccessDecision,
+  isAdmin: boolean,
+  nestedPath: string,
+): void {
+  if (isAdmin) {
+    return;
+  }
+  if (!isFieldAllowedInSet(decision.allowedFields, tableName, fkColumn)) {
+    throw new AppError(
+      'VALIDATION_ERROR',
+      `Field "${fkColumn}" is not writable on table "${tableName}"`,
+      { table: tableName, field: fkColumn, path: nestedPath },
+    );
+  }
+  if (decision.rules && decision.rules.length > 0) {
+    const anyRuleAllows = decision.rules.some((r) =>
+      isFieldAllowedInSet(r.fields, tableName, fkColumn),
+    );
+    if (!anyRuleAllows) {
+      throw new AppError(
+        'VALIDATION_ERROR',
+        `Field "${fkColumn}" is not writable on table "${tableName}"`,
+        { table: tableName, field: fkColumn, path: nestedPath },
+      );
+    }
+  }
+}
+
+function validateManyToAnyColumnsPreSave(
+  preparedData: Record<string, unknown>,
+  tableSchema: TableSchema,
+  schemaRegistry: SchemaRegistry,
+): void {
+  for (const rel of tableSchema.relations.values()) {
+    if (rel.kind !== 'many-to-any') {
+      continue;
+    }
+
+    const hasType = Object.prototype.hasOwnProperty.call(preparedData, rel.typeColumn);
+    const hasKey = Object.prototype.hasOwnProperty.call(preparedData, rel.keyColumn);
+    if (!hasType && !hasKey) {
+      continue;
+    }
+
+    const rawType = preparedData[rel.typeColumn];
+    const rawKey = preparedData[rel.keyColumn];
+
+    if (hasType && rawType !== null && rawType !== undefined) {
+      if (typeof rawType !== 'string' || !rel.allowedTables.includes(rawType)) {
+        const typeDesc = typeof rawType === 'string' ? rawType : typeof rawType;
+        throw new AppError(
+          'VALIDATION_ERROR',
+          `Invalid target table "${typeDesc}" for polymorphic relation "${rel.name}"`,
+          {
+            table: tableSchema.name,
+            field: rel.typeColumn,
+            allowedTables: rel.allowedTables,
+          },
+        );
+      }
+    }
+
+    if (
+      hasType &&
+      typeof rawType === 'string' &&
+      hasKey &&
+      rawKey !== null &&
+      rawKey !== undefined
+    ) {
+      const keyStr = coercePolymorphicKeyString(rawKey, tableSchema.name, rel.keyColumn);
+      validatePolymorphicTargetKeySyntax(
+        keyStr,
+        rawType,
+        tableSchema.name,
+        rel.keyColumn,
+        rel.name,
+        schemaRegistry,
+      );
+      setSafeProperty(preparedData, rel.keyColumn, keyStr);
+    } else if (hasKey && rawKey !== null && rawKey !== undefined) {
+      const keyStr = coercePolymorphicKeyString(rawKey, tableSchema.name, rel.keyColumn);
+      setSafeProperty(preparedData, rel.keyColumn, keyStr);
+    }
+  }
+}
+
+function validateManyToAnyColumnsPostSave(
+  savedRow: Record<string, unknown>,
+  preparedData: Record<string, unknown>,
+  tableSchema: TableSchema,
+  schemaRegistry: SchemaRegistry,
+): void {
+  for (const rel of tableSchema.relations.values()) {
+    if (rel.kind !== 'many-to-any') {
+      continue;
+    }
+
+    const hasType = Object.prototype.hasOwnProperty.call(preparedData, rel.typeColumn);
+    const hasKey = Object.prototype.hasOwnProperty.call(preparedData, rel.keyColumn);
+    if (!hasType && !hasKey) {
+      continue;
+    }
+
+    const savedType = savedRow[rel.typeColumn];
+    const savedKey = savedRow[rel.keyColumn];
+    const typeIsNull = savedType === null || savedType === undefined;
+    const keyIsNull = savedKey === null || savedKey === undefined;
+
+    if (typeIsNull !== keyIsNull) {
+      throw new AppError(
+        'VALIDATION_ERROR',
+        `Polymorphic relation "${rel.name}" requires both "${rel.typeColumn}" and "${rel.keyColumn}" to be set together or both null`,
+        { table: tableSchema.name, relation: rel.name },
+      );
+    }
+
+    if (!typeIsNull && !keyIsNull) {
+      if (typeof savedType !== 'string' || !rel.allowedTables.includes(savedType)) {
+        const typeDesc = typeof savedType === 'string' ? savedType : typeof savedType;
+        throw new AppError(
+          'VALIDATION_ERROR',
+          `Invalid target table "${typeDesc}" for polymorphic relation "${rel.name}"`,
+          {
+            table: tableSchema.name,
+            field: rel.typeColumn,
+            allowedTables: rel.allowedTables,
+          },
+        );
+      }
+
+      const keyStr = coercePolymorphicKeyString(
+        savedKey,
+        tableSchema.name,
+        rel.keyColumn,
+      );
+      validatePolymorphicTargetKeySyntax(
+        keyStr,
+        savedType,
+        tableSchema.name,
+        rel.keyColumn,
+        rel.name,
+        schemaRegistry,
+      );
+    }
+  }
+}
+
+function coercePolymorphicKeyString(
+  rawKey: unknown,
+  tableName: string,
+  keyColumn: string,
+): string {
+  if (typeof rawKey === 'string') {
+    if (rawKey.length === 0) {
+      throw new AppError(
+        'VALIDATION_ERROR',
+        `Polymorphic key "${keyColumn}" on table "${tableName}" cannot be empty`,
+        { table: tableName, field: keyColumn },
+      );
+    }
+    return rawKey;
+  }
+  if (
+    (typeof rawKey === 'number' && Number.isFinite(rawKey)) ||
+    typeof rawKey === 'bigint'
+  ) {
+    return String(rawKey);
+  }
+  throw new AppError(
+    'VALIDATION_ERROR',
+    `Polymorphic key "${keyColumn}" on table "${tableName}" must be a string or number`,
+    { table: tableName, field: keyColumn },
+  );
+}
+
+function validatePolymorphicTargetKeySyntax(
+  keyStr: string,
+  targetTableName: string,
+  sourceTableName: string,
+  keyColumn: string,
+  relationName: string,
+  schemaRegistry: SchemaRegistry,
+): void {
+  const targetTable = schemaRegistry.tables.get(targetTableName);
+  const pkName = targetTable?.primaryKey[0];
+  const pkCol = pkName !== undefined ? targetTable?.columns.get(pkName) : undefined;
+  if (!targetTable || targetTable.primaryKey.length !== 1 || !pkCol) {
+    throw new AppError(
+      'VALIDATION_ERROR',
+      `Invalid target table "${targetTableName}" for polymorphic relation "${relationName}"`,
+      { table: sourceTableName, field: keyColumn, targetTable: targetTableName },
+    );
+  }
+
+  const udt = pkCol.udtName.toLowerCase();
+  const dataType = pkCol.dataType.toLowerCase();
+  const isIntegerPk =
+    udt === 'int2' ||
+    udt === 'int4' ||
+    udt === 'int8' ||
+    dataType === 'smallint' ||
+    dataType === 'integer' ||
+    dataType === 'bigint';
+
+  if (
+    !isSyntacticallyValidPkValue(keyStr, pkCol) ||
+    (isIntegerPk && !CANONICAL_SIGNED_INT_PATTERN.test(keyStr))
+  ) {
+    throw new AppError(
+      'VALIDATION_ERROR',
+      `Invalid target id "${keyStr}" for table "${targetTableName}" on polymorphic relation "${relationName}"`,
+      { table: sourceTableName, field: keyColumn, targetTable: targetTableName },
+    );
+  }
+}
+
+function collectPreliminaryUpdatePermissionKeys(
+  scalarData: Record<string, unknown>,
+  tableSchema: TableSchema,
+  allowedFields: ReadonlySet<string> | '*',
+  allowEmptyScalarUpdate: boolean,
+): string[] {
+  const isSystemUsers = tableSchema.name === 'system_users';
+  if (isSystemUsers) {
+    const rawPassword = Object.prototype.hasOwnProperty.call(scalarData, 'password')
+      ? scalarData.password
+      : undefined;
+    const rawPasswordHash = Object.prototype.hasOwnProperty.call(
+      scalarData,
+      'password_hash',
+    )
+      ? scalarData.password_hash
+      : undefined;
+    if (rawPassword !== undefined && rawPasswordHash !== undefined) {
+      throw new AppError(
+        'BAD_REQUEST',
+        'Cannot specify both "password" and "password_hash"',
+      );
+    }
+  }
+
+  const permissionKeys: string[] = [];
+  for (const [key, rawValue] of Object.entries(scalarData)) {
+    if (isSystemUsers && key === 'password') {
+      if (!isFieldAllowedInSet(allowedFields, tableSchema.name, 'password')) {
+        throw new AppError(
+          'VALIDATION_ERROR',
+          `Field "password" is not writable on table "${tableSchema.name}"`,
+          { table: tableSchema.name, field: 'password' },
+        );
+      }
+      if (rawValue !== undefined) {
+        permissionKeys.push('password');
+      }
+      continue;
+    }
+
+    const column = tableSchema.columns.get(key);
+    if (!column) {
+      throw new AppError(
+        'UNKNOWN_FIELD',
+        `Unknown column "${key}" on table "${tableSchema.name}"`,
+        { table: tableSchema.name, field: key },
+      );
+    }
+
+    if (!isFieldAllowedInSet(allowedFields, tableSchema.name, key)) {
+      throw new AppError(
+        'VALIDATION_ERROR',
+        `Field "${key}" is not writable on table "${tableSchema.name}"`,
+        { table: tableSchema.name, field: key },
+      );
+    }
+
+    if (rawValue !== undefined) {
+      permissionKeys.push(key);
+    }
+  }
+
+  if (!allowEmptyScalarUpdate && permissionKeys.length === 0) {
+    throw new AppError('BAD_REQUEST', 'Update payload cannot be empty');
+  }
+
+  return permissionKeys;
+}
+
+async function lockAndAuthorizeUpdateTargetRow(
+  trx: Transaction<DynamicDatabase>,
+  tableSchema: TableSchema,
+  tableIdent: ReturnType<typeof sql.id>,
+  pkColumn: string,
+  id: string,
+  permissionKeys: readonly string[],
+  decision: AccessDecision,
+  ctx: WriteContext,
+  maxDepth: number,
+): Promise<{
+  pkColumn: string;
+  ctid: string;
+  cleanedRow: Record<string, unknown>;
+  effectiveCheckFilter: FilterNode | null;
+}> {
+  if (!ctx.actor.isAdmin && decision.rules && decision.rules.length > 0) {
+    const rules = decision.rules;
+    const preUpdateFilters = resolveRuleScopedWriteFilters(
+      'update',
+      permissionKeys,
+      decision,
+      tableSchema.name,
+      false,
+    );
+
+    const ruleCaseSelects: RawBuilder<unknown>[] = [];
+    for (let i = 0; i < rules.length; i += 1) {
+      const rule = rules[i];
+      if (!rule || rule.rowFilter === null) {
+        ruleCaseSelects.push(sql`true AS ${sql.id(`__r${i}`)}`);
+      } else {
+        const ruleRowExpr = await compilePolicyFilter(
+          rule.rowFilter,
+          tableSchema,
+          ctx,
+          trx,
+          maxDepth,
+        );
+        ruleCaseSelects.push(
+          sql`(CASE WHEN (${ruleRowExpr}) THEN true ELSE false END) AS ${sql.id(
+            `__r${i}`,
+          )}`,
+        );
+      }
+    }
+
+    const lockPredicates: Expression<SqlBool>[] = [
+      sql<SqlBool>`${sql.id('t', pkColumn)} = ${id}`,
+    ];
+    if (preUpdateFilters.rowFilter !== null) {
+      const combinedRowExpr = await compilePolicyFilter(
+        preUpdateFilters.rowFilter,
+        tableSchema,
+        ctx,
+        trx,
+        maxDepth,
+      );
+      lockPredicates.push(sql<SqlBool>`(${combinedRowExpr})`);
+    }
+
+    const lockSelectCols = [
+      ...ruleCaseSelects,
+      sql`ctid::text AS ${sql.id(CTID_COLUMN_ALIAS)}`,
+      sql`${sql.id('t')}.*`,
+    ];
+
+    const lockResult = await sql<Record<string, unknown>>`SELECT ${sql.join(
+      lockSelectCols,
+      sql`, `,
+    )} FROM ${tableIdent} AS ${sql.id('t')} WHERE ${sql.join(
+      lockPredicates,
+      sql` AND `,
+    )} FOR UPDATE`.execute(trx);
+
+    const lockRow = lockResult.rows[0];
+    if (!lockRow) {
+      throw new AppError('NOT_FOUND');
+    }
+
+    const matchedRules = rules.filter(
+      (rule, idx) => rule.rowFilter === null || lockRow[`__r${idx}`] === true,
+    );
+    if (matchedRules.length === 0) {
+      throw new AppError('NOT_FOUND');
+    }
+
+    let effectiveCheckFilter: FilterNode | null;
+    if (permissionKeys.length === 0) {
+      effectiveCheckFilter = matchedRules.some((r) => r.checkFilter === null)
+        ? null
+        : combineFiltersWithOr(matchedRules.map((r) => r.checkFilter));
+    } else {
+      const perKeyCheckFilters: FilterNode[] = [];
+      for (const key of permissionKeys) {
+        const matchedRulesForKey = matchedRules.filter((r) =>
+          isFieldAllowedInSet(r.fields, tableSchema.name, key),
+        );
+        if (matchedRulesForKey.length === 0) {
+          throw new AppError('NOT_FOUND');
+        }
+        if (!matchedRulesForKey.some((r) => r.checkFilter === null)) {
+          const combinedKeyCheck = combineFiltersWithOr(
+            matchedRulesForKey.map((r) => r.checkFilter),
+          );
+          if (combinedKeyCheck) {
+            perKeyCheckFilters.push(combinedKeyCheck);
+          }
+        }
+      }
+      effectiveCheckFilter = combineFiltersWithAnd(perKeyCheckFilters);
+    }
+
+    const cleanedLockCopy: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(lockRow)) {
+      if (/^__r\d+$/.test(k)) {
+        continue;
+      }
+      setSafeProperty(cleanedLockCopy, k, v);
+    }
+    const extracted = extractCtidAndCleanRow(cleanedLockCopy);
+    return {
+      pkColumn,
+      ctid: extracted.ctid,
+      cleanedRow: extracted.cleanedRow,
+      effectiveCheckFilter,
+    };
+  }
+
+  const wherePredicates: Expression<SqlBool>[] = [
+    sql<SqlBool>`${sql.id('t', pkColumn)} = ${id}`,
+  ];
+  if (decision.rowFilter !== null) {
+    const rowExpr = await compilePolicyFilter(
+      decision.rowFilter,
+      tableSchema,
+      ctx,
+      trx,
+      maxDepth,
+    );
+    wherePredicates.push(sql<SqlBool>`(${rowExpr})`);
+  }
+
+  const lockOnlyResult = await sql<
+    Record<string, unknown>
+  >`SELECT ctid::text AS ${sql.id(CTID_COLUMN_ALIAS)}, * FROM ${tableIdent} AS ${sql.id(
+    't',
+  )} WHERE ${sql.join(wherePredicates, sql` AND `)} FOR UPDATE`.execute(trx);
+
+  const locked = lockOnlyResult.rows[0];
+  if (!locked) {
+    throw new AppError('NOT_FOUND');
+  }
+  const extracted = extractCtidAndCleanRow(locked);
+  return {
+    pkColumn,
+    ctid: extracted.ctid,
+    cleanedRow: extracted.cleanedRow,
+    effectiveCheckFilter: decision.checkFilter,
+  };
+}
+
+function matchForeignKeyErrorToM2OPath(
+  err: unknown,
+  tableSchema: TableSchema,
+  m2oPathBySourceColumn: ReadonlyMap<string, { path: string; targetTable: string }>,
+): { path: string; targetTable: string } | null {
+  if (m2oPathBySourceColumn.size === 0 || typeof err !== 'object' || err === null) {
+    return null;
+  }
+  const pgCode = (err as { code?: unknown }).code;
+  const pgConstraint = (err as { constraint?: unknown }).constraint;
+  if (pgCode !== '23503' || typeof pgConstraint !== 'string') {
+    return null;
+  }
+  const matchedFk = tableSchema.foreignKeys.find(
+    (fk) => fk.constraintName === pgConstraint && fk.columns.length === 1,
+  );
+  const col = matchedFk?.columns[0];
+  if (!col) {
+    return null;
+  }
+  return m2oPathBySourceColumn.get(col) ?? null;
+}
+
+function normalizeFkAssignmentValue(rawVal: unknown): unknown {
+  if (typeof rawVal === 'bigint') {
+    return String(rawVal);
+  }
+  if (rawVal instanceof Date) {
+    return rawVal.toISOString();
+  }
+  return rawVal;
+}
+
+function coerceNestedRecordId(rawId: unknown, path: string): string {
+  if (typeof rawId === 'string' && rawId.length > 0) {
+    return rawId;
+  }
+  if (typeof rawId === 'number' && Number.isFinite(rawId)) {
+    return String(rawId);
+  }
+  if (typeof rawId === 'bigint') {
+    return String(rawId);
+  }
+  throw new AppError('BAD_REQUEST', 'Nested relation operation requires a valid id', {
+    path,
+  });
+}
+
+function extractIdFromScalarOrObject(
+  item: unknown,
+  pkColumnName: string,
+  path: string,
+): string {
+  if (isPlainObject(item)) {
+    const keys = Object.keys(item);
+    if (keys.length !== 1 || !Object.prototype.hasOwnProperty.call(item, pkColumnName)) {
+      throw new AppError(
+        'BAD_REQUEST',
+        `Expected an id or { "${pkColumnName}": ... } at "${path}"`,
+        { path },
+      );
+    }
+    return coerceNestedRecordId(item[pkColumnName], path);
+  }
+  return coerceNestedRecordId(item, path);
+}
+
+interface M2OStepOutcome {
+  fkValue: unknown;
+  outputValue: unknown;
+  events: WriteLifecycleEvent[];
+  deferredConnectProjection?: {
+    targetTable: TableSchema;
+    targetPkCol: string;
+    targetPkVal: string;
+  };
+}
+
+async function executeManyToOneNestedStep(
+  trx: Transaction<DynamicDatabase>,
+  rel: ManyToOneRelation,
+  rawValue: unknown,
+  ctx: WriteContext,
+  nestedPath: string,
+  nestedDepth: number,
+  maxDepth: number,
+): Promise<M2OStepOutcome> {
+  if (rawValue === null) {
+    return { fkValue: null, outputValue: null, events: [] };
+  }
+
+  const targetTable = ctx.schemaRegistry.tables.get(rel.targetTable);
+  if (
+    !targetTable ||
+    targetTable.isInternal ||
+    INTERNAL_SYSTEM_TABLES.has(targetTable.name)
+  ) {
+    throw new AppError('NOT_FOUND', undefined, {
+      path: nestedPath,
+    });
+  }
+
+  if (!isPlainObject(rawValue)) {
+    throw new AppError(
+      'BAD_REQUEST',
+      `Nested many-to-one relation "${rel.name}" must be a JSON object or null`,
+      { path: nestedPath, table: rel.targetTable },
+    );
+  }
+
+  const targetPk = targetTable.primaryKey[0] ?? 'id';
+  const rawKeys = Object.keys(rawValue);
+
+  // Check explicit action wrappers: { create: {...} }, { update: {...} }, { connect: ... }, { disconnect: true }
+  if (rawKeys.length === 1) {
+    if (
+      Object.prototype.hasOwnProperty.call(rawValue, 'disconnect') &&
+      !targetTable.columns.has('disconnect')
+    ) {
+      if (rawValue.disconnect !== true) {
+        throw new AppError(
+          'BAD_REQUEST',
+          `Nested "${rel.name}.disconnect" must be true`,
+          { path: nestedPath, table: rel.targetTable },
+        );
+      }
+      return { fkValue: null, outputValue: null, events: [] };
+    }
+
+    if (
+      Object.prototype.hasOwnProperty.call(rawValue, 'create') &&
+      !targetTable.columns.has('create')
+    ) {
+      if (!isPlainObject(rawValue.create)) {
+        throw new AppError(
+          'BAD_REQUEST',
+          `Nested "${rel.name}.create" must be a JSON object`,
+          { path: nestedPath, table: rel.targetTable },
+        );
+      }
+      const created = await executeWriteInternal(
+        trx,
+        { action: 'create', table: rel.targetTable, data: rawValue.create },
+        ctx,
+        nestedPath,
+        nestedDepth,
+      );
+      return {
+        fkValue: normalizeFkAssignmentValue(created.rawRow[rel.targetColumn]),
+        outputValue: created.record,
+        events: created.events,
+      };
+    }
+
+    if (
+      Object.prototype.hasOwnProperty.call(rawValue, 'connect') &&
+      !targetTable.columns.has('connect')
+    ) {
+      const connectId = extractIdFromScalarOrObject(
+        rawValue.connect,
+        targetPk,
+        nestedPath,
+      );
+      return buildM2OConnectOutcome(
+        trx,
+        targetTable,
+        targetPk,
+        rel.targetColumn,
+        connectId,
+        nestedPath,
+        ctx,
+        maxDepth,
+      );
+    }
+
+    if (
+      Object.prototype.hasOwnProperty.call(rawValue, 'update') &&
+      !targetTable.columns.has('update')
+    ) {
+      if (!isPlainObject(rawValue.update)) {
+        throw new AppError(
+          'BAD_REQUEST',
+          `Nested "${rel.name}.update" must be a JSON object`,
+          { path: nestedPath, table: rel.targetTable },
+        );
+      }
+      const updObj = rawValue.update;
+      const targetId = coerceNestedRecordId(updObj[targetPk], nestedPath);
+      const patchData = omitUndefinedAndKeys(updObj, [targetPk]);
+      if (Object.keys(patchData).length === 0) {
+        return buildM2OConnectOutcome(
+          trx,
+          targetTable,
+          targetPk,
+          rel.targetColumn,
+          targetId,
+          nestedPath,
+          ctx,
+          maxDepth,
+        );
+      }
+      const updated = await executeWriteInternal(
+        trx,
+        { action: 'update', table: rel.targetTable, id: targetId, data: patchData },
+        ctx,
+        nestedPath,
+        nestedDepth,
+      );
+      return {
+        fkValue: normalizeFkAssignmentValue(updated.rawRow[rel.targetColumn]),
+        outputValue: updated.record,
+        events: updated.events,
+      };
+    }
+  }
+
+  // Shorthand object: if `targetPk` is present -> connect or update; otherwise -> create
+  if (
+    Object.prototype.hasOwnProperty.call(rawValue, targetPk) &&
+    rawValue[targetPk] !== undefined
+  ) {
+    const targetId = coerceNestedRecordId(rawValue[targetPk], nestedPath);
+    const patchData = omitUndefinedAndKeys(rawValue, [targetPk]);
+
+    if (Object.keys(patchData).length === 0) {
+      return buildM2OConnectOutcome(
+        trx,
+        targetTable,
+        targetPk,
+        rel.targetColumn,
+        targetId,
+        nestedPath,
+        ctx,
+        maxDepth,
+      );
+    }
+
+    const updated = await executeWriteInternal(
+      trx,
+      { action: 'update', table: rel.targetTable, id: targetId, data: patchData },
+      ctx,
+      nestedPath,
+      nestedDepth,
+    );
+    return {
+      fkValue: normalizeFkAssignmentValue(updated.rawRow[rel.targetColumn]),
+      outputValue: updated.record,
+      events: updated.events,
+    };
+  }
+
+  const created = await executeWriteInternal(
+    trx,
+    { action: 'create', table: rel.targetTable, data: rawValue },
+    ctx,
+    nestedPath,
+    nestedDepth,
+  );
+  return {
+    fkValue: normalizeFkAssignmentValue(created.rawRow[rel.targetColumn]),
+    outputValue: created.record,
+    events: created.events,
+  };
+}
+
+async function buildM2OConnectOutcome(
+  trx: Transaction<DynamicDatabase>,
+  targetTable: TableSchema,
+  targetPk: string,
+  targetColumn: string,
+  connectId: string,
+  nestedPath: string,
+  ctx: WriteContext,
+  maxDepth: number,
+): Promise<M2OStepOutcome> {
+  const pkColSchema = targetTable.columns.get(targetPk);
+  if (!pkColSchema || !isSyntacticallyValidPkValue(connectId, pkColSchema)) {
+    throw new AppError(
+      'VALIDATION_ERROR',
+      `Invalid id "${connectId}" for table "${targetTable.name}"`,
+      { path: nestedPath, table: targetTable.name, field: targetPk },
+    );
+  }
+
+  let fkValue: unknown = connectId;
+  if (targetColumn !== targetPk) {
+    fkValue = await lookupColumnByPk(
+      trx,
+      targetTable,
+      targetPk,
+      connectId,
+      targetColumn,
+      nestedPath,
+      ctx,
+      maxDepth,
+    );
+  }
+
+  return {
+    fkValue,
+    outputValue: {},
+    events: [],
+    deferredConnectProjection: {
+      targetTable,
+      targetPkCol: targetPk,
+      targetPkVal: connectId,
+    },
+  };
+}
+
+async function lookupColumnByPk(
+  trx: Transaction<DynamicDatabase>,
+  table: TableSchema,
+  pkColumn: string,
+  pkVal: string,
+  desiredColumn: string,
+  path: string,
+  ctx: WriteContext,
+  maxDepth: number,
+): Promise<unknown> {
+  const readDecision = await ctx.accessGate.authorizeTableAction(
+    ctx.actor,
+    table.name,
+    'read',
+    trx,
+  );
+  if (
+    !readDecision.allowed ||
+    isRedactedOutputColumn(table.name, desiredColumn) ||
+    (readDecision.allowedFields !== '*' && !readDecision.allowedFields.has(desiredColumn))
+  ) {
+    throw new AppError('NOT_FOUND', undefined, { path });
+  }
+
+  const desiredColSchema = table.columns.get(desiredColumn);
+  if (!desiredColSchema) {
+    throw new AppError('NOT_FOUND', undefined, { path });
+  }
+
+  const selectItems = await buildReadableColumnSelectExpressions(
+    [desiredColSchema],
+    readDecision,
+    table,
+    ctx,
+    trx,
+    maxDepth,
+  );
+
+  const wherePredicates: Expression<SqlBool>[] = [
+    sql<SqlBool>`${sql.id('t', pkColumn)} = ${pkVal}`,
+  ];
+  if (readDecision.rowFilter !== null) {
+    const readRowExpr = await compilePolicyFilter(
+      readDecision.rowFilter,
+      table,
+      ctx,
+      trx,
+      maxDepth,
+    );
+    wherePredicates.push(sql<SqlBool>`(${readRowExpr})`);
+  }
+
+  const res = await sql<Record<string, unknown>>`
+    SELECT ${sql.join(selectItems, sql`, `)}
+    FROM ${sql.id(table.schemaName, table.name)} AS ${sql.id('t')}
+    WHERE ${sql.join(wherePredicates, sql` AND `)}
+    LIMIT 1
+  `.execute(trx);
+
+  const row = res.rows[0];
+  if (!row || row.__v0 === null || row.__v0 === undefined) {
+    throw new AppError('NOT_FOUND', undefined, { path });
+  }
+  return normalizeFkAssignmentValue(row.__v0);
+}
+
+async function verifyChildBelongsToParent(
+  trx: Transaction<DynamicDatabase>,
+  childTable: TableSchema,
+  childFkColumn: string,
+  parentKeyVal: unknown,
+  childId: string,
+  itemPath: string,
+): Promise<void> {
+  const childPk = requireSinglePkColumn(childTable, 'update');
+  const childPkCol = childTable.columns.get(childPk);
+  if (!childPkCol || !isSyntacticallyValidPkValue(childId, childPkCol)) {
+    throw new AppError('NOT_FOUND', undefined, {
+      path: itemPath,
+    });
+  }
+
+  const normalizedParentVal = normalizeFkAssignmentValue(parentKeyVal);
+  const res = await sql<{ matched: number }>`
+    SELECT 1 AS ${sql.id('matched')}
+    FROM ${sql.id(childTable.schemaName, childTable.name)}
+    WHERE ${sql.id(childPk)} = ${childId}
+      AND ${sql.id(childFkColumn)} = ${normalizedParentVal}
+    FOR UPDATE
+  `.execute(trx);
+
+  if (res.rows.length === 0) {
+    throw new AppError('NOT_FOUND', undefined, {
+      path: itemPath,
+    });
+  }
+}
+
+function assertNoNestedParentFkReassignment(
+  item: Record<string, unknown>,
+  childTable: TableSchema,
+  parentFkColumn: string,
+  parentRelName: string,
+  itemPath: string,
+): void {
+  for (const childRel of childTable.relations.values()) {
+    if (childRel.kind === 'many-to-one' && childRel.sourceColumn === parentFkColumn) {
+      if (
+        Object.prototype.hasOwnProperty.call(item, childRel.name) &&
+        item[childRel.name] !== undefined
+      ) {
+        throw new AppError(
+          'BAD_REQUEST',
+          `Cannot reassign parent foreign key "${parentFkColumn}" via nested relation "${childRel.name}" in nested "${parentRelName}"`,
+          { path: itemPath, table: childTable.name, field: childRel.name },
+        );
+      }
+    }
+  }
+}
+
+async function assertAnyTableMutationAllowed(
+  trx: Transaction<DynamicDatabase>,
+  ctx: WriteContext,
+  tableName: string,
+  actions: readonly ('create' | 'update' | 'delete')[],
+  path: string,
+): Promise<void> {
+  if (ctx.actor.isAdmin) {
+    return;
+  }
+  for (const action of actions) {
+    const decision = await ctx.accessGate.authorizeTableAction(
+      ctx.actor,
+      tableName,
+      action,
+      trx,
+    );
+    if (decision.allowed) {
+      return;
+    }
+  }
+  throw new AppError('NOT_FOUND', undefined, { path });
+}
+
+async function executeOneToManyNestedStep(
+  trx: Transaction<DynamicDatabase>,
+  parentTable: TableSchema,
+  parentSavedRow: Record<string, unknown>,
+  rel: OneToManyRelation,
+  rawValue: unknown,
+  ctx: WriteContext,
+  relBasePath: string,
+  currentDepth: number,
+  _maxDepth: number,
+): Promise<{ records: Array<Record<string, unknown>>; events: WriteLifecycleEvent[] }> {
+  const parentKeyVal = parentSavedRow[rel.sourceColumn];
+  if (parentKeyVal === undefined || parentKeyVal === null) {
+    throw new AppError(
+      'BAD_REQUEST',
+      `Parent key "${rel.sourceColumn}" on "${parentTable.name}" is null`,
+      { path: relBasePath, table: parentTable.name },
+    );
+  }
+
+  const childTable = ctx.schemaRegistry.tables.get(rel.targetTable);
+  if (
+    !childTable ||
+    childTable.isInternal ||
+    INTERNAL_SYSTEM_TABLES.has(childTable.name)
+  ) {
+    throw new AppError('NOT_FOUND', undefined, {
+      path: relBasePath,
+    });
+  }
+
+  const childPk = childTable.primaryKey[0] ?? 'id';
+  const normalizedParentKey = normalizeFkAssignmentValue(parentKeyVal);
+  const childRecords: Array<Record<string, unknown>> = [];
+  const events: WriteLifecycleEvent[] = [];
+  const nextDepth = currentDepth + 1;
+
+  const runO2MDeleteItem = async (
+    rawDeleteItem: unknown,
+    itemPath: string,
+  ): Promise<void> => {
+    try {
+      const delDecision = await ctx.accessGate.authorizeTableAction(
+        ctx.actor,
+        childTable.name,
+        'delete',
+        trx,
+      );
+      if (!delDecision.allowed) {
+        throw new AppError('NOT_FOUND', undefined, { path: itemPath });
+      }
+
+      let childId: string;
+      if (isPlainObject(rawDeleteItem)) {
+        const allowedKeys = new Set([childPk, '_delete']);
+        for (const k of Object.keys(rawDeleteItem)) {
+          if (!allowedKeys.has(k)) {
+            throw new AppError(
+              'BAD_REQUEST',
+              `Unexpected field "${k}" in nested delete item`,
+              { path: itemPath, table: childTable.name, field: k },
+            );
+          }
+        }
+        childId = coerceNestedRecordId(rawDeleteItem[childPk], itemPath);
+      } else {
+        childId = coerceNestedRecordId(rawDeleteItem, itemPath);
+      }
+
+      await verifyChildBelongsToParent(
+        trx,
+        childTable,
+        rel.targetColumn,
+        normalizedParentKey,
+        childId,
+        itemPath,
+      );
+
+      const deleted = await executeWriteInternal(
+        trx,
+        { action: 'delete', table: childTable.name, id: childId },
+        ctx,
+        itemPath,
+        nextDepth,
+      );
+      events.push(...deleted.events);
+    } catch (err) {
+      throw mapNestedWriteError(err, itemPath, childTable.name);
+    }
+  };
+
+  const runO2MUpdateItem = async (
+    rawUpdateItem: unknown,
+    itemPath: string,
+  ): Promise<void> => {
+    try {
+      const updDecision = await ctx.accessGate.authorizeTableAction(
+        ctx.actor,
+        childTable.name,
+        'update',
+        trx,
+      );
+      if (!updDecision.allowed) {
+        throw new AppError('NOT_FOUND', undefined, { path: itemPath });
+      }
+
+      if (!isPlainObject(rawUpdateItem)) {
+        throw new AppError(
+          'BAD_REQUEST',
+          `Nested update item at "${itemPath}" must be a JSON object`,
+          { path: itemPath, table: childTable.name },
+        );
+      }
+
+      const childId = coerceNestedRecordId(rawUpdateItem[childPk], itemPath);
+
+      await verifyChildBelongsToParent(
+        trx,
+        childTable,
+        rel.targetColumn,
+        normalizedParentKey,
+        childId,
+        itemPath,
+      );
+
+      if (
+        Object.prototype.hasOwnProperty.call(rawUpdateItem, rel.targetColumn) &&
+        rawUpdateItem[rel.targetColumn] !== undefined &&
+        String(rawUpdateItem[rel.targetColumn]) !== String(normalizedParentKey)
+      ) {
+        throw new AppError(
+          'BAD_REQUEST',
+          `Cannot reassign parent foreign key "${rel.targetColumn}" in nested "${rel.name}" update`,
+          { path: itemPath, table: childTable.name, field: rel.targetColumn },
+        );
+      }
+      assertNoNestedParentFkReassignment(
+        rawUpdateItem,
+        childTable,
+        rel.targetColumn,
+        rel.name,
+        itemPath,
+      );
+
+      const patchData = omitUndefinedAndKeys(rawUpdateItem, [childPk, '_delete']);
+      const updated = await executeWriteInternal(
+        trx,
+        { action: 'update', table: childTable.name, id: childId, data: patchData },
+        ctx,
+        itemPath,
+        nextDepth,
+      );
+      childRecords.push(updated.record);
+      events.push(...updated.events);
+    } catch (err) {
+      throw mapNestedWriteError(err, itemPath, childTable.name);
+    }
+  };
+
+  const runO2MCreateItem = async (
+    rawCreateItem: unknown,
+    itemPath: string,
+  ): Promise<void> => {
+    try {
+      const crtDecision = await ctx.accessGate.authorizeTableAction(
+        ctx.actor,
+        childTable.name,
+        'create',
+        trx,
+      );
+      if (!crtDecision.allowed) {
+        throw new AppError('NOT_FOUND', undefined, { path: itemPath });
+      }
+
+      if (!isPlainObject(rawCreateItem)) {
+        throw new AppError(
+          'BAD_REQUEST',
+          `Nested create item at "${itemPath}" must be a JSON object`,
+          { path: itemPath, table: childTable.name },
+        );
+      }
+
+      if (
+        Object.prototype.hasOwnProperty.call(rawCreateItem, rel.targetColumn) &&
+        rawCreateItem[rel.targetColumn] !== undefined &&
+        String(rawCreateItem[rel.targetColumn]) !== String(normalizedParentKey)
+      ) {
+        throw new AppError(
+          'BAD_REQUEST',
+          `Conflicting parent foreign key "${rel.targetColumn}" in nested "${rel.name}" create`,
+          { path: itemPath, table: childTable.name, field: rel.targetColumn },
+        );
+      }
+      assertNoNestedParentFkReassignment(
+        rawCreateItem,
+        childTable,
+        rel.targetColumn,
+        rel.name,
+        itemPath,
+      );
+
+      const createData: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(rawCreateItem)) {
+        if (v !== undefined) {
+          setSafeProperty(createData, k, v);
+        }
+      }
+      setSafeProperty(createData, rel.targetColumn, normalizedParentKey);
+
+      const created = await executeWriteInternal(
+        trx,
+        { action: 'create', table: childTable.name, data: createData },
+        ctx,
+        itemPath,
+        nextDepth,
+      );
+      childRecords.push(created.record);
+      events.push(...created.events);
+    } catch (err) {
+      throw mapNestedWriteError(err, itemPath, childTable.name);
+    }
+  };
+
+  if (Array.isArray(rawValue)) {
+    if (rawValue.length === 0) {
+      await assertAnyTableMutationAllowed(
+        trx,
+        ctx,
+        childTable.name,
+        ['create', 'update', 'delete'],
+        relBasePath,
+      );
+      return { records: childRecords, events };
+    }
+
+    for (let i = 0; i < rawValue.length; i += 1) {
+      const item: unknown = rawValue[i];
+      const itemPath = `${relBasePath}[${i}]`;
+      if (!isPlainObject(item)) {
+        await assertAnyTableMutationAllowed(
+          trx,
+          ctx,
+          childTable.name,
+          ['create', 'update', 'delete'],
+          itemPath,
+        );
+        throw new AppError(
+          'BAD_REQUEST',
+          `Nested "${rel.name}" item at "${itemPath}" must be a JSON object`,
+          { path: itemPath, table: childTable.name },
+        );
+      }
+
+      if (item._delete !== undefined && typeof item._delete !== 'boolean') {
+        await assertAnyTableMutationAllowed(
+          trx,
+          ctx,
+          childTable.name,
+          ['create', 'update', 'delete'],
+          itemPath,
+        );
+        throw new AppError('BAD_REQUEST', '"_delete" must be a boolean', {
+          path: itemPath,
+          table: childTable.name,
+        });
+      }
+
+      if (item._delete === true) {
+        await runO2MDeleteItem(item, itemPath);
+        continue;
+      }
+
+      if (
+        Object.prototype.hasOwnProperty.call(item, childPk) &&
+        item[childPk] !== undefined
+      ) {
+        await runO2MUpdateItem(item, itemPath);
+      } else {
+        await runO2MCreateItem(omitUndefinedAndKeys(item, ['_delete']), itemPath);
+      }
+    }
+
+    return { records: childRecords, events };
+  }
+
+  if (isPlainObject(rawValue)) {
+    await assertAnyTableMutationAllowed(
+      trx,
+      ctx,
+      childTable.name,
+      ['create', 'update', 'delete'],
+      relBasePath,
+    );
+
+    const allowedActionKeys = new Set(['create', 'update', 'delete']);
+    const providedKeys = Object.keys(rawValue).filter((k) => rawValue[k] !== undefined);
+    if (providedKeys.length === 0) {
+      throw new AppError(
+        'BAD_REQUEST',
+        `Nested "${rel.name}" action object cannot be empty`,
+        { path: relBasePath, table: childTable.name },
+      );
+    }
+    for (const k of providedKeys) {
+      if (!allowedActionKeys.has(k)) {
+        throw new AppError(
+          'BAD_REQUEST',
+          `Unsupported action "${k}" in nested one-to-many relation "${rel.name}"`,
+          { path: relBasePath, table: childTable.name, action: k },
+        );
+      }
+    }
+
+    if (rawValue.delete !== undefined) {
+      if (!Array.isArray(rawValue.delete)) {
+        throw new AppError(
+          'BAD_REQUEST',
+          `Nested "${rel.name}.delete" must be an array`,
+          { path: `${relBasePath}.delete`, table: childTable.name },
+        );
+      }
+      for (let i = 0; i < rawValue.delete.length; i += 1) {
+        await runO2MDeleteItem(rawValue.delete[i], `${relBasePath}.delete[${i}]`);
+      }
+    }
+
+    if (rawValue.update !== undefined) {
+      if (!Array.isArray(rawValue.update)) {
+        throw new AppError(
+          'BAD_REQUEST',
+          `Nested "${rel.name}.update" must be an array`,
+          { path: `${relBasePath}.update`, table: childTable.name },
+        );
+      }
+      for (let i = 0; i < rawValue.update.length; i += 1) {
+        await runO2MUpdateItem(rawValue.update[i], `${relBasePath}.update[${i}]`);
+      }
+    }
+
+    if (rawValue.create !== undefined) {
+      if (!Array.isArray(rawValue.create)) {
+        throw new AppError(
+          'BAD_REQUEST',
+          `Nested "${rel.name}.create" must be an array`,
+          { path: `${relBasePath}.create`, table: childTable.name },
+        );
+      }
+      for (let i = 0; i < rawValue.create.length; i += 1) {
+        await runO2MCreateItem(rawValue.create[i], `${relBasePath}.create[${i}]`);
+      }
+    }
+
+    return { records: childRecords, events };
+  }
+
+  await assertAnyTableMutationAllowed(
+    trx,
+    ctx,
+    childTable.name,
+    ['create', 'update', 'delete'],
+    relBasePath,
+  );
+
+  throw new AppError(
+    'BAD_REQUEST',
+    `Nested one-to-many relation "${rel.name}" must be an array or action object`,
+    { path: relBasePath, table: childTable.name },
+  );
+}
+
+async function executeManyToManyNestedStep(
+  trx: Transaction<DynamicDatabase>,
+  parentTable: TableSchema,
+  parentSavedRow: Record<string, unknown>,
+  rel: ManyToManyRelation,
+  rawValue: unknown,
+  ctx: WriteContext,
+  relBasePath: string,
+  currentDepth: number,
+  maxDepth: number,
+): Promise<{ records: Array<Record<string, unknown>>; events: WriteLifecycleEvent[] }> {
+  const parentKeyVal = parentSavedRow[rel.sourceColumn];
+  if (parentKeyVal === undefined || parentKeyVal === null) {
+    throw new AppError(
+      'BAD_REQUEST',
+      `Parent key "${rel.sourceColumn}" on "${parentTable.name}" is null`,
+      { path: relBasePath, table: parentTable.name },
+    );
+  }
+
+  const targetTable = ctx.schemaRegistry.tables.get(rel.targetTable);
+  const junctionTable = ctx.schemaRegistry.tables.get(rel.junctionTable);
+  if (
+    !targetTable ||
+    targetTable.isInternal ||
+    INTERNAL_SYSTEM_TABLES.has(targetTable.name) ||
+    !junctionTable ||
+    junctionTable.isInternal ||
+    INTERNAL_SYSTEM_TABLES.has(junctionTable.name)
+  ) {
+    throw new AppError('NOT_FOUND', undefined, {
+      path: relBasePath,
+    });
+  }
+
+  const targetPk = targetTable.primaryKey[0] ?? 'id';
+  const targetPkCol = targetTable.columns.get(targetPk);
+  const normalizedParentKey = normalizeFkAssignmentValue(parentKeyVal);
+  const records: Array<Record<string, unknown>> = [];
+  const events: WriteLifecycleEvent[] = [];
+  const nextDepth = currentDepth + 1;
+
+  const ensureJunctionLink = async (
+    targetKeyVal: unknown,
+    itemPath: string,
+  ): Promise<void> => {
+    const normalizedTargetKey = normalizeFkAssignmentValue(targetKeyVal);
+    const linkData: Record<string, unknown> = {};
+    setSafeProperty(linkData, rel.junctionSourceColumn, normalizedParentKey);
+    setSafeProperty(linkData, rel.junctionTargetColumn, normalizedTargetKey);
+
+    // Always authorize junction `create` + field & check rules FIRST even if link already exists
+    const junctionCreateDecision = await ctx.accessGate.authorizeTableAction(
+      ctx.actor,
+      junctionTable.name,
+      'create',
+      trx,
+    );
+    if (!junctionCreateDecision.allowed) {
+      throw new AppError('NOT_FOUND', undefined, { path: itemPath });
+    }
+    if (junctionTable.isView) {
+      throw new AppError('READ_ONLY_VIEW', `View "${junctionTable.name}" is read-only`, {
+        path: itemPath,
+        table: junctionTable.name,
+      });
+    }
+
+    const { permissionKeys } = await validateAndPrepareWriteData(
+      linkData,
+      junctionTable,
+      junctionCreateDecision.allowedFields,
+      'create',
+      false,
+      ctx.schemaRegistry,
+    );
+    const scopedJunctionFilters = resolveRuleScopedWriteFilters(
+      'create',
+      permissionKeys,
+      junctionCreateDecision,
+      junctionTable.name,
+      ctx.actor.isAdmin,
+    );
+
+    const existsRes = await sql<Record<string, unknown>>`
+      SELECT ctid::text AS ${sql.id(CTID_COLUMN_ALIAS)}
+      FROM ${sql.id(junctionTable.schemaName, junctionTable.name)}
+      WHERE ${sql.id(rel.junctionSourceColumn)} = ${normalizedParentKey}
+        AND ${sql.id(rel.junctionTargetColumn)} = ${normalizedTargetKey}
+      FOR UPDATE
+    `.execute(trx);
+
+    const existingJunctionRow = existsRes.rows[0];
+    if (existingJunctionRow) {
+      const existingCtid = existingJunctionRow[CTID_COLUMN_ALIAS];
+      if (
+        typeof existingCtid === 'string' &&
+        scopedJunctionFilters.checkFilter !== null
+      ) {
+        await verifyAfterSaveCheckFilter(
+          trx,
+          junctionTable,
+          existingCtid,
+          scopedJunctionFilters.checkFilter,
+          ctx,
+          maxDepth,
+        );
+      }
+      return;
+    }
+
+    const linked = await executeWriteInternal(
+      trx,
+      { action: 'create', table: junctionTable.name, data: linkData },
+      ctx,
+      itemPath,
+      nextDepth,
+    );
+    events.push(...linked.events);
+  };
+
+  const removeJunctionLink = async (
+    targetKeyVal: unknown,
+    itemPath: string,
+  ): Promise<void> => {
+    const normalizedTargetKey = normalizeFkAssignmentValue(targetKeyVal);
+    try {
+      const delOutcome = await executeFilterDeleteInTransaction(
+        trx,
+        {
+          table: junctionTable.name,
+          filter: {
+            _and: [
+              { [rel.junctionSourceColumn]: { _equals: normalizedParentKey } },
+              { [rel.junctionTargetColumn]: { _equals: normalizedTargetKey } },
+            ],
+          },
+        },
+        ctx,
+        { enforceFilterFieldVisibility: false },
+      );
+      if (delOutcome.deletedCount === 0) {
+        throw new AppError('NOT_FOUND', undefined, { path: itemPath });
+      }
+      events.push(...delOutcome.events);
+    } catch (err) {
+      throw mapNestedWriteError(err, itemPath, junctionTable.name);
+    }
+  };
+
+  const validateAndResolveTargetKey = async (
+    targetId: string,
+    itemPath: string,
+  ): Promise<unknown> => {
+    if (!targetPkCol || !isSyntacticallyValidPkValue(targetId, targetPkCol)) {
+      throw new AppError(
+        'VALIDATION_ERROR',
+        `Invalid id "${targetId}" for table "${targetTable.name}"`,
+        { path: itemPath, table: targetTable.name, field: targetPk },
+      );
+    }
+    if (rel.targetColumn === targetPk) {
+      return targetId;
+    }
+    return lookupColumnByPk(
+      trx,
+      targetTable,
+      targetPk,
+      targetId,
+      rel.targetColumn,
+      itemPath,
+      ctx,
+      maxDepth,
+    );
+  };
+
+  const runM2MDisconnectItem = async (
+    rawItem: unknown,
+    itemPath: string,
+  ): Promise<void> => {
+    try {
+      const juncDelDecision = await ctx.accessGate.authorizeTableAction(
+        ctx.actor,
+        junctionTable.name,
+        'delete',
+        trx,
+      );
+      if (!juncDelDecision.allowed) {
+        throw new AppError('NOT_FOUND', undefined, { path: itemPath });
+      }
+
+      let targetId: string;
+      if (isPlainObject(rawItem)) {
+        const allowed = new Set([targetPk, '_disconnect']);
+        for (const k of Object.keys(rawItem)) {
+          if (!allowed.has(k)) {
+            throw new AppError(
+              'BAD_REQUEST',
+              `Unexpected field "${k}" in nested disconnect item`,
+              { path: itemPath, table: targetTable.name, field: k },
+            );
+          }
+        }
+        targetId = coerceNestedRecordId(rawItem[targetPk], itemPath);
+      } else {
+        targetId = coerceNestedRecordId(rawItem, itemPath);
+      }
+
+      if (!targetPkCol || !isSyntacticallyValidPkValue(targetId, targetPkCol)) {
+        throw new AppError('NOT_FOUND', undefined, { path: itemPath });
+      }
+
+      const targetKeyVal =
+        rel.targetColumn === targetPk
+          ? targetId
+          : await lookupColumnByPk(
+              trx,
+              targetTable,
+              targetPk,
+              targetId,
+              rel.targetColumn,
+              itemPath,
+              ctx,
+              maxDepth,
+            );
+      await removeJunctionLink(targetKeyVal, itemPath);
+    } catch (err) {
+      throw mapNestedWriteError(err, itemPath, targetTable.name);
+    }
+  };
+
+  const runM2MDeleteItem = async (rawItem: unknown, itemPath: string): Promise<void> => {
+    try {
+      const juncDelDecision = await ctx.accessGate.authorizeTableAction(
+        ctx.actor,
+        junctionTable.name,
+        'delete',
+        trx,
+      );
+      const targetDelDecision = await ctx.accessGate.authorizeTableAction(
+        ctx.actor,
+        targetTable.name,
+        'delete',
+        trx,
+      );
+      if (!juncDelDecision.allowed || !targetDelDecision.allowed) {
+        throw new AppError('NOT_FOUND', undefined, { path: itemPath });
+      }
+
+      let targetId: string;
+      if (isPlainObject(rawItem)) {
+        const allowed = new Set([targetPk, '_delete']);
+        for (const k of Object.keys(rawItem)) {
+          if (!allowed.has(k)) {
+            throw new AppError(
+              'BAD_REQUEST',
+              `Unexpected field "${k}" in nested delete item`,
+              { path: itemPath, table: targetTable.name, field: k },
+            );
+          }
+        }
+        targetId = coerceNestedRecordId(rawItem[targetPk], itemPath);
+      } else {
+        targetId = coerceNestedRecordId(rawItem, itemPath);
+      }
+
+      if (!targetPkCol || !isSyntacticallyValidPkValue(targetId, targetPkCol)) {
+        throw new AppError('NOT_FOUND', undefined, {
+          path: itemPath,
+        });
+      }
+
+      const targetKeyVal =
+        rel.targetColumn === targetPk
+          ? targetId
+          : await lookupColumnByPk(
+              trx,
+              targetTable,
+              targetPk,
+              targetId,
+              rel.targetColumn,
+              itemPath,
+              ctx,
+              maxDepth,
+            );
+      await removeJunctionLink(targetKeyVal, itemPath);
+
+      const deleted = await executeWriteInternal(
+        trx,
+        { action: 'delete', table: targetTable.name, id: targetId },
+        ctx,
+        itemPath,
+        nextDepth,
+      );
+      events.push(...deleted.events);
+    } catch (err) {
+      throw mapNestedWriteError(err, itemPath, targetTable.name);
+    }
+  };
+
+  const runM2MConnectItem = async (rawItem: unknown, itemPath: string): Promise<void> => {
+    try {
+      const juncCreateDecision = await ctx.accessGate.authorizeTableAction(
+        ctx.actor,
+        junctionTable.name,
+        'create',
+        trx,
+      );
+      if (!juncCreateDecision.allowed) {
+        throw new AppError('NOT_FOUND', undefined, { path: itemPath });
+      }
+
+      const targetId = extractIdFromScalarOrObject(rawItem, targetPk, itemPath);
+      const targetKeyVal = await validateAndResolveTargetKey(targetId, itemPath);
+      await ensureJunctionLink(targetKeyVal, itemPath);
+
+      const projected = await projectExistingRowByPkForCaller(
+        trx,
+        targetTable,
+        targetPk,
+        targetId,
+        ctx,
+        maxDepth,
+      );
+      records.push(projected);
+    } catch (err) {
+      throw mapNestedWriteError(err, itemPath, targetTable.name);
+    }
+  };
+
+  const runM2MUpdateItem = async (rawItem: unknown, itemPath: string): Promise<void> => {
+    try {
+      const juncCreateDecision = await ctx.accessGate.authorizeTableAction(
+        ctx.actor,
+        junctionTable.name,
+        'create',
+        trx,
+      );
+      const targetUpdDecision = await ctx.accessGate.authorizeTableAction(
+        ctx.actor,
+        targetTable.name,
+        'update',
+        trx,
+      );
+      if (!juncCreateDecision.allowed || !targetUpdDecision.allowed) {
+        throw new AppError('NOT_FOUND', undefined, { path: itemPath });
+      }
+
+      if (!isPlainObject(rawItem)) {
+        throw new AppError(
+          'BAD_REQUEST',
+          `Nested update item at "${itemPath}" must be a JSON object`,
+          { path: itemPath, table: targetTable.name },
+        );
+      }
+      const targetId = coerceNestedRecordId(rawItem[targetPk], itemPath);
+      const patchData = omitUndefinedAndKeys(rawItem, [
+        targetPk,
+        '_disconnect',
+        '_delete',
+      ]);
+      const updated = await executeWriteInternal(
+        trx,
+        { action: 'update', table: targetTable.name, id: targetId, data: patchData },
+        ctx,
+        itemPath,
+        nextDepth,
+      );
+      events.push(...updated.events);
+
+      await ensureJunctionLink(updated.rawRow[rel.targetColumn], itemPath);
+      records.push(updated.record);
+    } catch (err) {
+      throw mapNestedWriteError(err, itemPath, targetTable.name);
+    }
+  };
+
+  const runM2MCreateItem = async (rawItem: unknown, itemPath: string): Promise<void> => {
+    try {
+      const juncCreateDecision = await ctx.accessGate.authorizeTableAction(
+        ctx.actor,
+        junctionTable.name,
+        'create',
+        trx,
+      );
+      const targetCreateDecision = await ctx.accessGate.authorizeTableAction(
+        ctx.actor,
+        targetTable.name,
+        'create',
+        trx,
+      );
+      if (!juncCreateDecision.allowed || !targetCreateDecision.allowed) {
+        throw new AppError('NOT_FOUND', undefined, { path: itemPath });
+      }
+
+      if (!isPlainObject(rawItem)) {
+        throw new AppError(
+          'BAD_REQUEST',
+          `Nested create item at "${itemPath}" must be a JSON object`,
+          { path: itemPath, table: targetTable.name },
+        );
+      }
+      const created = await executeWriteInternal(
+        trx,
+        { action: 'create', table: targetTable.name, data: rawItem },
+        ctx,
+        itemPath,
+        nextDepth,
+      );
+      events.push(...created.events);
+
+      await ensureJunctionLink(created.rawRow[rel.targetColumn], itemPath);
+      records.push(created.record);
+    } catch (err) {
+      throw mapNestedWriteError(err, itemPath, targetTable.name);
+    }
+  };
+
+  if (Array.isArray(rawValue)) {
+    if (rawValue.length === 0) {
+      await assertAnyTableMutationAllowed(
+        trx,
+        ctx,
+        junctionTable.name,
+        ['create', 'delete'],
+        relBasePath,
+      );
+      return { records, events };
+    }
+
+    for (let i = 0; i < rawValue.length; i += 1) {
+      const item: unknown = rawValue[i];
+      const itemPath = `${relBasePath}[${i}]`;
+      if (!isPlainObject(item)) {
+        await assertAnyTableMutationAllowed(
+          trx,
+          ctx,
+          junctionTable.name,
+          ['create', 'delete'],
+          itemPath,
+        );
+        throw new AppError(
+          'BAD_REQUEST',
+          `Nested "${rel.name}" item at "${itemPath}" must be a JSON object`,
+          { path: itemPath, table: targetTable.name },
+        );
+      }
+
+      if (item._disconnect !== undefined && typeof item._disconnect !== 'boolean') {
+        await assertAnyTableMutationAllowed(
+          trx,
+          ctx,
+          junctionTable.name,
+          ['create', 'delete'],
+          itemPath,
+        );
+        throw new AppError('BAD_REQUEST', '"_disconnect" must be a boolean', {
+          path: itemPath,
+          table: targetTable.name,
+        });
+      }
+      if (item._delete !== undefined && typeof item._delete !== 'boolean') {
+        await assertAnyTableMutationAllowed(
+          trx,
+          ctx,
+          junctionTable.name,
+          ['create', 'delete'],
+          itemPath,
+        );
+        throw new AppError('BAD_REQUEST', '"_delete" must be a boolean', {
+          path: itemPath,
+          table: targetTable.name,
+        });
+      }
+      if (item._disconnect === true && item._delete === true) {
+        await assertAnyTableMutationAllowed(
+          trx,
+          ctx,
+          junctionTable.name,
+          ['create', 'delete'],
+          itemPath,
+        );
+        throw new AppError(
+          'BAD_REQUEST',
+          'Cannot specify both "_disconnect" and "_delete" on the same item',
+          { path: itemPath, table: targetTable.name },
+        );
+      }
+
+      if (item._disconnect === true) {
+        await runM2MDisconnectItem(item, itemPath);
+        continue;
+      }
+
+      if (item._delete === true) {
+        await runM2MDeleteItem(item, itemPath);
+        continue;
+      }
+
+      if (
+        Object.prototype.hasOwnProperty.call(item, targetPk) &&
+        item[targetPk] !== undefined
+      ) {
+        const patchData = omitUndefinedAndKeys(item, [
+          targetPk,
+          '_disconnect',
+          '_delete',
+        ]);
+        if (Object.keys(patchData).length === 0) {
+          await runM2MConnectItem({ [targetPk]: item[targetPk] }, itemPath);
+        } else {
+          await runM2MUpdateItem(item, itemPath);
+        }
+      } else {
+        await runM2MCreateItem(
+          omitUndefinedAndKeys(item, ['_disconnect', '_delete']),
+          itemPath,
+        );
+      }
+    }
+
+    return { records, events };
+  }
+
+  if (isPlainObject(rawValue)) {
+    await assertAnyTableMutationAllowed(
+      trx,
+      ctx,
+      junctionTable.name,
+      ['create', 'delete'],
+      relBasePath,
+    );
+
+    const allowedActionKeys = new Set([
+      'create',
+      'connect',
+      'update',
+      'disconnect',
+      'delete',
+    ]);
+    const providedKeys = Object.keys(rawValue).filter((k) => rawValue[k] !== undefined);
+    if (providedKeys.length === 0) {
+      throw new AppError(
+        'BAD_REQUEST',
+        `Nested "${rel.name}" action object cannot be empty`,
+        { path: relBasePath, table: targetTable.name },
+      );
+    }
+    for (const k of providedKeys) {
+      if (!allowedActionKeys.has(k)) {
+        throw new AppError(
+          'BAD_REQUEST',
+          `Unsupported action "${k}" in nested many-to-many relation "${rel.name}"`,
+          { path: relBasePath, table: targetTable.name, action: k },
+        );
+      }
+    }
+
+    if (rawValue.disconnect !== undefined) {
+      if (!Array.isArray(rawValue.disconnect)) {
+        throw new AppError(
+          'BAD_REQUEST',
+          `Nested "${rel.name}.disconnect" must be an array`,
+          { path: `${relBasePath}.disconnect`, table: targetTable.name },
+        );
+      }
+      for (let i = 0; i < rawValue.disconnect.length; i += 1) {
+        await runM2MDisconnectItem(
+          rawValue.disconnect[i],
+          `${relBasePath}.disconnect[${i}]`,
+        );
+      }
+    }
+
+    if (rawValue.delete !== undefined) {
+      if (!Array.isArray(rawValue.delete)) {
+        throw new AppError(
+          'BAD_REQUEST',
+          `Nested "${rel.name}.delete" must be an array`,
+          { path: `${relBasePath}.delete`, table: targetTable.name },
+        );
+      }
+      for (let i = 0; i < rawValue.delete.length; i += 1) {
+        await runM2MDeleteItem(rawValue.delete[i], `${relBasePath}.delete[${i}]`);
+      }
+    }
+
+    if (rawValue.connect !== undefined) {
+      if (!Array.isArray(rawValue.connect)) {
+        throw new AppError(
+          'BAD_REQUEST',
+          `Nested "${rel.name}.connect" must be an array`,
+          { path: `${relBasePath}.connect`, table: targetTable.name },
+        );
+      }
+      for (let i = 0; i < rawValue.connect.length; i += 1) {
+        await runM2MConnectItem(rawValue.connect[i], `${relBasePath}.connect[${i}]`);
+      }
+    }
+
+    if (rawValue.update !== undefined) {
+      if (!Array.isArray(rawValue.update)) {
+        throw new AppError(
+          'BAD_REQUEST',
+          `Nested "${rel.name}.update" must be an array`,
+          { path: `${relBasePath}.update`, table: targetTable.name },
+        );
+      }
+      for (let i = 0; i < rawValue.update.length; i += 1) {
+        await runM2MUpdateItem(rawValue.update[i], `${relBasePath}.update[${i}]`);
+      }
+    }
+
+    if (rawValue.create !== undefined) {
+      if (!Array.isArray(rawValue.create)) {
+        throw new AppError(
+          'BAD_REQUEST',
+          `Nested "${rel.name}.create" must be an array`,
+          { path: `${relBasePath}.create`, table: targetTable.name },
+        );
+      }
+      for (let i = 0; i < rawValue.create.length; i += 1) {
+        await runM2MCreateItem(rawValue.create[i], `${relBasePath}.create[${i}]`);
+      }
+    }
+
+    return { records, events };
+  }
+
+  await assertAnyTableMutationAllowed(
+    trx,
+    ctx,
+    junctionTable.name,
+    ['create', 'delete'],
+    relBasePath,
+  );
+
+  throw new AppError(
+    'BAD_REQUEST',
+    `Nested many-to-many relation "${rel.name}" must be an array or action object`,
+    { path: relBasePath, table: targetTable.name },
+  );
+}
+
+async function projectExistingRowByPkForCaller(
+  trx: Transaction<DynamicDatabase>,
+  tableSchema: TableSchema,
+  pkColumn: string,
+  pkVal: string,
+  ctx: WriteContext,
+  maxDepth: number,
+): Promise<Record<string, unknown>> {
+  const readDecision = await ctx.accessGate.authorizeTableAction(
+    ctx.actor,
+    tableSchema.name,
+    'read',
+    trx,
+  );
+
+  if (!readDecision.allowed) {
+    return {};
+  }
+
+  const readableColumns = getReadableColumns(tableSchema, readDecision);
+  if (readableColumns.length === 0) {
+    return {};
+  }
+
+  const selectItems = await buildReadableColumnSelectExpressions(
+    readableColumns,
+    readDecision,
+    tableSchema,
+    ctx,
+    trx,
+    maxDepth,
+  );
+
+  const wherePredicates: Expression<SqlBool>[] = [
+    sql<SqlBool>`${sql.id('t', pkColumn)} = ${pkVal}`,
+  ];
+
+  if (readDecision.rowFilter !== null) {
+    const readRowExpr = await compilePolicyFilter(
+      readDecision.rowFilter,
+      tableSchema,
+      ctx,
+      trx,
+      maxDepth,
+    );
+    wherePredicates.push(sql<SqlBool>`(${readRowExpr})`);
+  }
+
+  const tableIdent = sql.id(tableSchema.schemaName, tableSchema.name);
+  const projResult = await sql<Record<string, unknown>>`SELECT ${sql.join(
+    selectItems,
+    sql`, `,
+  )} FROM ${tableIdent} AS ${sql.id('t')} WHERE ${sql.join(
+    wherePredicates,
+    sql` AND `,
+  )} LIMIT 1`.execute(trx);
+
+  const projRow = projResult.rows[0];
+  if (!projRow) {
     return {};
   }
 
   return normalizeIndexedRow(projRow, readableColumns, '__v');
+}
+
+function omitUndefinedAndKeys(
+  source: Record<string, unknown>,
+  excludedKeys: readonly string[],
+): Record<string, unknown> {
+  const excluded = new Set(excludedKeys);
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(source)) {
+    if (v === undefined || excluded.has(k)) {
+      continue;
+    }
+    setSafeProperty(out, k, v);
+  }
+  return out;
 }
 
 function normalizeReturnedRow(

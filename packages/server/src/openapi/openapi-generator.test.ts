@@ -666,6 +666,314 @@ describe('generateOpenApiDocument', () => {
     expect(schemas.SystemUsersRow?.properties.password).toBeUndefined();
     expect(schemas.SystemUsersRow?.properties.password_hash).toBeUndefined();
   });
+
+  it('documents many-to-any in /system/schema/relationships and nested relation inputs on <Table>WriteInput', () => {
+    const registry = createFixtureRegistry();
+    const authorsTable = createTable(
+      {
+        name: 'authors',
+        routePath: '/authors',
+        routeSlug: 'authors',
+        primaryKey: ['id'],
+      },
+      [
+        createColumn({
+          name: 'id',
+          dataType: 'bigint',
+          udtName: 'int8',
+          jsonType: 'string',
+          isPrimaryKey: true,
+          isLargeInteger: true,
+        }),
+        createColumn({ name: 'name' }),
+      ],
+    );
+    const commentsTable = createTable(
+      {
+        name: 'comments',
+        routePath: '/comments',
+        routeSlug: 'comments',
+        primaryKey: ['id'],
+      },
+      [
+        createColumn({
+          name: 'id',
+          dataType: 'bigint',
+          udtName: 'int8',
+          jsonType: 'string',
+          isPrimaryKey: true,
+          isLargeInteger: true,
+        }),
+        createColumn({
+          name: 'post_id',
+          dataType: 'bigint',
+          udtName: 'int8',
+          jsonType: 'string',
+          isLargeInteger: true,
+        }),
+        createColumn({ name: 'body' }),
+      ],
+    );
+    const tagsTable = createTable(
+      {
+        name: 'tags',
+        routePath: '/tags',
+        routeSlug: 'tags',
+        primaryKey: ['id'],
+      },
+      [
+        createColumn({
+          name: 'id',
+          dataType: 'integer',
+          udtName: 'int4',
+          jsonType: 'integer',
+          isPrimaryKey: true,
+        }),
+        createColumn({ name: 'name' }),
+      ],
+    );
+
+    const basePosts = registry.tables.get('posts');
+    if (!basePosts) {
+      throw new Error('Expected posts table');
+    }
+    const postsWithRelations = createTable(
+      {
+        name: 'posts',
+        routePath: '/posts',
+        routeSlug: 'posts',
+        primaryKey: ['id'],
+        relations: new Map([
+          [
+            'author',
+            {
+              kind: 'many-to-one',
+              name: 'author',
+              sourceTable: 'posts',
+              sourceColumn: 'author_id',
+              targetTable: 'authors',
+              targetColumn: 'id',
+            },
+          ],
+          [
+            'comments',
+            {
+              kind: 'one-to-many',
+              name: 'comments',
+              sourceTable: 'posts',
+              sourceColumn: 'id',
+              targetTable: 'comments',
+              targetColumn: 'post_id',
+            },
+          ],
+          [
+            'tags',
+            {
+              kind: 'many-to-many',
+              name: 'tags',
+              sourceTable: 'posts',
+              sourceColumn: 'id',
+              junctionTable: 'post_tags',
+              junctionSourceColumn: 'post_id',
+              junctionTargetColumn: 'tag_id',
+              targetTable: 'tags',
+              targetColumn: 'id',
+            },
+          ],
+          [
+            'subject',
+            {
+              kind: 'many-to-any',
+              name: 'subject',
+              sourceTable: 'posts',
+              typeColumn: 'subject_table',
+              keyColumn: 'subject_id',
+              allowedTables: ['authors', 'tags'],
+            },
+          ],
+        ]),
+      },
+      [
+        ...Array.from(basePosts.columns.values()),
+        createColumn({
+          name: 'author_id',
+          dataType: 'bigint',
+          udtName: 'int8',
+          jsonType: 'string',
+          isNullable: true,
+          isLargeInteger: true,
+        }),
+      ],
+    );
+
+    const nextTables = new Map(registry.tables);
+    nextTables.set('posts', postsWithRelations);
+    nextTables.set('authors', authorsTable);
+    nextTables.set('comments', commentsTable);
+    nextTables.set('tags', tagsTable);
+
+    const nextUserRouteMap = new Map(registry.userRouteMap);
+    nextUserRouteMap.set('posts', postsWithRelations);
+    nextUserRouteMap.set('authors', authorsTable);
+    nextUserRouteMap.set('comments', commentsTable);
+    nextUserRouteMap.set('tags', tagsTable);
+
+    const doc = generateOpenApiDocument({
+      ...registry,
+      tables: nextTables,
+      userRouteMap: nextUserRouteMap,
+    });
+
+    const paths = doc.paths as Record<string, Record<string, unknown>>;
+    const relPost = paths['/system/schema/relationships']?.post as {
+      requestBody: {
+        content: {
+          'application/json': {
+            schema: { oneOf: Array<{ properties: { kind: { enum: string[] } } }> };
+          };
+        };
+      };
+    };
+    const relationshipKinds = relPost.requestBody.content[
+      'application/json'
+    ].schema.oneOf.flatMap((item) => item.properties.kind.enum);
+    expect(relationshipKinds).toEqual(['many-to-one', 'many-to-many', 'many-to-any']);
+
+    const schemas = (
+      doc.components as {
+        schemas: Record<string, { properties: Record<string, unknown> }>;
+      }
+    ).schemas;
+    const postsWriteProps = schemas.PostsWriteInput?.properties ?? {};
+    expect(postsWriteProps.author).toBeDefined();
+    expect(postsWriteProps.comments).toBeDefined();
+    expect(postsWriteProps.tags).toBeDefined();
+    expect(postsWriteProps.subject).toBeUndefined();
+  });
+
+  it('handles mutual circular relations (authors <-> posts) and self-referential tables without recursion errors and conceals unpermitted nested write relations', async () => {
+    const authorsTable = createTable(
+      {
+        name: 'authors',
+        routePath: '/authors',
+        routeSlug: 'authors',
+        primaryKey: ['id'],
+        relations: new Map([
+          [
+            'posts',
+            {
+              kind: 'one-to-many',
+              name: 'posts',
+              sourceTable: 'authors',
+              sourceColumn: 'id',
+              targetTable: 'posts',
+              targetColumn: 'author_id',
+            },
+          ],
+          [
+            'mentor',
+            {
+              kind: 'many-to-one',
+              name: 'mentor',
+              sourceTable: 'authors',
+              sourceColumn: 'mentor_id',
+              targetTable: 'authors',
+              targetColumn: 'id',
+            },
+          ],
+        ]),
+      },
+      [
+        createColumn({ name: 'id', isPrimaryKey: true }),
+        createColumn({ name: 'mentor_id', isNullable: true }),
+        createColumn({ name: 'name' }),
+      ],
+    );
+
+    const postsTable = createTable(
+      {
+        name: 'posts',
+        routePath: '/posts',
+        routeSlug: 'posts',
+        primaryKey: ['id'],
+        relations: new Map([
+          [
+            'author',
+            {
+              kind: 'many-to-one',
+              name: 'author',
+              sourceTable: 'posts',
+              sourceColumn: 'author_id',
+              targetTable: 'authors',
+              targetColumn: 'id',
+            },
+          ],
+        ]),
+      },
+      [
+        createColumn({ name: 'id', isPrimaryKey: true }),
+        createColumn({ name: 'author_id', isNullable: true }),
+        createColumn({ name: 'title' }),
+      ],
+    );
+
+    const circularRegistry: SchemaRegistry = {
+      schemaName: 'public',
+      tables: new Map([
+        ['authors', authorsTable],
+        ['posts', postsTable],
+      ]),
+      userRouteMap: new Map([
+        ['authors', authorsTable],
+        ['posts', postsTable],
+      ]),
+      systemRouteMap: new Map(),
+      warnings: [],
+      refreshedAt: '2026-11-29T00:00:00.000Z',
+    };
+
+    const unscopedDoc = generateOpenApiDocument(circularRegistry);
+    const unscopedSchemas = (
+      unscopedDoc.components as {
+        schemas: Record<string, { properties: Record<string, unknown> }>;
+      }
+    ).schemas;
+    expect(unscopedSchemas.AuthorsWriteInput?.properties.posts).toBeDefined();
+    expect(unscopedSchemas.AuthorsWriteInput?.properties.mentor).toBeDefined();
+    expect(unscopedSchemas.PostsWriteInput?.properties.author).toBeDefined();
+
+    // Scoped caller who can create/read posts (including author_id) WITHOUT any access to authors:
+    // `author` relation property on PostsWriteInput must be concealed!
+    const scopedGate = createAccessGate({
+      bootstrapOpenAccess: false,
+      policyProvider: {
+        getRulesForActor: (_actor, table, action) => {
+          if (table === 'posts' && (action === 'read' || action === 'create')) {
+            return [{ table: 'posts', action, fields: ['id', 'title', 'author_id'] }];
+          }
+          return [];
+        },
+        canPerformSystemAction: (_actor, action) =>
+          action === 'health' || action === 'openapi',
+      },
+    });
+
+    const scopedDoc = await generateScopedOpenApiDocument(circularRegistry, scopedGate, {
+      userId: '00000000-0000-0000-0000-000000000077',
+      isAdmin: false,
+      roleIds: [],
+    });
+    const scopedSchemas = (
+      scopedDoc.components as {
+        schemas: Record<string, { properties: Record<string, unknown> }>;
+      }
+    ).schemas;
+    expect(scopedSchemas.AuthorsRow).toBeUndefined();
+    expect(scopedSchemas.AuthorsWriteInput).toBeUndefined();
+    expect(scopedSchemas.PostsWriteInput?.properties.title).toBeDefined();
+    expect(scopedSchemas.PostsWriteInput?.properties.author_id).toBeDefined();
+    expect(scopedSchemas.PostsWriteInput?.properties.author).toBeUndefined();
+  });
 });
 
 describe('generateScopedOpenApiDocument', () => {

@@ -151,4 +151,56 @@ describe('parseFilterInput', () => {
       '_in/_notIn array exceeds maximum length of 5000',
     );
   });
+
+  it('parses polymorphic _table pseudo-field comparisons inside relation filters', () => {
+    const ast = parseFilterInput({
+      subject: {
+        _table: { _equals: 'posts' },
+        title: { _containsInsensitive: 'launch' },
+      },
+    });
+    expect(ast).toEqual({
+      kind: 'relation',
+      relation: 'subject',
+      filter: {
+        kind: 'logical',
+        operator: '_and',
+        children: [
+          { kind: 'comparison', field: '_table', operator: '_equals', value: 'posts' },
+          {
+            kind: 'comparison',
+            field: 'title',
+            operator: '_containsInsensitive',
+            value: 'launch',
+          },
+        ],
+      },
+    });
+
+    // Also supports standalone `_table` comparison (e.g. inside `deep.subject._filter` or real `_table` column)
+    expect(parseFilterInput({ _table: { _in: ['posts', 'projects'] } })).toEqual({
+      kind: 'comparison',
+      field: '_table',
+      operator: '_in',
+      value: ['posts', 'projects'],
+    });
+
+    // Rejects invalid `_table` shapes and `_table` used as a comparison operator
+    expect(() => parseFilterInput({ _table: 'posts' })).toThrow(FilterParseError);
+    expect(() => parseFilterInput({ _table: { foo: { _equals: 'bar' } } })).toThrow(
+      FilterParseError,
+    );
+    expect(() => parseFilterInput({ _table: { _and: [{ _equals: 'posts' }] } })).toThrow(
+      FilterParseError,
+    );
+    expect(() => parseFilterInput({ title: { _table: 'posts' } })).toThrow(
+      FilterParseError,
+    );
+    expect(() =>
+      parseFilterInput({ title: { _equals: 'hi', _table: { _equals: 'posts' } } }),
+    ).toThrow(FilterParseError);
+    expect(() => parseFilterInput({ _unknownRootOp: { _equals: 'x' } })).toThrow(
+      FilterParseError,
+    );
+  });
 });

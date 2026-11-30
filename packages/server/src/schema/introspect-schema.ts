@@ -5,9 +5,11 @@ import { AppError } from '../errors/app-error.js';
 import type {
   ColumnSchema,
   ForeignKeyMetadata,
+  ManyToAnyRelation,
   ManyToManyRelation,
   ManyToOneRelation,
   OneToManyRelation,
+  PolymorphicRelationConfig,
   RelationSchema,
   SchemaRegistry,
   SchemaWarning,
@@ -15,6 +17,10 @@ import type {
 } from './schema-types.js';
 
 const SYSTEM_PREFIX = 'system_';
+
+export interface IntrospectSchemaOptions {
+  polymorphicRelations?: readonly PolymorphicRelationConfig[];
+}
 
 export function assertUserCreatableTableName(name: string): void {
   if (name.toLowerCase().startsWith(SYSTEM_PREFIX)) {
@@ -27,6 +33,7 @@ export function assertUserCreatableTableName(name: string): void {
 export async function introspectSchema(
   dbClient: DatabaseClient,
   schemaName = 'public',
+  options?: IntrospectSchemaOptions,
 ): Promise<SchemaRegistry> {
   const catalog = await dbClient.withTimeout(async (trx) => {
     const tablesRes = await sql<RawTableRow>`
@@ -143,12 +150,45 @@ export async function introspectSchema(
         AND i.indpred IS NULL
     `.execute(trx);
 
+    const hasSystemRelationsTable = tablesRes.rows.some(
+      (r) =>
+        r.table_name === 'system_relations' && (r.relkind === 'r' || r.relkind === 'p'),
+    );
+    const systemRelationsColNames = new Set(
+      columnsRes.rows
+        .filter((c) => c.table_name === 'system_relations')
+        .map((c) => c.column_name),
+    );
+    const canQuerySystemRelations =
+      hasSystemRelationsTable &&
+      systemRelationsColNames.has('name') &&
+      systemRelationsColNames.has('source_table') &&
+      systemRelationsColNames.has('type_column') &&
+      systemRelationsColNames.has('key_column') &&
+      systemRelationsColNames.has('allowed_tables');
+
+    const systemRelationsRows: RawSystemRelationRow[] = canQuerySystemRelations
+      ? (
+          await sql<RawSystemRelationRow>`
+            SELECT
+              name,
+              source_table,
+              type_column,
+              key_column,
+              allowed_tables
+            FROM ${sql.id(schemaName, 'system_relations')}
+            ORDER BY source_table ASC, name ASC
+          `.execute(trx)
+        ).rows
+      : [];
+
     return {
       tables: tablesRes.rows,
       columns: columnsRes.rows,
       enums: enumsRes.rows,
       constraints: constraintsRes.rows,
       indexes: indexesRes.rows,
+      systemRelations: systemRelationsRows,
     };
   });
 
@@ -334,6 +374,91 @@ export async function introspectSchema(
     const dst = mutableTables.get(fk.targetTable);
     return Boolean(src && dst && !src.schema.isInternal && !dst.schema.isInternal);
   });
+
+  // 0. Many-to-any (polymorphic) relations from system_relations and options.polymorphicRelations
+  const mergedPolymorphicConfigs: PolymorphicRelationConfig[] = [];
+  const seenPolymorphicKeys = new Set<string>();
+
+  for (const row of catalog.systemRelations) {
+    const dedupKey = `${row.source_table}.${row.name}`;
+    if (!seenPolymorphicKeys.has(dedupKey)) {
+      seenPolymorphicKeys.add(dedupKey);
+      mergedPolymorphicConfigs.push({
+        name: row.name,
+        sourceTable: row.source_table,
+        typeColumn: row.type_column,
+        keyColumn: row.key_column,
+        allowedTables: Array.isArray(row.allowed_tables) ? row.allowed_tables : [],
+      });
+    }
+  }
+
+  if (options?.polymorphicRelations) {
+    for (const cfg of options.polymorphicRelations) {
+      const dedupKey = `${cfg.sourceTable}.${cfg.name}`;
+      if (!seenPolymorphicKeys.has(dedupKey)) {
+        seenPolymorphicKeys.add(dedupKey);
+        mergedPolymorphicConfigs.push(cfg);
+      }
+    }
+  }
+
+  for (const poly of mergedPolymorphicConfigs) {
+    const sourceEntry = mutableTables.get(poly.sourceTable);
+    if (!sourceEntry || sourceEntry.schema.isInternal) {
+      continue;
+    }
+
+    const typeColumn = poly.typeColumn ?? `${poly.name}_table`;
+    const keyColumn = poly.keyColumn ?? `${poly.name}_id`;
+    const typeColSchema = sourceEntry.schema.columns.get(typeColumn);
+    const keyColSchema = sourceEntry.schema.columns.get(keyColumn);
+
+    if (
+      !poly.name ||
+      poly.name.startsWith('_') ||
+      sourceEntry.schema.columns.has(poly.name) ||
+      sourceEntry.relations.has(poly.name) ||
+      !typeColSchema ||
+      !keyColSchema ||
+      !isTextCompatiblePolymorphicUdt(typeColSchema.udtName) ||
+      !isTextCompatiblePolymorphicUdt(keyColSchema.udtName)
+    ) {
+      continue;
+    }
+
+    const validAllowedTables: string[] = [];
+    const seenTargets = new Set<string>();
+    for (const targetName of poly.allowedTables) {
+      if (seenTargets.has(targetName)) {
+        continue;
+      }
+      const targetEntry = mutableTables.get(targetName);
+      if (
+        targetEntry &&
+        !targetEntry.schema.isInternal &&
+        targetEntry.schema.primaryKey.length === 1
+      ) {
+        seenTargets.add(targetName);
+        validAllowedTables.push(targetName);
+      }
+    }
+
+    if (validAllowedTables.length === 0) {
+      continue;
+    }
+
+    const m2aRelation: ManyToAnyRelation = {
+      kind: 'many-to-any',
+      name: poly.name,
+      sourceTable: poly.sourceTable,
+      typeColumn,
+      keyColumn,
+      allowedTables: validAllowedTables,
+    };
+
+    sourceEntry.relations.set(poly.name, m2aRelation);
+  }
 
   // 1. Many-to-one (M2O) relations on sourceTable
   // Pre-count preferred M2O names per source table to detect ambiguous names
@@ -580,6 +705,11 @@ function mapColumnJsonType(
   }
 }
 
+function isTextCompatiblePolymorphicUdt(udtName: string): boolean {
+  const lower = udtName.toLowerCase();
+  return lower === 'text' || lower === 'varchar' || lower === 'bpchar';
+}
+
 function isLeadingPrefix(fkCols: string[], indexCols: string[]): boolean {
   if (fkCols.length === 0 || indexCols.length < fkCols.length) {
     return false;
@@ -661,4 +791,12 @@ interface RawConstraintRow {
 interface RawIndexRow {
   table_name: string;
   key_columns: string[];
+}
+
+interface RawSystemRelationRow {
+  name: string;
+  source_table: string;
+  type_column: string;
+  key_column: string;
+  allowed_tables: string[];
 }

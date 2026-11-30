@@ -245,7 +245,7 @@ function parseFilterObject(
       continue;
     }
 
-    if (key.startsWith('_')) {
+    if (key.startsWith('_') && key !== '_table') {
       throw new FilterParseError(`Unknown filter operator "${key}"`, `${path}.${key}`);
     }
 
@@ -261,14 +261,22 @@ function parseFilterObject(
       throw new FilterParseError(`Filter on "${key}" cannot be empty`, `${path}.${key}`);
     }
 
-    const allOperators = subEntries.every(([subKey]) => subKey.startsWith('_'));
-    const anyOperators = subEntries.some(
-      ([subKey]) =>
-        subKey.startsWith('_') &&
-        subKey !== '_and' &&
-        subKey !== '_or' &&
-        subKey !== '_not',
-    );
+    const isOperatorLikeSubKey = (subKey: string): boolean =>
+      subKey.startsWith('_') &&
+      subKey !== '_and' &&
+      subKey !== '_or' &&
+      subKey !== '_not' &&
+      subKey !== '_table';
+
+    const allOperators = subEntries.every(([subKey]) => isOperatorLikeSubKey(subKey));
+    const anyOperators = subEntries.some(([subKey]) => isOperatorLikeSubKey(subKey));
+
+    if (key === '_table' && !(allOperators && anyOperators)) {
+      throw new FilterParseError(
+        'Filter on "_table" must be a comparison operator object',
+        `${path}.${key}`,
+      );
+    }
 
     if (allOperators && anyOperators) {
       for (const [opKey, opVal] of subEntries) {

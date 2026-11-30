@@ -5,6 +5,7 @@ import { AppError } from '../errors/app-error.js';
 import type {
   ColumnSchema,
   ForeignKeyMetadata,
+  PolymorphicRelationConfig,
   RelationSchema,
   SchemaRegistry,
   SchemaWarning,
@@ -18,6 +19,7 @@ import {
   assertValidIdentifier,
   assertValidUserTableName,
   buildDefaultValueSql,
+  buildEscapedStringLiteralSql,
   buildManagedColumnTypeSql,
   buildMatchingFkColumnTypeSql,
   buildOnDeleteSql,
@@ -106,6 +108,15 @@ export type CreateRelationshipRequest =
       junctionTable?: string;
       sourceColumn?: string;
       targetColumn?: string;
+    }
+  | {
+      kind: 'many-to-any';
+      name: string;
+      sourceTable: string;
+      typeColumn?: string;
+      keyColumn?: string;
+      allowedTables: string[];
+      nullable?: boolean;
     };
 
 export interface DeleteRelationshipOptions {
@@ -182,6 +193,16 @@ export type CreateRelationshipResult =
       sourceColumn: string;
       targetColumn: string;
       relations: RelationSchema[];
+    }
+  | {
+      kind: 'many-to-any';
+      name: string;
+      sourceTable: string;
+      typeColumn: string;
+      keyColumn: string;
+      allowedTables: string[];
+      constraintName: string;
+      relations: RelationSchema[];
     };
 
 export interface DeleteRelationshipResult {
@@ -189,6 +210,7 @@ export interface DeleteRelationshipResult {
   table: string;
   constraintName: string;
   droppedColumn: string | null;
+  droppedColumns?: string[];
 }
 
 export interface InspectManagedSchemaOptions {
@@ -200,6 +222,7 @@ export interface SchemaManagerDependencies {
   getSchemaRegistry: () => SchemaRegistry;
   refreshSchema: () => Promise<SchemaRegistry>;
   enableSystemTables?: boolean;
+  polymorphicRelations?: PolymorphicRelationConfig[];
 }
 
 export interface SchemaManager {
@@ -761,6 +784,517 @@ async function syncSystemPoliciesForTableChange(
   }
 }
 
+interface StoredSystemRelationRow {
+  name: string;
+  source_table: string;
+  type_column: string;
+  key_column: string;
+  allowed_tables: string[];
+}
+
+function canUseSystemRelationsTable(liveRegistry: SchemaRegistry): boolean {
+  const tbl = liveRegistry.tables.get('system_relations');
+  return Boolean(
+    tbl &&
+    !tbl.isView &&
+    tbl.columns.has('name') &&
+    tbl.columns.has('source_table') &&
+    tbl.columns.has('type_column') &&
+    tbl.columns.has('key_column') &&
+    tbl.columns.has('allowed_tables'),
+  );
+}
+
+function buildM2ACheckExprSql(
+  typeCol: string,
+  keyCol: string,
+  allowedTables: readonly string[],
+): RawBuilder<unknown> {
+  const allowedLiterals = allowedTables.map((t) => buildEscapedStringLiteralSql(t));
+  return sql`((${sql.id(typeCol)} IS NULL AND ${sql.id(keyCol)} IS NULL) OR (${sql.id(
+    typeCol,
+  )} IS NOT NULL AND ${sql.id(keyCol)} IS NOT NULL AND ${sql.id(
+    typeCol,
+  )} IN (${sql.join(allowedLiterals, sql`, `)})))`;
+}
+
+async function findManagedM2ACheckConstraints(
+  trx: Transaction<DynamicDatabase>,
+  schemaName: string,
+  currentTableName: string,
+  candidateSourceNames: readonly string[],
+  relationName: string,
+): Promise<string[]> {
+  const checkRes = await sql<{ constraint_name: string }>`
+    SELECT con.conname AS constraint_name
+    FROM pg_catalog.pg_constraint con
+    JOIN pg_catalog.pg_class c ON c.oid = con.conrelid
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = ${schemaName}
+      AND c.relname = ${currentTableName}
+      AND con.contype = 'c'
+    ORDER BY con.conname ASC
+  `.execute(trx);
+
+  const prefixes = candidateSourceNames.map((srcName) =>
+    buildSafeIdentifierBase([srcName, relationName, 'm2a_check']),
+  );
+
+  const matched: string[] = [];
+  for (const row of checkRes.rows) {
+    const conName = row.constraint_name;
+    const isManaged = prefixes.some((prefix) => {
+      if (conName === prefix) {
+        return true;
+      }
+      if (!conName.startsWith(`${prefix}_`)) {
+        return false;
+      }
+      const suffix = conName.slice(prefix.length + 1);
+      return /^\d+$/.test(suffix);
+    });
+    if (isManaged) {
+      matched.push(conName);
+    }
+  }
+
+  return matched;
+}
+
+async function syncPolymorphicRelationsForTableRename(
+  trx: Transaction<DynamicDatabase>,
+  schemaName: string,
+  liveRegistry: SchemaRegistry,
+  polymorphicStore: PolymorphicRelationConfig[] | undefined,
+  oldName: string,
+  newName: string,
+): Promise<void> {
+  if (canUseSystemRelationsTable(liveRegistry)) {
+    const rowsRes = await sql<StoredSystemRelationRow>`
+      SELECT
+        name,
+        source_table,
+        type_column,
+        key_column,
+        allowed_tables
+      FROM ${sql.id(schemaName, 'system_relations')}
+      WHERE source_table = ${oldName}
+        OR ${oldName} = ANY(allowed_tables)
+      FOR UPDATE
+    `.execute(trx);
+
+    for (const row of rowsRes.rows) {
+      const effectiveSourceTable =
+        row.source_table === oldName ? newName : row.source_table;
+      const hadAllowedTarget = row.allowed_tables.includes(oldName);
+      const nextAllowed = Array.from(
+        new Set(row.allowed_tables.map((t) => (t === oldName ? newName : t))),
+      );
+
+      const sourceExists =
+        row.source_table === oldName ||
+        (liveRegistry.tables.has(row.source_table) &&
+          !liveRegistry.tables.get(row.source_table)?.isView);
+
+      if (sourceExists && (row.source_table === oldName || hadAllowedTarget)) {
+        const oldCheckCons = await findManagedM2ACheckConstraints(
+          trx,
+          schemaName,
+          effectiveSourceTable,
+          row.source_table === oldName ? [oldName, newName] : [effectiveSourceTable],
+          row.name,
+        );
+        for (const conName of oldCheckCons) {
+          const validCon = assertValidIdentifier(conName);
+          await sql`
+            ALTER TABLE ${sql.id(schemaName, effectiveSourceTable)}
+            DROP CONSTRAINT ${sql.id(validCon)}
+          `.execute(trx);
+        }
+
+        if (hadAllowedTarget) {
+          await sql`
+            UPDATE ${sql.id(schemaName, effectiveSourceTable)}
+            SET ${sql.id(row.type_column)} = ${newName}
+            WHERE ${sql.id(row.type_column)} = ${oldName}
+          `.execute(trx);
+        }
+
+        if (nextAllowed.length > 0) {
+          const nextConName = await allocateSchemaObjectName(
+            trx,
+            schemaName,
+            buildSafeIdentifierBase([effectiveSourceTable, row.name, 'm2a_check']),
+          );
+          await sql`
+            ALTER TABLE ${sql.id(schemaName, effectiveSourceTable)}
+            ADD CONSTRAINT ${sql.id(nextConName)}
+            CHECK (${buildM2ACheckExprSql(row.type_column, row.key_column, nextAllowed)})
+          `.execute(trx);
+        }
+      }
+
+      await sql`
+        UPDATE ${sql.id(schemaName, 'system_relations')}
+        SET
+          source_table = ${effectiveSourceTable},
+          allowed_tables = ${nextAllowed}
+        WHERE source_table = ${row.source_table}
+          AND name = ${row.name}
+      `.execute(trx);
+    }
+  }
+
+  if (polymorphicStore) {
+    for (const entry of polymorphicStore) {
+      if (entry.sourceTable === oldName) {
+        entry.sourceTable = newName;
+      }
+      if (entry.allowedTables.includes(oldName)) {
+        entry.allowedTables = Array.from(
+          new Set(entry.allowedTables.map((t) => (t === oldName ? newName : t))),
+        );
+      }
+    }
+  }
+}
+
+async function syncPolymorphicRelationsForTableDelete(
+  trx: Transaction<DynamicDatabase>,
+  schemaName: string,
+  liveRegistry: SchemaRegistry,
+  polymorphicStore: PolymorphicRelationConfig[] | undefined,
+  deletedTableName: string,
+): Promise<void> {
+  if (canUseSystemRelationsTable(liveRegistry)) {
+    await sql`
+      DELETE FROM ${sql.id(schemaName, 'system_relations')}
+      WHERE source_table = ${deletedTableName}
+    `.execute(trx);
+
+    const rowsRes = await sql<StoredSystemRelationRow>`
+      SELECT
+        name,
+        source_table,
+        type_column,
+        key_column,
+        allowed_tables
+      FROM ${sql.id(schemaName, 'system_relations')}
+      WHERE ${deletedTableName} = ANY(allowed_tables)
+      FOR UPDATE
+    `.execute(trx);
+
+    for (const row of rowsRes.rows) {
+      const nextAllowed = row.allowed_tables.filter((t) => t !== deletedTableName);
+      const srcTable = liveRegistry.tables.get(row.source_table);
+
+      if (srcTable && !srcTable.isView && row.source_table !== deletedTableName) {
+        const oldCheckCons = await findManagedM2ACheckConstraints(
+          trx,
+          schemaName,
+          row.source_table,
+          [row.source_table],
+          row.name,
+        );
+        for (const conName of oldCheckCons) {
+          const validCon = assertValidIdentifier(conName);
+          await sql`
+            ALTER TABLE ${sql.id(schemaName, row.source_table)}
+            DROP CONSTRAINT ${sql.id(validCon)}
+          `.execute(trx);
+        }
+
+        if (nextAllowed.length > 0) {
+          const orphanRefCheck = await sql<{ found: number }>`
+            SELECT 1 AS found
+            FROM ${sql.id(schemaName, row.source_table)}
+            WHERE ${sql.id(row.type_column)} = ${deletedTableName}
+            LIMIT 1
+          `.execute(trx);
+
+          if (orphanRefCheck.rows.length === 0) {
+            const nextConName = await allocateSchemaObjectName(
+              trx,
+              schemaName,
+              buildSafeIdentifierBase([row.source_table, row.name, 'm2a_check']),
+            );
+            await sql`
+              ALTER TABLE ${sql.id(schemaName, row.source_table)}
+              ADD CONSTRAINT ${sql.id(nextConName)}
+              CHECK (${buildM2ACheckExprSql(row.type_column, row.key_column, nextAllowed)})
+            `.execute(trx);
+          }
+        }
+      }
+
+      if (nextAllowed.length === 0) {
+        await sql`
+          DELETE FROM ${sql.id(schemaName, 'system_relations')}
+          WHERE source_table = ${row.source_table}
+            AND name = ${row.name}
+        `.execute(trx);
+      } else {
+        await sql`
+          UPDATE ${sql.id(schemaName, 'system_relations')}
+          SET allowed_tables = ${nextAllowed}
+          WHERE source_table = ${row.source_table}
+            AND name = ${row.name}
+        `.execute(trx);
+      }
+    }
+  }
+
+  if (polymorphicStore) {
+    for (let i = polymorphicStore.length - 1; i >= 0; i -= 1) {
+      const entry = polymorphicStore[i];
+      if (!entry) {
+        continue;
+      }
+      if (entry.sourceTable === deletedTableName) {
+        polymorphicStore.splice(i, 1);
+        continue;
+      }
+      if (entry.allowedTables.includes(deletedTableName)) {
+        entry.allowedTables = entry.allowedTables.filter((t) => t !== deletedTableName);
+        if (entry.allowedTables.length === 0) {
+          polymorphicStore.splice(i, 1);
+        }
+      }
+    }
+  }
+}
+
+async function listPolymorphicRelationsOnTable(
+  trx: Transaction<DynamicDatabase>,
+  schemaName: string,
+  liveRegistry: SchemaRegistry,
+  polymorphicStore: PolymorphicRelationConfig[] | undefined,
+  tableName: string,
+): Promise<StoredSystemRelationRow[]> {
+  const results: StoredSystemRelationRow[] = [];
+  const seenNames = new Set<string>();
+
+  if (canUseSystemRelationsTable(liveRegistry)) {
+    const res = await sql<StoredSystemRelationRow>`
+      SELECT
+        name,
+        source_table,
+        type_column,
+        key_column,
+        allowed_tables
+      FROM ${sql.id(schemaName, 'system_relations')}
+      WHERE source_table = ${tableName}
+      FOR UPDATE
+    `.execute(trx);
+    for (const row of res.rows) {
+      seenNames.add(row.name);
+      results.push(row);
+    }
+  }
+
+  if (polymorphicStore) {
+    for (const entry of polymorphicStore) {
+      if (entry.sourceTable !== tableName || seenNames.has(entry.name)) {
+        continue;
+      }
+      seenNames.add(entry.name);
+      results.push({
+        name: entry.name,
+        source_table: entry.sourceTable,
+        type_column: entry.typeColumn ?? `${entry.name}_table`,
+        key_column: entry.keyColumn ?? `${entry.name}_id`,
+        allowed_tables: [...entry.allowedTables],
+      });
+    }
+  }
+
+  return results;
+}
+
+async function syncPolymorphicRelationsForColumnRename(
+  trx: Transaction<DynamicDatabase>,
+  schemaName: string,
+  liveRegistry: SchemaRegistry,
+  polymorphicStore: PolymorphicRelationConfig[] | undefined,
+  tableName: string,
+  oldColumnName: string,
+  newColumnName: string,
+): Promise<void> {
+  const rebuiltCheckRelations = new Set<string>();
+
+  if (canUseSystemRelationsTable(liveRegistry)) {
+    const rowsRes = await sql<StoredSystemRelationRow>`
+      SELECT
+        name,
+        source_table,
+        type_column,
+        key_column,
+        allowed_tables
+      FROM ${sql.id(schemaName, 'system_relations')}
+      WHERE source_table = ${tableName}
+        AND (type_column = ${oldColumnName} OR key_column = ${oldColumnName})
+      FOR UPDATE
+    `.execute(trx);
+
+    for (const row of rowsRes.rows) {
+      const nextTypeCol =
+        row.type_column === oldColumnName ? newColumnName : row.type_column;
+      const nextKeyCol =
+        row.key_column === oldColumnName ? newColumnName : row.key_column;
+
+      const oldCheckCons = await findManagedM2ACheckConstraints(
+        trx,
+        schemaName,
+        tableName,
+        [tableName],
+        row.name,
+      );
+      for (const conName of oldCheckCons) {
+        const validCon = assertValidIdentifier(conName);
+        await sql`
+          ALTER TABLE ${sql.id(schemaName, tableName)}
+          DROP CONSTRAINT IF EXISTS ${sql.id(validCon)}
+        `.execute(trx);
+      }
+
+      if (row.allowed_tables.length > 0) {
+        const nextConName = await allocateSchemaObjectName(
+          trx,
+          schemaName,
+          buildSafeIdentifierBase([tableName, row.name, 'm2a_check']),
+        );
+        await sql`
+          ALTER TABLE ${sql.id(schemaName, tableName)}
+          ADD CONSTRAINT ${sql.id(nextConName)}
+          CHECK (${buildM2ACheckExprSql(nextTypeCol, nextKeyCol, row.allowed_tables)})
+        `.execute(trx);
+      }
+
+      await sql`
+        UPDATE ${sql.id(schemaName, 'system_relations')}
+        SET
+          type_column = ${nextTypeCol},
+          key_column = ${nextKeyCol}
+        WHERE source_table = ${tableName}
+          AND name = ${row.name}
+      `.execute(trx);
+
+      rebuiltCheckRelations.add(row.name);
+    }
+  }
+
+  if (polymorphicStore) {
+    for (const entry of polymorphicStore) {
+      if (entry.sourceTable !== tableName) {
+        continue;
+      }
+      const effectiveTypeCol = entry.typeColumn ?? `${entry.name}_table`;
+      const effectiveKeyCol = entry.keyColumn ?? `${entry.name}_id`;
+      const didMatch =
+        effectiveTypeCol === oldColumnName || effectiveKeyCol === oldColumnName;
+      if (!didMatch) {
+        continue;
+      }
+
+      const nextTypeCol =
+        effectiveTypeCol === oldColumnName ? newColumnName : effectiveTypeCol;
+      const nextKeyCol =
+        effectiveKeyCol === oldColumnName ? newColumnName : effectiveKeyCol;
+      entry.typeColumn = nextTypeCol;
+      entry.keyColumn = nextKeyCol;
+
+      if (!rebuiltCheckRelations.has(entry.name)) {
+        const oldCheckCons = await findManagedM2ACheckConstraints(
+          trx,
+          schemaName,
+          tableName,
+          [tableName],
+          entry.name,
+        );
+        if (oldCheckCons.length > 0) {
+          for (const conName of oldCheckCons) {
+            const validCon = assertValidIdentifier(conName);
+            await sql`
+              ALTER TABLE ${sql.id(schemaName, tableName)}
+              DROP CONSTRAINT IF EXISTS ${sql.id(validCon)}
+            `.execute(trx);
+          }
+          if (entry.allowedTables.length > 0) {
+            const nextConName = await allocateSchemaObjectName(
+              trx,
+              schemaName,
+              buildSafeIdentifierBase([tableName, entry.name, 'm2a_check']),
+            );
+            await sql`
+              ALTER TABLE ${sql.id(schemaName, tableName)}
+              ADD CONSTRAINT ${sql.id(nextConName)}
+              CHECK (${buildM2ACheckExprSql(nextTypeCol, nextKeyCol, entry.allowedTables)})
+            `.execute(trx);
+          }
+        }
+      }
+    }
+  }
+}
+
+async function syncPolymorphicRelationsForColumnDelete(
+  trx: Transaction<DynamicDatabase>,
+  schemaName: string,
+  liveRegistry: SchemaRegistry,
+  polymorphicStore: PolymorphicRelationConfig[] | undefined,
+  tableName: string,
+  deletedColumnName: string,
+): Promise<void> {
+  const affectedRelationNames = new Set<string>();
+
+  if (canUseSystemRelationsTable(liveRegistry)) {
+    const affectedRes = await sql<{ name: string }>`
+      DELETE FROM ${sql.id(schemaName, 'system_relations')}
+      WHERE source_table = ${tableName}
+        AND (type_column = ${deletedColumnName} OR key_column = ${deletedColumnName})
+      RETURNING name
+    `.execute(trx);
+    for (const row of affectedRes.rows) {
+      affectedRelationNames.add(row.name);
+    }
+  }
+
+  if (polymorphicStore) {
+    for (let i = polymorphicStore.length - 1; i >= 0; i -= 1) {
+      const entry = polymorphicStore[i];
+      if (!entry || entry.sourceTable !== tableName) {
+        continue;
+      }
+      const effectiveTypeCol = entry.typeColumn ?? `${entry.name}_table`;
+      const effectiveKeyCol = entry.keyColumn ?? `${entry.name}_id`;
+      if (
+        effectiveTypeCol === deletedColumnName ||
+        effectiveKeyCol === deletedColumnName
+      ) {
+        affectedRelationNames.add(entry.name);
+        polymorphicStore.splice(i, 1);
+      }
+    }
+  }
+
+  for (const relName of affectedRelationNames) {
+    const remainingCons = await findManagedM2ACheckConstraints(
+      trx,
+      schemaName,
+      tableName,
+      [tableName],
+      relName,
+    );
+    for (const conName of remainingCons) {
+      const validCon = assertValidIdentifier(conName);
+      await sql`
+        ALTER TABLE ${sql.id(schemaName, tableName)}
+        DROP CONSTRAINT IF EXISTS ${sql.id(validCon)}
+      `.execute(trx);
+    }
+  }
+}
+
 function extractPgEnumDefaultLabel(defaultExpr: string): string | null {
   let trimmed = defaultExpr.trim();
   while (trimmed.startsWith('(') && trimmed.endsWith(')')) {
@@ -958,6 +1492,17 @@ export async function inspectManagedSchema(
 
     const relations: RelationSchema[] = [];
     for (const rel of table.relations.values()) {
+      if (rel.kind === 'many-to-any') {
+        const visibleAllowed = rel.allowedTables.filter((t) => isTableVisible(t));
+        if (visibleAllowed.length === 0) {
+          continue;
+        }
+        relations.push({
+          ...rel,
+          allowedTables: visibleAllowed,
+        });
+        continue;
+      }
       if (!isTableVisible(rel.targetTable)) {
         continue;
       }
@@ -1528,6 +2073,15 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
           existingTable.name,
           newName,
         );
+
+        await syncPolymorphicRelationsForTableRename(
+          trx,
+          schemaName,
+          liveRegistry,
+          deps.polymorphicRelations,
+          existingTable.name,
+          newName,
+        );
       });
 
       const refreshed = await deps.refreshSchema();
@@ -1589,6 +2143,14 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
           tableName,
           null,
         );
+
+        await syncPolymorphicRelationsForTableDelete(
+          trx,
+          schemaName,
+          liveRegistry,
+          deps.polymorphicRelations,
+          tableName,
+        );
       });
 
       await deps.refreshSchema();
@@ -1625,6 +2187,21 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
           throw new AppError(
             'CONFLICT',
             `Field "${spec.name}" already exists on table "${table.name}"`,
+            { table: table.name, field: spec.name },
+          );
+        }
+
+        const existingPolyOnCreate = await listPolymorphicRelationsOnTable(
+          trx,
+          schemaName,
+          liveRegistry,
+          deps.polymorphicRelations,
+          table.name,
+        );
+        if (existingPolyOnCreate.some((rel) => rel.name === spec.name)) {
+          throw new AppError(
+            'CONFLICT',
+            `Field "${spec.name}" collides with polymorphic relation "${spec.name}" on table "${table.name}"`,
             { table: table.name, field: spec.name },
           );
         }
@@ -1773,6 +2350,14 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
           );
         }
 
+        const existingPolyOnUpdate = await listPolymorphicRelationsOnTable(
+          trx,
+          schemaName,
+          liveRegistry,
+          deps.polymorphicRelations,
+          table.name,
+        );
+
         let finalFieldName = fieldName;
         if (hasNewName) {
           finalFieldName = assertValidIdentifier(input.newName, 'New field name');
@@ -1780,6 +2365,16 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
             throw new AppError(
               'CONFLICT',
               `Field "${finalFieldName}" already exists on table "${table.name}"`,
+              { table: table.name, field: finalFieldName },
+            );
+          }
+          if (
+            finalFieldName !== fieldName &&
+            existingPolyOnUpdate.some((rel) => rel.name === finalFieldName)
+          ) {
+            throw new AppError(
+              'CONFLICT',
+              `Field "${finalFieldName}" collides with polymorphic relation "${finalFieldName}" on table "${table.name}"`,
               { table: table.name, field: finalFieldName },
             );
           }
@@ -1807,6 +2402,20 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
               'Specify type: "enum" when updating enumValues',
             );
           }
+        }
+
+        if (
+          targetType !== undefined &&
+          targetType !== 'text' &&
+          existingPolyOnUpdate.some(
+            (rel) => rel.type_column === fieldName || rel.key_column === fieldName,
+          )
+        ) {
+          throw new AppError(
+            'BAD_REQUEST',
+            `Cannot change polymorphic relation column "${fieldName}" to type "${targetType}"; polymorphic columns must remain "text"`,
+            { table: table.name, field: fieldName, type: targetType },
+          );
         }
 
         if (hasNullable && typeof input.nullable !== 'boolean') {
@@ -1845,6 +2454,16 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
             ALTER TABLE ${sql.id(schemaName, table.name)}
             RENAME COLUMN ${sql.id(fieldName)} TO ${sql.id(finalFieldName)}
           `.execute(trx);
+
+          await syncPolymorphicRelationsForColumnRename(
+            trx,
+            schemaName,
+            liveRegistry,
+            deps.polymorphicRelations,
+            table.name,
+            fieldName,
+            finalFieldName,
+          );
         }
 
         let preservedEnumDefaultLabel: string | null = null;
@@ -2103,6 +2722,15 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
             );
           }
         }
+
+        await syncPolymorphicRelationsForColumnDelete(
+          trx,
+          schemaName,
+          liveRegistry,
+          deps.polymorphicRelations,
+          table.name,
+          fieldName,
+        );
 
         await sql`
           ALTER TABLE ${sql.id(schemaName, table.name)}
@@ -2461,9 +3089,310 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
         };
       }
 
+      if (input.kind === 'many-to-any') {
+        const relationName = assertValidIdentifier(input.name, 'Relation name');
+        if (relationName.startsWith('_')) {
+          throw new AppError(
+            'BAD_REQUEST',
+            `Relation name "${relationName}" cannot start with "_"`,
+            { name: relationName },
+          );
+        }
+
+        const validatedSrcName = assertValidUserTableName(
+          input.sourceTable,
+          'Source table',
+        );
+        const typeColumn = assertValidIdentifier(
+          input.typeColumn ?? `${relationName}_table`,
+          'Type column',
+        );
+        const keyColumn = assertValidIdentifier(
+          input.keyColumn ?? `${relationName}_id`,
+          'Key column',
+        );
+
+        if (typeColumn === keyColumn) {
+          throw new AppError(
+            'BAD_REQUEST',
+            'typeColumn and keyColumn must be distinct column names',
+            { typeColumn, keyColumn },
+          );
+        }
+
+        if (relationName === typeColumn || relationName === keyColumn) {
+          throw new AppError(
+            'BAD_REQUEST',
+            `Relation name "${relationName}" cannot match typeColumn or keyColumn`,
+            { name: relationName, typeColumn, keyColumn },
+          );
+        }
+
+        if (input.nullable !== undefined && typeof input.nullable !== 'boolean') {
+          throw new AppError('BAD_REQUEST', 'nullable must be a boolean');
+        }
+        const nullable = input.nullable !== false;
+
+        if (!Array.isArray(input.allowedTables) || input.allowedTables.length === 0) {
+          throw new AppError(
+            'BAD_REQUEST',
+            'allowedTables must be a non-empty array of table names',
+          );
+        }
+        const rawAllowedTables: unknown[] = input.allowedTables;
+
+        const m2aOutcome = await deps.dbClient.withTimeout(async (trx) => {
+          await acquireSchemaDdlLock(trx, schemaName);
+          const { registry: liveRegistry } = await loadLiveSchemaState(trx, schemaName);
+
+          const srcTable = resolveWritableUserTable(liveRegistry, validatedSrcName);
+
+          if (srcTable.columns.has(relationName)) {
+            throw new AppError(
+              'CONFLICT',
+              `Relation name "${relationName}" collides with an existing column on table "${srcTable.name}"`,
+              { table: srcTable.name, name: relationName },
+            );
+          }
+
+          const cachedSrcTable = deps.getSchemaRegistry().tables.get(srcTable.name);
+          if (cachedSrcTable?.relations.has(relationName)) {
+            throw new AppError(
+              'CONFLICT',
+              `Relation "${relationName}" already exists on table "${srcTable.name}"`,
+              { table: srcTable.name, name: relationName },
+            );
+          }
+
+          if (canUseSystemRelationsTable(liveRegistry)) {
+            const dupRelCheck = await sql<{ found: number }>`
+              SELECT 1 AS found
+              FROM ${sql.id(schemaName, 'system_relations')}
+              WHERE source_table = ${srcTable.name}
+                AND name = ${relationName}
+              LIMIT 1
+            `.execute(trx);
+            if (dupRelCheck.rows.length > 0) {
+              throw new AppError(
+                'CONFLICT',
+                `Relation "${relationName}" already exists on table "${srcTable.name}"`,
+                { table: srcTable.name, name: relationName },
+              );
+            }
+          }
+
+          if (
+            deps.polymorphicRelations?.some(
+              (entry) =>
+                entry.sourceTable === srcTable.name && entry.name === relationName,
+            )
+          ) {
+            throw new AppError(
+              'CONFLICT',
+              `Relation "${relationName}" already exists on table "${srcTable.name}"`,
+              { table: srcTable.name, name: relationName },
+            );
+          }
+
+          const allowedTables: string[] = [];
+          const seenAllowed = new Set<string>();
+          for (const rawTarget of rawAllowedTables) {
+            const targetName = assertValidIdentifier(rawTarget, 'Allowed table');
+            const dstTable = resolveReferencableTargetTable(
+              liveRegistry,
+              targetName,
+              enableSystemTables,
+            );
+            if (dstTable.primaryKey.length !== 1 || !dstTable.primaryKey[0]) {
+              throw new AppError(
+                'BAD_REQUEST',
+                `Allowed target table "${dstTable.name}" must have a single-column primary key`,
+                { table: dstTable.name },
+              );
+            }
+            if (!seenAllowed.has(dstTable.name)) {
+              seenAllowed.add(dstTable.name);
+              allowedTables.push(dstTable.name);
+            }
+          }
+
+          const existingTypeCol = srcTable.columns.get(typeColumn);
+          if (existingTypeCol) {
+            const udt = existingTypeCol.udtName.toLowerCase();
+            if (udt !== 'text' && udt !== 'varchar' && udt !== 'bpchar') {
+              throw new AppError(
+                'BAD_REQUEST',
+                `Existing column "${srcTable.name}.${typeColumn}" must be text or varchar (found "${existingTypeCol.udtName}")`,
+                {
+                  table: srcTable.name,
+                  column: typeColumn,
+                  udtName: existingTypeCol.udtName,
+                },
+              );
+            }
+            if (!nullable && existingTypeCol.isNullable) {
+              await sql`
+                ALTER TABLE ${sql.id(schemaName, srcTable.name)}
+                ALTER COLUMN ${sql.id(typeColumn)} SET NOT NULL
+              `.execute(trx);
+            }
+          } else {
+            const nullabilitySql = nullable ? sql`NULL` : sql`NOT NULL`;
+            await sql`
+              ALTER TABLE ${sql.id(schemaName, srcTable.name)}
+              ADD COLUMN ${sql.id(typeColumn)} TEXT ${nullabilitySql}
+            `.execute(trx);
+          }
+
+          const existingKeyCol = srcTable.columns.get(keyColumn);
+          if (existingKeyCol) {
+            const udt = existingKeyCol.udtName.toLowerCase();
+            if (udt !== 'text' && udt !== 'varchar' && udt !== 'bpchar') {
+              throw new AppError(
+                'BAD_REQUEST',
+                `Existing column "${srcTable.name}.${keyColumn}" must be text or varchar (found "${existingKeyCol.udtName}")`,
+                {
+                  table: srcTable.name,
+                  column: keyColumn,
+                  udtName: existingKeyCol.udtName,
+                },
+              );
+            }
+            if (!nullable && existingKeyCol.isNullable) {
+              await sql`
+                ALTER TABLE ${sql.id(schemaName, srcTable.name)}
+                ALTER COLUMN ${sql.id(keyColumn)} SET NOT NULL
+              `.execute(trx);
+            }
+          } else {
+            const nullabilitySql = nullable ? sql`NULL` : sql`NOT NULL`;
+            await sql`
+              ALTER TABLE ${sql.id(schemaName, srcTable.name)}
+              ADD COLUMN ${sql.id(keyColumn)} TEXT ${nullabilitySql}
+            `.execute(trx);
+          }
+
+          const checkConName = await allocateSchemaObjectName(
+            trx,
+            schemaName,
+            buildSafeIdentifierBase([srcTable.name, relationName, 'm2a_check']),
+          );
+
+          await sql`
+            ALTER TABLE ${sql.id(schemaName, srcTable.name)}
+            ADD CONSTRAINT ${sql.id(checkConName)}
+            CHECK (${buildM2ACheckExprSql(typeColumn, keyColumn, allowedTables)})
+          `.execute(trx);
+
+          const compositeIdxCheck = await sql<{ found: number }>`
+            SELECT 1 AS found
+            FROM pg_catalog.pg_index i
+            JOIN pg_catalog.pg_class c ON c.oid = i.indrelid
+            JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
+            JOIN pg_catalog.pg_am am ON am.oid = ic.relam
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = ${schemaName}
+              AND c.relname = ${srcTable.name}
+              AND am.amname = 'btree'
+              AND i.indisvalid
+              AND i.indisready
+              AND i.indpred IS NULL
+              AND i.indnkeyatts >= 2
+              AND ARRAY(
+                SELECT COALESCE(a.attname::text, '')
+                FROM unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+                LEFT JOIN pg_catalog.pg_attribute a
+                  ON a.attrelid = i.indrelid AND a.attnum = k.attnum AND k.attnum > 0
+                WHERE k.ord <= 2
+                ORDER BY k.ord
+              ) = ARRAY[${typeColumn}::text, ${keyColumn}::text]
+            LIMIT 1
+          `.execute(trx);
+
+          if (compositeIdxCheck.rows.length === 0) {
+            const indexName = await allocateSchemaObjectName(
+              trx,
+              schemaName,
+              buildSafeIdentifierBase(['idx', srcTable.name, typeColumn, keyColumn]),
+            );
+            await sql`
+              CREATE INDEX ${sql.id(indexName)}
+              ON ${sql.id(schemaName, srcTable.name)} (${sql.id(typeColumn)}, ${sql.id(keyColumn)})
+            `.execute(trx);
+          }
+
+          if (canUseSystemRelationsTable(liveRegistry)) {
+            await sql`
+              INSERT INTO ${sql.id(schemaName, 'system_relations')} (
+                name,
+                source_table,
+                type_column,
+                key_column,
+                allowed_tables
+              )
+              VALUES (
+                ${relationName},
+                ${srcTable.name},
+                ${typeColumn},
+                ${keyColumn},
+                ${allowedTables}
+              )
+              ON CONFLICT (source_table, name) DO UPDATE SET
+                type_column = EXCLUDED.type_column,
+                key_column = EXCLUDED.key_column,
+                allowed_tables = EXCLUDED.allowed_tables
+            `.execute(trx);
+          }
+
+          if (deps.polymorphicRelations) {
+            const existingIdx = deps.polymorphicRelations.findIndex(
+              (entry) =>
+                entry.sourceTable === srcTable.name && entry.name === relationName,
+            );
+            const nextEntry: PolymorphicRelationConfig = {
+              name: relationName,
+              sourceTable: srcTable.name,
+              typeColumn,
+              keyColumn,
+              allowedTables: [...allowedTables],
+            };
+            if (existingIdx >= 0) {
+              deps.polymorphicRelations[existingIdx] = nextEntry;
+            } else {
+              deps.polymorphicRelations.push(nextEntry);
+            }
+          }
+
+          return {
+            sourceTable: srcTable.name,
+            allowedTables,
+            constraintName: checkConName,
+          };
+        });
+
+        const refreshed = await deps.refreshSchema();
+        const refreshedSrc = refreshed.tables.get(m2aOutcome.sourceTable);
+        const relations = refreshedSrc
+          ? Array.from(refreshedSrc.relations.values()).filter(
+              (rel) => rel.kind === 'many-to-any' && rel.name === relationName,
+            )
+          : [];
+
+        return {
+          kind: 'many-to-any',
+          name: relationName,
+          sourceTable: m2aOutcome.sourceTable,
+          typeColumn,
+          keyColumn,
+          allowedTables: m2aOutcome.allowedTables,
+          constraintName: m2aOutcome.constraintName,
+          relations,
+        };
+      }
+
       throw new AppError(
         'BAD_REQUEST',
-        'Relationship kind must be "many-to-one" or "many-to-many"',
+        'Relationship kind must be "many-to-one", "many-to-many", or "many-to-any"',
         { kind: input.kind },
       );
     },
@@ -2477,18 +3406,189 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
       const validatedTableName = assertValidUserTableName(rawTableName, 'Table name');
       const constraintName = assertValidIdentifier(rawConstraintName, 'Constraint name');
 
-      const droppedColumn = await deps.dbClient.withTimeout(async (trx) => {
+      const dropOutcome = await deps.dbClient.withTimeout(async (trx) => {
         await acquireSchemaDdlLock(trx, schemaName);
         const { registry: liveRegistry } = await loadLiveSchemaState(trx, schemaName);
 
         const table = resolveWritableUserTable(liveRegistry, validatedTableName);
         const fk = table.foreignKeys.find((f) => f.constraintName === constraintName);
         if (!fk) {
-          throw new AppError(
-            'NOT_FOUND',
-            `Foreign key constraint "${constraintName}" not found on table "${table.name}"`,
-            { table: table.name, constraintName },
+          // Check if constraintName matches a many-to-any relation name or check constraint
+          let matchedM2A: {
+            name: string;
+            typeColumn: string;
+            keyColumn: string;
+          } | null = null;
+
+          if (canUseSystemRelationsTable(liveRegistry)) {
+            const sysRelRes = await sql<StoredSystemRelationRow>`
+              SELECT
+                name,
+                source_table,
+                type_column,
+                key_column,
+                allowed_tables
+              FROM ${sql.id(schemaName, 'system_relations')}
+              WHERE source_table = ${table.name}
+              FOR UPDATE
+            `.execute(trx);
+
+            for (const row of sysRelRes.rows) {
+              if (row.name === constraintName) {
+                matchedM2A = {
+                  name: row.name,
+                  typeColumn: row.type_column,
+                  keyColumn: row.key_column,
+                };
+                break;
+              }
+              const managedCons = await findManagedM2ACheckConstraints(
+                trx,
+                schemaName,
+                table.name,
+                [table.name],
+                row.name,
+              );
+              if (managedCons.includes(constraintName)) {
+                matchedM2A = {
+                  name: row.name,
+                  typeColumn: row.type_column,
+                  keyColumn: row.key_column,
+                };
+                break;
+              }
+            }
+          }
+
+          if (!matchedM2A && deps.polymorphicRelations) {
+            for (const entry of deps.polymorphicRelations) {
+              if (entry.sourceTable !== table.name) {
+                continue;
+              }
+              const effectiveTypeCol = entry.typeColumn ?? `${entry.name}_table`;
+              const effectiveKeyCol = entry.keyColumn ?? `${entry.name}_id`;
+              if (entry.name === constraintName) {
+                matchedM2A = {
+                  name: entry.name,
+                  typeColumn: effectiveTypeCol,
+                  keyColumn: effectiveKeyCol,
+                };
+                break;
+              }
+              const managedCons = await findManagedM2ACheckConstraints(
+                trx,
+                schemaName,
+                table.name,
+                [table.name],
+                entry.name,
+              );
+              if (managedCons.includes(constraintName)) {
+                matchedM2A = {
+                  name: entry.name,
+                  typeColumn: effectiveTypeCol,
+                  keyColumn: effectiveKeyCol,
+                };
+                break;
+              }
+            }
+          }
+
+          if (!matchedM2A) {
+            throw new AppError(
+              'NOT_FOUND',
+              `Foreign key constraint or relation "${constraintName}" not found on table "${table.name}"`,
+              { table: table.name, constraintName },
+            );
+          }
+
+          const colsToDrop =
+            options?.dropColumn === true
+              ? Array.from(
+                  new Set(
+                    [matchedM2A.typeColumn, matchedM2A.keyColumn].filter((c) =>
+                      table.columns.has(c),
+                    ),
+                  ),
+                )
+              : [];
+
+          for (const colName of colsToDrop) {
+            if (table.primaryKey.includes(colName)) {
+              throw new AppError(
+                'BAD_REQUEST',
+                `Cannot drop primary key column "${colName}"`,
+                { table: table.name, field: colName },
+              );
+            }
+          }
+
+          if (colsToDrop.length > 0 && options?.confirmDelete !== true) {
+            const countRes = await sql<{ cnt: string }>`
+              SELECT count(*)::bigint AS cnt
+              FROM ${sql.id(schemaName, table.name)}
+            `.execute(trx);
+            const cnt = countRes.rows[0]?.cnt ?? '0';
+            if (BigInt(cnt) > 0n) {
+              throw new AppError(
+                'CONFLICT',
+                `Table "${table.name}" contains ${cnt} row(s); pass confirmDelete: true to drop polymorphic columns`,
+                {
+                  table: table.name,
+                  constraintName,
+                  fields: colsToDrop,
+                  rowCount: Number(cnt),
+                },
+              );
+            }
+          }
+
+          const managedCons = await findManagedM2ACheckConstraints(
+            trx,
+            schemaName,
+            table.name,
+            [table.name],
+            matchedM2A.name,
           );
+          for (const conName of managedCons) {
+            const validCon = assertValidIdentifier(conName);
+            await sql`
+              ALTER TABLE ${sql.id(schemaName, table.name)}
+              DROP CONSTRAINT IF EXISTS ${sql.id(validCon)}
+            `.execute(trx);
+          }
+
+          for (const colName of colsToDrop) {
+            await sql`
+              ALTER TABLE ${sql.id(schemaName, table.name)}
+              DROP COLUMN ${sql.id(colName)}
+            `.execute(trx);
+          }
+
+          if (canUseSystemRelationsTable(liveRegistry)) {
+            await sql`
+              DELETE FROM ${sql.id(schemaName, 'system_relations')}
+              WHERE source_table = ${table.name}
+                AND name = ${matchedM2A.name}
+            `.execute(trx);
+          }
+
+          if (deps.polymorphicRelations) {
+            for (let i = deps.polymorphicRelations.length - 1; i >= 0; i -= 1) {
+              const entry = deps.polymorphicRelations[i];
+              if (
+                entry &&
+                entry.sourceTable === table.name &&
+                entry.name === matchedM2A.name
+              ) {
+                deps.polymorphicRelations.splice(i, 1);
+              }
+            }
+          }
+
+          return {
+            droppedColumn: colsToDrop[0] ?? null,
+            droppedColumns: colsToDrop,
+          };
         }
 
         const singleFkCol =
@@ -2542,7 +3642,10 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
           }
         }
 
-        return singleFkCol ?? null;
+        return {
+          droppedColumn: singleFkCol ?? null,
+          droppedColumns: singleFkCol ? [singleFkCol] : [],
+        };
       });
 
       await deps.refreshSchema();
@@ -2550,7 +3653,10 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
         deleted: true,
         table: validatedTableName,
         constraintName,
-        droppedColumn,
+        droppedColumn: dropOutcome.droppedColumn,
+        ...(dropOutcome.droppedColumns.length > 0
+          ? { droppedColumns: dropOutcome.droppedColumns }
+          : {}),
       };
     },
   };

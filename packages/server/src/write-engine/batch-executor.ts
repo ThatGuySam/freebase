@@ -1,6 +1,7 @@
 import type { DatabaseClient } from '../db/database-types.js';
 import { AppError, mapDatabaseError } from '../errors/app-error.js';
 import type { ServerPlugin, WriteLifecycleEvent } from '../plugins/server-plugin.js';
+import type { SchemaRegistry } from '../schema/schema-types.js';
 import {
   executeFilterDeleteInTransaction,
   executeWriteInTransaction,
@@ -75,7 +76,12 @@ export async function executeBatchWrites(
     for (let i = 0; i < input.operations.length; i++) {
       const rawStep: unknown = input.operations[i];
       try {
-        const resolvedStep = resolveStepOperation(rawStep, i, stepResults);
+        const resolvedStep = resolveStepOperation(
+          rawStep,
+          i,
+          stepResults,
+          ctx.schemaRegistry,
+        );
         if (resolvedStep.kind === 'filter_delete') {
           const filterOutcome = await executeFilterDeleteInTransaction(
             trx,
@@ -94,7 +100,7 @@ export async function executeBatchWrites(
             ctx,
           );
           stepResults.push(stepOutcome.record);
-          committedEvents.push(stepOutcome.event);
+          committedEvents.push(...stepOutcome.events);
         }
       } catch (err) {
         const stepDetails: Record<string, unknown> = { stepIndex: i };
@@ -172,6 +178,7 @@ function resolveStepOperation(
   step: unknown,
   stepIndex: number,
   priorResults: ReadonlyArray<Record<string, unknown>>,
+  schemaRegistry: SchemaRegistry,
 ): ResolvedBatchStep {
   if (!isPlainObject(step)) {
     throw new AppError('BAD_REQUEST', `Batch step ${stepIndex} must be an object`, {
@@ -210,7 +217,7 @@ function resolveStepOperation(
         refMeta,
       );
     }
-    const resolvedData = resolveStepData(rawData, priorResults, refMeta);
+    const resolvedData = resolveStepData(rawData, priorResults, refMeta, schemaRegistry);
     return {
       kind: 'single',
       operation: {
@@ -234,7 +241,12 @@ function resolveStepOperation(
         refMeta,
       );
     }
-    const resolvedData = resolveStepData(step.data, priorResults, refMeta);
+    const resolvedData = resolveStepData(
+      step.data,
+      priorResults,
+      refMeta,
+      schemaRegistry,
+    );
     return {
       kind: 'single',
       operation: {
@@ -302,10 +314,18 @@ function resolveStepData(
   rawData: Record<string, unknown>,
   priorResults: ReadonlyArray<Record<string, unknown>>,
   meta: StepRefMeta,
+  schemaRegistry: SchemaRegistry,
 ): Record<string, unknown> {
+  const tableSchema = schemaRegistry.tables.get(meta.table);
   const resolved: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(rawData)) {
-    const resolvedValue = resolveTopLevelFieldValue(value, priorResults, meta);
+    const isNestedRelation =
+      tableSchema !== undefined &&
+      !tableSchema.columns.has(key) &&
+      tableSchema.relations.has(key);
+    const resolvedValue = isNestedRelation
+      ? resolveNestedBatchValue(value, priorResults, meta)
+      : resolveTopLevelFieldValue(value, priorResults, meta);
     if (key === '__proto__') {
       Object.defineProperty(resolved, key, {
         value: resolvedValue,

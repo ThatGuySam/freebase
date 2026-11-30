@@ -39,7 +39,7 @@ Fully open-source backend in a box: point it at an existing Postgres, get an ins
 - User tables at the root: `posts` → `/posts`
 - Platform tables and actions under `/system`, `system_` prefix stripped, underscores kept: `system_user_roles` → `/system/user_roles`
 - Platform actions built in V1: `/system/health`, `/system/openapi.json`, `/system/schema`, `/system/schema/*`, `/system/schema/refresh`, `/system/batch`, `/system/login`, `/system/refresh`, `/system/logout`, `/system/password-reset/request`, `/system/password-reset/confirm` (plus planned `/system/mcp`)
-- Internal tables with no route: `system_sessions`, `system_password_resets`, `system_jobs`
+- Internal tables with no route: `system_sessions`, `system_password_resets`, `system_relations`, `system_jobs`
 - Exact system tables per future feature are picked when that feature is built
 
 ## Landmines
@@ -47,8 +47,8 @@ Fully open-source backend in a box: point it at an existing Postgres, get an ins
 - **Large IDs** must be serialized as strings or they get rounded in JS clients.
 - **Bookmark pagination** must append the ID as the last sort tiebreaker, handle mixed directions and nulls, and be signed; tampered or mismatched bookmarks are rejected.
 - **Deep pages** need the first-sort-column hint (~2.5 ms vs ~149 ms on 200k rows).
-- **V1 baseline:** Verified against real Postgres 14 and 16+ integration suites.
-- **Future milestone landmines:** Malformed IDs in many-to-any links, nested updates and deletes, nested one-to-many writes, and concurrent writers on nested payloads.
+- **Many-to-any IDs** must guard format and range before casting so dirty rows return `null` instead of crashing queries while keeping primary-key index scans.
+- **Verified baseline:** 158 unit and real-Postgres integration tests across Postgres 14, 16, and 17 (including concurrent nested writes and polymorphic edge cases).
 
 ## Open decisions
 

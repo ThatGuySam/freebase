@@ -114,3 +114,12 @@
 - [x] Build `/system/schema/*` endpoints for inspecting schema and creating, renaming, updating, and deleting tables, fields, indexes, and relationships (many-to-one & many-to-many join tables) with row-count delete guards
 - [x] Verify table, field, and relationship mutations end-to-end against real Postgres (including automatic foreign-key indexing, `system_*` protection, and live OpenAPI sync)
       Definition of Done: Admins can create/edit/delete tables, fields, and relationships over `/system/schema/*`, `system_*` tables stay protected, non-empty drops require confirmation, and real-Postgres tests pass.
+
+### Polymorphic Relations & Nested Writes (Completed 2026-11-29)
+
+> goal: Support fields that point to multiple tables (many-to-any) and nested create/update payloads in a single request.
+
+- [x] Write polymorphic relations & nested writes spec (`docs/specs/polymorphic-and-nested-writes.md`)
+- [x] Support many-to-any relations with per-table permissions and guards against malformed IDs
+- [x] Convert nested write payloads into transactional batches and report nested error paths (`posts.author`)
+      Definition of Done: Many-to-any reads and nested create/read/update/delete payloads pass integration tests on real Postgres.

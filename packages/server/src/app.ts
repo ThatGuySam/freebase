@@ -25,7 +25,11 @@ import {
   createDynamicTableHandlers,
   createUserTableRouter,
 } from './routes/table-routes.js';
-import { introspectSchema, type SchemaRegistry } from './schema/index.js';
+import {
+  introspectSchema,
+  type PolymorphicRelationConfig,
+  type SchemaRegistry,
+} from './schema/index.js';
 import {
   bootstrapSystemTables,
   createAuthService,
@@ -41,11 +45,20 @@ export async function createBaasServer(
   const mailer = options.mailer ?? createMailer(config);
   const plugins = options.plugins ?? [];
 
+  const runtimePolymorphicRelations: PolymorphicRelationConfig[] = (
+    options.polymorphicRelations ?? []
+  ).map((entry) => ({
+    ...entry,
+    allowedTables: [...entry.allowedTables],
+  }));
+
   if (config.enableSystemTables) {
     await bootstrapSystemTables(dbClient, config);
   }
 
-  let currentSchema = await introspectSchema(dbClient, config.databaseSchema);
+  let currentSchema = await introspectSchema(dbClient, config.databaseSchema, {
+    polymorphicRelations: runtimePolymorphicRelations,
+  });
   let currentOpenApi = generateOpenApiDocument(currentSchema, {
     enableSystemTables: config.enableSystemTables,
   });
@@ -78,7 +91,9 @@ export async function createBaasServer(
   let refreshInFlight: Promise<unknown> = Promise.resolve();
 
   const performSchemaRefresh = async (): Promise<SchemaRegistry> => {
-    const nextSchema = await introspectSchema(dbClient, config.databaseSchema);
+    const nextSchema = await introspectSchema(dbClient, config.databaseSchema, {
+      polymorphicRelations: runtimePolymorphicRelations,
+    });
     const nextOpenApi = generateOpenApiDocument(nextSchema, {
       enableSystemTables: config.enableSystemTables,
     });
@@ -144,6 +159,7 @@ export async function createBaasServer(
       refreshSchema,
       tableHandlers,
       plugins,
+      polymorphicRelations: runtimePolymorphicRelations,
     }),
   );
 
@@ -238,9 +254,12 @@ export interface CreateBaasServerOptions {
   policyProvider?: PolicyProvider;
   authService?: AuthService;
   plugins?: ServerPlugin[];
+  polymorphicRelations?: PolymorphicRelationConfig[];
   onLog?: (entry: RequestLogEntry) => void;
   onWarning?: (message: string) => void;
 }
+
+export type BaasServerOptions = CreateBaasServerOptions;
 
 export interface BaasServerInstance {
   app: Express;
