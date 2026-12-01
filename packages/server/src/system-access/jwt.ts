@@ -2,6 +2,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { AppError } from '../errors/app-error.js';
 
 const BASE64URL_SEGMENT_PATTERN = /^[A-Za-z0-9_-]+$/;
+export const MAX_SAFE_EXP_SECONDS = 8_640_000_000_000;
 
 export interface AccessTokenClaims {
   triggerDepth?: number;
@@ -121,7 +122,11 @@ export function verifyAccessToken(
     throw unauthorizedError();
   }
 
-  if (header.alg !== 'HS256' || (header.typ !== undefined && header.typ !== 'JWT')) {
+  if (
+    header.crit !== undefined ||
+    header.alg !== 'HS256' ||
+    (header.typ !== undefined && header.typ !== 'JWT')
+  ) {
     throw unauthorizedError();
   }
 
@@ -136,7 +141,8 @@ export function verifyAccessToken(
     !Number.isFinite(iat) ||
     typeof exp !== 'number' ||
     !Number.isFinite(exp) ||
-    exp <= nowSeconds
+    exp <= nowSeconds ||
+    exp > MAX_SAFE_EXP_SECONDS
   ) {
     throw unauthorizedError();
   }

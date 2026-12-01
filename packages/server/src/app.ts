@@ -45,10 +45,14 @@ import {
 import {
   bootstrapSystemTables,
   createAuthService,
+  createBearerTokenVerifier,
   createDatabasePolicyProvider,
+  createExternalOidcTokenVerifier,
   createOAuthService,
   syncSystemTables,
   type AuthService,
+  type BearerTokenVerifier,
+  type ExternalTokenVerifier,
   type OAuthService,
 } from './system-access/index.js';
 import { createTriggerService, type TriggerService } from './triggers/index.js';
@@ -111,10 +115,34 @@ export async function createBaasServer(
 
   logSchemaWarnings(currentSchema, options.onWarning);
 
+  const externalTokenVerifier: ExternalTokenVerifier | undefined =
+    !options.bearerTokenVerifier
+      ? (options.externalTokenVerifier ??
+        (config.enableSystemTables && config.authExternalIssuers.length > 0
+          ? createExternalOidcTokenVerifier({
+              dbClient,
+              config,
+              fetchImpl: options.oidcFetchImpl ?? options.oauthFetchImpl,
+            })
+          : undefined))
+      : undefined;
+
+  const bearerTokenVerifier: BearerTokenVerifier | undefined =
+    options.bearerTokenVerifier ??
+    (config.enableSystemTables
+      ? createBearerTokenVerifier({
+          dbClient,
+          databaseSchema: config.databaseSchema,
+          jwtSecret: config.jwtSecret,
+          externalTokenVerifier,
+        })
+      : undefined);
+
   const dbPolicyProvider = config.enableSystemTables
     ? createDatabasePolicyProvider(dbClient, {
         databaseSchema: config.databaseSchema,
         jwtSecret: config.jwtSecret,
+        bearerTokenVerifier,
       })
     : undefined;
 
@@ -133,6 +161,7 @@ export async function createBaasServer(
     accessGate,
     config,
     getSchemaRegistry: () => currentSchema,
+    bearerTokenVerifier,
     customAuthResolver: options.authResolver,
   });
   await websocketHub.initialize();
@@ -345,6 +374,7 @@ export async function createBaasServer(
     storageAdapter,
     authService,
     oauthService,
+    bearerTokenVerifier,
     mcpServer,
     triggerService,
     emailService,
@@ -418,10 +448,13 @@ export interface CreateBaasServerOptions {
   mailer?: Mailer;
   storageAdapter?: StorageAdapter;
   authResolver?: AuthResolver;
+  bearerTokenVerifier?: BearerTokenVerifier;
+  externalTokenVerifier?: ExternalTokenVerifier;
   policyProvider?: PolicyProvider;
   authService?: AuthService;
   oauthService?: OAuthService;
   oauthFetchImpl?: typeof fetch;
+  oidcFetchImpl?: typeof fetch;
   triggerFetchImpl?: typeof fetch;
   plugins?: ServerPlugin[];
   polymorphicRelations?: PolymorphicRelationConfig[];
@@ -437,6 +470,7 @@ export interface BaasServerInstance {
   storageAdapter: StorageAdapter;
   authService?: AuthService;
   oauthService?: OAuthService;
+  bearerTokenVerifier?: BearerTokenVerifier;
   mcpServer?: McpServer;
   triggerService?: TriggerService;
   emailService?: EmailService;

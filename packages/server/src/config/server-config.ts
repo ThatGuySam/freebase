@@ -66,6 +66,8 @@ export function loadServerConfig(
     );
   }
 
+  const isProduction = env.NODE_ENV === 'production';
+
   const authSignupMode =
     overrides.authSignupMode ?? parseAuthSignupMode(env.AUTH_SIGNUP_MODE);
   const authDefaultRole =
@@ -78,6 +80,14 @@ export function loadServerConfig(
           validateHttpUrl(entry, 'AUTH_REDIRECT_URLS', { disallowHash: true }),
         )
       : parseAuthRedirectUrls(env.AUTH_REDIRECT_URLS);
+  const authExternalIssuers =
+    overrides.authExternalIssuers !== undefined
+      ? parseAuthExternalIssuerList(overrides.authExternalIssuers, isProduction)
+      : parseAuthExternalIssuersEnv(env.AUTH_EXTERNAL_ISSUERS, isProduction);
+  const authExternalAudience =
+    overrides.authExternalAudience !== undefined
+      ? parseAuthExternalAudienceList(overrides.authExternalAudience)
+      : parseAuthExternalAudienceEnv(env.AUTH_EXTERNAL_AUDIENCE);
 
   const rawPasswordResetUrlBase =
     overrides.passwordResetUrlBase ??
@@ -229,6 +239,8 @@ export function loadServerConfig(
     authSignupMode,
     authDefaultRole,
     authRedirectUrls,
+    authExternalIssuers,
+    authExternalAudience,
     googleClientId,
     googleClientSecret,
     githubClientId,
@@ -469,6 +481,86 @@ function parseAuthRedirectUrls(raw: string | undefined): string[] {
   );
 }
 
+function canonicalizeExternalIssuerConfigUrl(raw: string, isProduction: boolean): string {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    throw new Error('AUTH_EXTERNAL_ISSUERS must not contain empty issuer URLs');
+  }
+  if (trimmed.includes('\\')) {
+    throw new Error('AUTH_EXTERNAL_ISSUERS must not contain backslashes');
+  }
+  if (trimmed.includes('#')) {
+    throw new Error('AUTH_EXTERNAL_ISSUERS must not contain URL hash fragments');
+  }
+  if (trimmed.includes('?')) {
+    throw new Error('AUTH_EXTERNAL_ISSUERS must not contain query strings');
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('AUTH_EXTERNAL_ISSUERS must be a valid http:// or https:// URL');
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('AUTH_EXTERNAL_ISSUERS must use http:// or https:// protocol');
+  }
+  if (isProduction && parsed.protocol !== 'https:') {
+    throw new Error('AUTH_EXTERNAL_ISSUERS must use https:// in production');
+  }
+  if (parsed.username.length > 0 || parsed.password.length > 0) {
+    throw new Error('AUTH_EXTERNAL_ISSUERS must not embed credentials');
+  }
+  if (parsed.search.length > 0) {
+    throw new Error('AUTH_EXTERNAL_ISSUERS must not contain query strings');
+  }
+  if (parsed.hash.length > 0) {
+    throw new Error('AUTH_EXTERNAL_ISSUERS must not contain URL hash fragments');
+  }
+
+  const normalizedPathname = parsed.pathname.replace(/\/+$/, '');
+  return `${parsed.origin}${normalizedPathname}`;
+}
+
+function parseAuthExternalIssuerList(
+  entries: readonly string[],
+  isProduction: boolean,
+): string[] {
+  return Array.from(
+    new Set(
+      entries.map((entry) => canonicalizeExternalIssuerConfigUrl(entry, isProduction)),
+    ),
+  );
+}
+
+function parseAuthExternalIssuersEnv(
+  raw: string | undefined,
+  isProduction: boolean,
+): string[] {
+  if (!raw || raw.trim() === '') {
+    return [];
+  }
+  const entries = raw
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+  return parseAuthExternalIssuerList(entries, isProduction);
+}
+
+function parseAuthExternalAudienceList(entries: readonly string[]): string[] {
+  return Array.from(
+    new Set(entries.map((entry) => entry.trim()).filter((entry) => entry.length > 0)),
+  );
+}
+
+function parseAuthExternalAudienceEnv(raw: string | undefined): string[] {
+  if (!raw || raw.trim() === '') {
+    return [];
+  }
+  return parseAuthExternalAudienceList(raw.split(','));
+}
+
 export interface ServerConfig {
   port: number;
   databaseUrl: string;
@@ -489,6 +581,8 @@ export interface ServerConfig {
   authSignupMode: 'invite_only' | 'open';
   authDefaultRole?: string;
   authRedirectUrls: string[];
+  authExternalIssuers: string[];
+  authExternalAudience: string[];
   googleClientId?: string;
   googleClientSecret?: string;
   githubClientId?: string;
@@ -771,7 +865,7 @@ const SERVER_CONFIG_SPEC_MAP: {
     defaultValue: 'invite_only',
     productionRequirement: 'Optional',
     description:
-      'Controls whether unknown emails on magic-link and social sign-in are rejected (`invite_only`) or auto-registered (`open`).',
+      'Controls whether unknown users on magic-link, social, and external OIDC sign-in are rejected (`invite_only`) or auto-registered (`open`).',
   },
   authDefaultRole: {
     envVar: 'AUTH_DEFAULT_ROLE',
@@ -790,6 +884,24 @@ const SERVER_CONFIG_SPEC_MAP: {
     productionRequirement: 'Required when Google or GitHub OAuth is enabled',
     description:
       'Comma-separated allowlist of frontend callback URLs permitted for OAuth redirects and `redirect_to` overrides.',
+  },
+  authExternalIssuers: {
+    envVar: 'AUTH_EXTERNAL_ISSUERS',
+    configKey: 'authExternalIssuers',
+    category: 'Auth, JWT & Bootstrap',
+    defaultValue: 'Unset',
+    productionRequirement: 'Must use https:// when set and NODE_ENV=production',
+    description:
+      'Comma-separated trusted external OIDC / JWKS issuer URLs (Clerk, Auth0, Okta, Microsoft Entra, Google Workspace) accepted as Bearer tokens.',
+  },
+  authExternalAudience: {
+    envVar: 'AUTH_EXTERNAL_AUDIENCE',
+    configKey: 'authExternalAudience',
+    category: 'Auth, JWT & Bootstrap',
+    defaultValue: 'Unset',
+    productionRequirement: 'Optional (recommended for enterprise OIDC providers)',
+    description:
+      'Optional comma-separated expected `aud` claim values required when verifying external OIDC Bearer tokens.',
   },
   googleClientId: {
     envVar: 'GOOGLE_CLIENT_ID',

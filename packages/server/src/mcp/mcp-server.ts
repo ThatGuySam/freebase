@@ -485,7 +485,20 @@ export function createMcpServer(deps: McpServerDependencies): McpServer {
     });
   };
 
+  const ensureAiActor = (actor: RequestActor): void => {
+    if (!actor.userId) {
+      throw new AppError('UNAUTHORIZED', 'Authentication is required for /system/mcp');
+    }
+    if (actor.userKind !== 'ai') {
+      throw new AppError(
+        'FORBIDDEN',
+        'Only "ai" users are permitted to access /system/mcp',
+      );
+    }
+  };
+
   const listToolsForActor = async (actor: RequestActor): Promise<McpToolDefinition[]> => {
+    ensureAiActor(actor);
     const capabilities = await resolveCallerCapabilities(actor);
     return buildPermittedToolDefinitions(capabilities);
   };
@@ -1182,6 +1195,7 @@ export function createMcpServer(deps: McpServerDependencies): McpServer {
     rawArgs: Record<string, unknown> | undefined,
     actor: RequestActor,
   ): Promise<McpToolCallResult> => {
+    ensureAiActor(actor);
     try {
       const payload = await executeToolDispatch(toolName, rawArgs ?? {}, actor);
       return {
@@ -1283,6 +1297,7 @@ export function createMcpServer(deps: McpServerDependencies): McpServer {
     body: unknown,
     actor: RequestActor,
   ): Promise<McpHandlePayloadResult> => {
+    ensureAiActor(actor);
     if (Array.isArray(body)) {
       if (body.length === 0) {
         return {

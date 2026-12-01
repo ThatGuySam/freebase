@@ -1,6 +1,6 @@
 # Auth, Sessions & Sign-In
 
-Every human and AI caller lands on a single `system_users` account before touching permissions, queries, WebSockets, or workflows. Passwords never come back on reads, sessions and API tokens cut off on demand, and passwordless or social logins hand back the exact same short-lived JWT and rotating refresh session.
+Every human and AI caller lands on a single `system_users` account before touching permissions, queries, WebSockets, or workflows. Passwords never come back on reads, sessions and API tokens cut off on demand, passwordless or social logins hand back the exact same short-lived JWT and rotating refresh session, and external Clerk or company SSO tokens plug straight into the same access gate.
 
 Looking for roles, policies, `rowFilter` / `checkFilter`, and column masking? See [`permissions.md`](permissions.md).
 
@@ -132,7 +132,7 @@ Both tables are internal (`INTERNAL_SYSTEM_TABLES` — never exposed over HTTP, 
 export interface SystemIdentityRow {
   id: string;
   user_id: string;
-  provider: string; // 'google' | 'github' (and 'oidc:<slug>' for future SSO)
+  provider: string; // 'google' | 'github' | 'oidc:<canonical_issuer_url>'
   provider_user_id: string; // Permanent external account ID (never email)
   created_at: string;
 }
@@ -224,6 +224,62 @@ Every passwordless and social login runs one transactional check so duplicate ac
 - `BAAS_PUBLIC_URL`: base server URL used to build `${BAAS_PUBLIC_URL}/system/oauth/:provider/callback`
 - `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`: enables `google` when both are set
 - `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`: enables `github` when both are set
+
+---
+
+## External Auth & Enterprise SSO (✅ Built)
+
+Already using **Clerk**, **Auth0**, **WorkOS**, **Okta**, **Microsoft Entra ID**, or **Google Workspace** for passkeys, 2FA, and enterprise login UIs? Keep their login experience on your frontend and pass their Bearer token straight to our REST API and WebSockets — every caller still resolves to `system_users` and runs through the exact same roles, policies, `$CURRENT_USER` row filters, and instant suspension checks.
+
+### How External Token Verification Works
+
+HTTP requests (`Authorization: Bearer <token>`) and WebSocket connections (`ws://<host>/system/websockets`) run through **one shared Bearer token verifier** in strict order:
+
+1. **`baas_...` API tokens:** Verified by SHA-256 hash in `system_api_tokens` (for AI agents, CLI tools, and scripts).
+2. **Built-in `HS256` JWTs:** Verified in memory with `JWT_SECRET`.
+3. **External OIDC / JWKS tokens (`AUTH_EXTERNAL_ISSUERS`):**
+   - Accepts asymmetric signing algorithms only (`RS256`/`384`/`512`, `PS256`/`384`/`512`, `ES256`/`384`/`512`, `EdDSA` — symmetric `HS*` and `none` are always rejected so algorithm-confusion attacks are impossible).
+   - Verifies `iss` matches an issuer in `AUTH_EXTERNAL_ISSUERS`, `sub` is non-empty, `exp` is in the future (and `nbf`, if present, is valid with a 30-second clock-skew allowance), and `aud` matches `AUTH_EXTERNAL_AUDIENCE` when configured.
+   - Discovers `{issuer}/.well-known/openid-configuration` → `jwks_uri` and caches parsed public keys in memory (`1 hour` TTL, `256 KB` response cap, `10s` timeout, single-flight dedup, and a `30s` cooldown before refreshing on unknown `kid` rotation).
+   - WebSockets schedule their automatic connection expiry timer directly from the external token's `exp` claim — and re-authenticating over `{ "type": "auth", "token": "<fresh_token>" }` extends the live socket seamlessly.
+
+### Mapping External Tokens to `system_users`
+
+External identities reuse `system_identities` with `provider = "oidc:<canonical_issuer_url>"` and `provider_user_id = sub` (zero schema changes):
+
+1. **Returning user (1 indexed read):** Look up `('oidc:<issuer>', sub)` in `system_identities` joined to `system_users`. Requires `status = 'active'` and `kind = 'human'` (`401 UNAUTHORIZED` if suspended).
+2. **First-time user with verified email (`email` + `email_verified: true`):** Runs the exact same transactional account resolver as Google/GitHub — auto-linking to an existing active `'human'` user with that email, or creating a new user (+ `AUTH_DEFAULT_ROLE`) when `AUTH_SIGNUP_MODE=open`. (Tokens carrying an `email` claim without `email_verified: true` are rejected with `401 UNAUTHORIZED`.)
+3. **First-time user with no email claim (Clerk default token):**
+   - `AUTH_SIGNUP_MODE=open` → creates an active `'human'` `system_users` row (`email: null`), assigns `AUTH_DEFAULT_ROLE` if set, and links `('oidc:<issuer>', sub)` in `system_identities`.
+   - `AUTH_SIGNUP_MODE=invite_only` → rejects with `401 UNAUTHORIZED` (add the email claim template below so invited emails match automatically).
+
+### Environment Variables (`.env`)
+
+- `AUTH_EXTERNAL_ISSUERS`: comma-separated trusted OIDC issuer URLs (e.g. `https://ample-jay-12.clerk.accounts.dev` or `https://acme.okta.com/oauth2/default`)
+- `AUTH_EXTERNAL_AUDIENCE`: optional comma-separated expected `aud` values (recommended for Auth0, Okta, Microsoft Entra, and Google Workspace; leave unset for default Clerk frontend tokens unless using a custom `aud`)
+
+### 2-Minute Clerk Setup
+
+1. **Grab your Clerk Issuer URL** from **Clerk Dashboard → Configure → JWT Templates** (or **API Keys → Frontend API URL**, e.g. `https://ample-jay-12.clerk.accounts.dev`).
+2. _(Recommended — required for `invite_only` or email auto-linking)_ In **Clerk Dashboard → Configure → Sessions → Customize session token**, include verified email claims:
+   ```json
+   {
+     "email": "{{user.primary_email_address}}",
+     "email_verified": "{{user.email_verified}}"
+   }
+   ```
+3. **Add to `.env` and send Clerk's token as your Bearer header:**
+   ```env
+   AUTH_EXTERNAL_ISSUERS=https://ample-jay-12.clerk.accounts.dev
+   AUTH_SIGNUP_MODE=open
+   AUTH_DEFAULT_ROLE=member
+   ```
+   ```typescript
+   const token = await window.Clerk.session.getToken();
+   const res = await fetch('http://localhost:3000/posts', {
+     headers: { Authorization: `Bearer ${token}` },
+   });
+   ```
 
 ---
 

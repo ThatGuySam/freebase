@@ -5,6 +5,7 @@ import type { ServerConfig } from '../config/server-config.js';
 import type { DatabaseClient } from '../db/database-types.js';
 import { AppError, mapDatabaseError } from '../errors/app-error.js';
 import { generateRandomToken, sha256Hex } from './auth-service.js';
+import { isPlainObject, readBoundedJsonResponse } from './http-json.js';
 import {
   appendQueryParamToUrl,
   purgeExpiredAuthCodesInTransaction,
@@ -427,11 +428,13 @@ async function exchangeGoogleCode(
       Accept: 'application/json',
     },
     body: form.toString(),
+    redirect: 'error',
     signal: AbortSignal.timeout(OAUTH_HTTP_TIMEOUT_MS),
   });
 
-  const tokenJson = await readBoundedOAuthJson(
+  const tokenJson = await readBoundedJsonResponse(
     tokenRes,
+    MAX_OAUTH_RESPONSE_BYTES,
     'Failed to exchange Google OAuth code',
   );
   if (!isPlainObject(tokenJson) || typeof tokenJson.access_token !== 'string') {
@@ -449,11 +452,13 @@ async function exchangeGoogleCode(
       Authorization: `Bearer ${accessToken}`,
       Accept: 'application/json',
     },
+    redirect: 'error',
     signal: AbortSignal.timeout(OAUTH_HTTP_TIMEOUT_MS),
   });
 
-  const profileJson = await readBoundedOAuthJson(
+  const profileJson = await readBoundedJsonResponse(
     profileRes,
+    MAX_OAUTH_RESPONSE_BYTES,
     'Failed to fetch Google user profile',
   );
   if (
@@ -494,11 +499,13 @@ async function exchangeGithubCode(
       redirect_uri: params.callbackUri,
       code_verifier: params.codeVerifier,
     }),
+    redirect: 'error',
     signal: AbortSignal.timeout(OAUTH_HTTP_TIMEOUT_MS),
   });
 
-  const tokenJson = await readBoundedOAuthJson(
+  const tokenJson = await readBoundedJsonResponse(
     tokenRes,
+    MAX_OAUTH_RESPONSE_BYTES,
     'Failed to exchange GitHub OAuth code',
   );
   if (!isPlainObject(tokenJson) || typeof tokenJson.access_token !== 'string') {
@@ -520,18 +527,28 @@ async function exchangeGithubCode(
     fetchImpl(GITHUB_USER_URL, {
       method: 'GET',
       headers: ghHeaders,
+      redirect: 'error',
       signal: AbortSignal.timeout(OAUTH_HTTP_TIMEOUT_MS),
     }),
     fetchImpl(GITHUB_EMAILS_URL, {
       method: 'GET',
       headers: ghHeaders,
+      redirect: 'error',
       signal: AbortSignal.timeout(OAUTH_HTTP_TIMEOUT_MS),
     }),
   ]);
 
   const [userOutcome, emailsOutcome] = await Promise.allSettled([
-    readBoundedOAuthJson(userRes, 'Failed to fetch GitHub user profile'),
-    readBoundedOAuthJson(emailsRes, 'Failed to fetch GitHub user emails'),
+    readBoundedJsonResponse(
+      userRes,
+      MAX_OAUTH_RESPONSE_BYTES,
+      'Failed to fetch GitHub user profile',
+    ),
+    readBoundedJsonResponse(
+      emailsRes,
+      MAX_OAUTH_RESPONSE_BYTES,
+      'Failed to fetch GitHub user emails',
+    ),
   ]);
 
   if (userOutcome.status === 'rejected') {
@@ -600,66 +617,6 @@ function pickVerifiedGithubEmail(rawEmails: unknown): string | null {
   }
 
   return primaryVerified ?? fallbackVerified;
-}
-
-async function readBoundedOAuthJson(
-  res: Response,
-  failureMessage: string,
-): Promise<unknown> {
-  if (!res.ok) {
-    await res.body?.cancel().catch(() => undefined);
-    throw new AppError('UNAUTHORIZED', failureMessage);
-  }
-
-  const rawContentLength = res.headers.get('content-length');
-  if (rawContentLength !== null) {
-    const advertisedBytes = Number.parseInt(rawContentLength.trim(), 10);
-    if (Number.isFinite(advertisedBytes) && advertisedBytes > MAX_OAUTH_RESPONSE_BYTES) {
-      await res.body?.cancel().catch(() => undefined);
-      throw new AppError('UNAUTHORIZED', failureMessage);
-    }
-  }
-
-  let rawText: string;
-  const bodyStream = res.body as ReadableStream<Uint8Array> | null;
-  if (!bodyStream) {
-    rawText = await res.text();
-    if (Buffer.byteLength(rawText, 'utf8') > MAX_OAUTH_RESPONSE_BYTES) {
-      throw new AppError('UNAUTHORIZED', failureMessage);
-    }
-  } else {
-    const reader = bodyStream.getReader();
-    const chunks: Buffer[] = [];
-    let totalBytes = 0;
-
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) {
-          break;
-        }
-        if (value.byteLength === 0) {
-          continue;
-        }
-        totalBytes += value.byteLength;
-        if (totalBytes > MAX_OAUTH_RESPONSE_BYTES) {
-          await reader.cancel().catch(() => undefined);
-          throw new AppError('UNAUTHORIZED', failureMessage);
-        }
-        chunks.push(Buffer.from(value));
-      }
-    } finally {
-      reader.releaseLock();
-    }
-
-    rawText = Buffer.concat(chunks).toString('utf8');
-  }
-
-  try {
-    return JSON.parse(rawText) as unknown;
-  } catch {
-    throw new AppError('UNAUTHORIZED', failureMessage);
-  }
 }
 
 function signStateEntries(entries: readonly OAuthStateEntry[], secret: string): string {
@@ -912,10 +869,6 @@ function readSingleQueryString(raw: unknown): string | undefined {
     return raw[0];
   }
   return undefined;
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 export type SocialOAuthProviderName = 'google' | 'github';

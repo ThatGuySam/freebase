@@ -187,7 +187,7 @@ Connections start **anonymous** (governed by the `"public"` role, if any) until 
 
 #### 1. `auth` — Authenticate or Refresh Token
 
-Accepts the same 15-minute JWT access tokens and `baas_...` API tokens used on HTTP. Resend `auth` with a fresh JWT before expiry to keep a long-lived socket authenticated without dropping subscriptions.
+Accepts the same 15-minute JWT access tokens, `baas_...` API tokens, and external OIDC / SSO Bearer tokens (`AUTH_EXTERNAL_ISSUERS`) used on HTTP. Resend `auth` with a fresh JWT or external SSO token before expiry to keep a long-lived socket authenticated without dropping subscriptions.
 
 ```json
 {

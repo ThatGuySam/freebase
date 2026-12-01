@@ -6,6 +6,7 @@ import type { DatabaseClient } from '../db/database-types.js';
 import type { ErrorCode } from '../errors/app-error.js';
 import type { ServerPlugin } from '../plugins/server-plugin.js';
 import type { SchemaRegistry } from '../schema/schema-types.js';
+import type { BearerTokenVerifier } from '../system-access/bearer-token-verifier.js';
 
 export const WEBSOCKET_UPGRADE_PATH = '/system/websockets';
 export const WEBSOCKET_CLOSE_UNAUTHORIZED = 4401;
@@ -93,6 +94,7 @@ export interface WebSocketHubDependencies {
   accessGate: AccessGate;
   config: ServerConfig;
   getSchemaRegistry: () => SchemaRegistry;
+  bearerTokenVerifier?: BearerTokenVerifier;
   customAuthResolver?: AuthResolver;
 }
 

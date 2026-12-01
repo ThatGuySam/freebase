@@ -2,6 +2,15 @@
 
 > Finished milestones moved from [`TODO.md`](TODO.md). Architecture & roadmap: [`docs/architecture.md`](docs/architecture.md)
 
+### External Auth & Enterprise SSO (Completed 2026-12-01)
+
+> goal: Trust tokens from Clerk and company SSO providers without making users sign in twice.
+
+- [x] Write external auth & SSO spec (`docs/auth.md`)
+- [x] Unify HTTP and WebSocket Bearer token checks behind one shared verifier
+- [x] Verify Clerk and OIDC / JWKS company SSO tokens (Okta, Auth0, Microsoft, Google Workspace) and map them via `system_identities`
+      Definition of Done: External Clerk and SSO tokens work across REST and live WebSockets, map cleanly to `system_users`, and cut off immediately on token expiry or user suspension.
+
 ### Passwordless & Social Sign-In (Completed 2026-11-30)
 
 > goal: Let people sign in with magic links, Google, or GitHub while landing on one user account.

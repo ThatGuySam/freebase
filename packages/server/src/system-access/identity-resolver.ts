@@ -255,6 +255,105 @@ export async function resolveVerifiedHumanUserInTransaction(
   };
 }
 
+export async function resolveEmailLessExternalHumanUserInTransaction(
+  trx: Transaction<DynamicDatabase>,
+  options: ResolveEmailLessExternalHumanUserOptions,
+): Promise<VerifiedUser> {
+  const { schemaName, signupMode, defaultRoleName } = options;
+  const provider = options.provider.trim();
+  const providerUserId = options.providerUserId.trim();
+
+  if (provider.length === 0 || providerUserId.length === 0) {
+    throw new AppError('UNAUTHORIZED', 'Invalid external identity');
+  }
+
+  if (signupMode !== 'open') {
+    throw new AppError(
+      'UNAUTHORIZED',
+      'Verified email claim is required in invite_only mode',
+    );
+  }
+
+  await sql`
+    SELECT pg_advisory_xact_lock(
+      hashtextextended(${`identity:${provider}:${providerUserId}`}, 0)
+    )
+  `.execute(trx);
+
+  const existingLookup = await sql<UserLookupRow>`
+    SELECT u.id, u.email, u.kind, u.is_admin, u.status
+    FROM ${sql.id(schemaName, 'system_identities')} i
+    INNER JOIN ${sql.id(schemaName, 'system_users')} u
+      ON u.id = i.user_id
+    WHERE i.provider = ${provider}
+      AND i.provider_user_id = ${providerUserId}
+    LIMIT 1
+    FOR UPDATE OF u
+  `.execute(trx);
+
+  const existingUser = existingLookup.rows[0];
+  if (existingUser) {
+    if (existingUser.status !== 'active' || existingUser.kind !== 'human') {
+      throw new AppError('UNAUTHORIZED', 'Account is not active or permitted to sign in');
+    }
+
+    return {
+      id: existingUser.id,
+      email: existingUser.email,
+      kind: existingUser.kind,
+      is_admin: existingUser.is_admin,
+    };
+  }
+
+  const inserted = await sql<UserLookupRow>`
+    INSERT INTO ${sql.id(schemaName, 'system_users')} (
+      email,
+      password_hash,
+      kind,
+      is_admin,
+      status
+    )
+    VALUES (
+      NULL,
+      NULL,
+      'human',
+      false,
+      'active'
+    )
+    RETURNING id, email, kind, is_admin, status
+  `.execute(trx);
+
+  const createdUser = inserted.rows[0];
+  if (!createdUser || createdUser.status !== 'active' || createdUser.kind !== 'human') {
+    throw new AppError('UNAUTHORIZED', 'Account is not active or permitted to sign in');
+  }
+
+  if (defaultRoleName && defaultRoleName.trim().length > 0) {
+    await sql`
+      INSERT INTO ${sql.id(schemaName, 'system_user_roles')} (user_id, role_id)
+      SELECT ${createdUser.id}::uuid, r.id
+      FROM ${sql.id(schemaName, 'system_roles')} r
+      WHERE r.name = ${defaultRoleName.trim()}
+      ON CONFLICT (user_id, role_id) DO NOTHING
+    `.execute(trx);
+  }
+
+  await linkIdentityInTransaction(
+    trx,
+    schemaName,
+    createdUser.id,
+    provider,
+    providerUserId,
+  );
+
+  return {
+    id: createdUser.id,
+    email: createdUser.email,
+    kind: createdUser.kind,
+    is_admin: createdUser.is_admin,
+  };
+}
+
 function resolveAllowedRedirectUrl(
   requestedRedirectTo: string | undefined,
   defaultRedirect: string,
@@ -362,6 +461,24 @@ async function linkIdentityInTransaction(
   }
 }
 
+export interface ResolveVerifiedHumanUserOptions {
+  schemaName: string;
+  signupMode: 'invite_only' | 'open';
+  defaultRoleName?: string;
+  provider?: string;
+  providerUserId?: string;
+  email: string | null;
+  emailVerified: boolean;
+}
+
+export interface ResolveEmailLessExternalHumanUserOptions {
+  schemaName: string;
+  signupMode: 'invite_only' | 'open';
+  defaultRoleName?: string;
+  provider: string;
+  providerUserId: string;
+}
+
 interface ValidatedRedirectUrl {
   canonicalUrl: string;
   comparableKey: string;
@@ -373,14 +490,4 @@ interface UserLookupRow {
   kind: 'human' | 'ai';
   is_admin: boolean;
   status: 'active' | 'suspended';
-}
-
-export interface ResolveVerifiedHumanUserOptions {
-  schemaName: string;
-  signupMode: 'invite_only' | 'open';
-  defaultRoleName?: string;
-  provider?: string;
-  providerUserId?: string;
-  email: string | null;
-  emailVerified: boolean;
 }

@@ -22,6 +22,7 @@ export {
 export { hashPassword, verifyPassword } from './password-hash.js';
 
 export {
+  MAX_SAFE_EXP_SECONDS,
   signAccessToken,
   verifyAccessToken,
   type AccessTokenClaims,
@@ -29,10 +30,25 @@ export {
 } from './jwt.js';
 
 export {
+  createBearerTokenVerifier,
+  DEFAULT_JWT_SECRET,
+  extractBearerTokenFromHeader,
+  extractUnverifiedJwtExpirationMs,
+  isUuid,
+  type BearerTokenVerifier,
+  type BearerTokenVerifierOptions,
+  type ExternalTokenVerifier,
+  type VerifiedBearerAuth,
+} from './bearer-token-verifier.js';
+
+export { isPlainObject, readBoundedJsonResponse } from './http-json.js';
+
+export {
   createDatabasePolicyProvider,
   createJwtAuthResolver,
   type DatabasePolicyProvider,
   type DatabasePolicyProviderOptions,
+  type JwtAuthResolverConfig,
 } from './db-policy-provider.js';
 
 export {
@@ -62,9 +78,21 @@ export {
   purgeExpiredAuthCodesInTransaction,
   resolveAllowedMagicLinkRedirectUrl,
   resolveAllowedOAuthRedirectUrl,
+  resolveEmailLessExternalHumanUserInTransaction,
   resolveVerifiedHumanUserInTransaction,
+  type ResolveEmailLessExternalHumanUserOptions,
   type ResolveVerifiedHumanUserOptions,
 } from './identity-resolver.js';
+
+export {
+  createExternalOidcTokenVerifier,
+  JWKS_CACHE_TTL_MS,
+  JWKS_ROTATION_COOLDOWN_MS,
+  MAX_EXTERNAL_JWT_LENGTH,
+  MAX_OIDC_RESPONSE_BYTES,
+  type ExternalOidcTokenVerifierOptions,
+  type OidcAsymmetricAlg,
+} from './oidc-token-verifier.js';
 
 export {
   createOAuthService,

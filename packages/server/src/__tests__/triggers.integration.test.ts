@@ -2937,7 +2937,8 @@ describe('Triggers & Automations Real-Postgres Integration Suite', () => {
         .send({ status: 'suspended' })
         .expect(200);
 
-      await runServerTickNow(new Date('2026-12-01T06:00:10.000Z'));
+      const futureDay = new Date(Date.now() + 7 * 86_400_000).toISOString().slice(0, 10);
+      await runServerTickNow(new Date(`${futureDay}T06:00:10.000Z`));
 
       const cutoffJobsRes = await request(server.app)
         .get('/system/jobs')

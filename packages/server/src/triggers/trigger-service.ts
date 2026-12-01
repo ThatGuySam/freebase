@@ -856,6 +856,7 @@ export function createTriggerService(deps: TriggerServiceDependencies): TriggerS
           triggerChain: nextChain,
           payload: jobPayload,
           maxAttempts: trigger.max_attempts,
+          nowIso: now.toISOString(),
         });
 
         enqueuedCount += 1;
@@ -902,6 +903,7 @@ export function createTriggerService(deps: TriggerServiceDependencies): TriggerS
 
     const activeUserCache = new Map<string, ActiveUserRecord | null>();
     const eventType = `auth.${event.action}` as OutboundEventType;
+    const nowIso = getNow().toISOString();
 
     for (const rawTrigger of triggersResult.rows) {
       const trigger = normalizeTriggerRow(rawTrigger);
@@ -939,6 +941,7 @@ export function createTriggerService(deps: TriggerServiceDependencies): TriggerS
           user_id: event.userId,
         },
         maxAttempts: trigger.max_attempts,
+        nowIso,
       });
     }
   };
@@ -1070,6 +1073,7 @@ export function createTriggerService(deps: TriggerServiceDependencies): TriggerS
           triggerChain: nextChain,
           payload: normalizedPayload,
           maxAttempts: triggerLookup.max_attempts,
+          nowIso: now.toISOString(),
         });
         return { id: inserted.id, failedImmediately: false };
       });
@@ -1594,6 +1598,7 @@ export function createTriggerService(deps: TriggerServiceDependencies): TriggerS
             scheduled_for: minuteStartIso,
           },
           maxAttempts: trigger.max_attempts,
+          nowIso: now.toISOString(),
         });
 
         enqueued += 1;
@@ -2485,6 +2490,7 @@ interface InsertPendingJobInput {
   triggerChain: readonly string[];
   payload: Record<string, unknown>;
   maxAttempts: number;
+  nowIso: string;
 }
 
 async function insertPendingJobInTransaction(
@@ -2502,7 +2508,8 @@ async function insertPendingJobInTransaction(
       trigger_depth,
       trigger_chain,
       payload,
-      max_attempts
+      max_attempts,
+      next_run_at
     )
     VALUES (
       ${input.triggerId}::uuid,
@@ -2513,7 +2520,8 @@ async function insertPendingJobInTransaction(
       ${input.triggerDepth},
       ${buildTextArraySql(input.triggerChain)},
       ${JSON.stringify(input.payload)}::jsonb,
-      ${input.maxAttempts}
+      ${input.maxAttempts},
+      ${input.nowIso}::timestamptz
     )
     RETURNING id
   `.execute(trx);
@@ -2527,7 +2535,6 @@ async function insertPendingJobInTransaction(
 
 interface InsertFailedJobInput extends InsertPendingJobInput {
   lastError: string;
-  nowIso: string;
 }
 
 async function insertFailedJobInTransaction(

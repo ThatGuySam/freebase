@@ -68,11 +68,11 @@ Single-row `POST`/`PATCH`/`DELETE`, nested relation payloads, and multi-step `PO
 
 - **Real-world impact:** Column allowlists, foreign-key checks, write-only secret stripping, and after-save `checkFilter` rollbacks behave identically everywhere. If step 4 or a nested child fails, the entire save rolls back cleanly.
 
-### 9. 15-minute access tokens, DB refresh sessions, and revocable API tokens
+### 9. 15-minute access tokens, DB refresh sessions, revocable API tokens, and external OIDC tokens
 
-Access tokens (`JWT_SECRET`, `15 min` default) carry only `{ sub: userId, iat, exp }` and verify in memory without hitting a session table. Refresh tokens (`30 days` default) store only a SHA-256 hash in `system_sessions` and rotate on every refresh, while long-lived `baas_...` API tokens store only a SHA-256 hash in `system_api_tokens` for AI agents and scripts.
+Access tokens (`JWT_SECRET`, `15 min` default) carry only `{ sub: userId, iat, exp }` and verify in memory without hitting a session table. Refresh tokens (`30 days` default) store only a SHA-256 hash in `system_sessions` and rotate on every refresh, long-lived `baas_...` API tokens store only a SHA-256 hash in `system_api_tokens` for AI agents and scripts, and external OIDC / JWKS Bearer tokens (`AUTH_EXTERNAL_ISSUERS`) verify against cached public keys and resolve via `system_identities` in 1 indexed read.
 
-- **Real-world impact:** Fast JWT verification on browser hot paths, while deleting a `system_sessions` or `system_api_tokens` row — or suspending a user — cuts off sessions and agents right away.
+- **Real-world impact:** Fast token verification on browser and SSO hot paths, while deleting a `system_sessions` or `system_api_tokens` row — or suspending a user — cuts off sessions, external SSO callers, and agents right away.
 
 ### 10. Pooler-safe timeouts and string 64-bit IDs
 
@@ -120,12 +120,12 @@ Per-request SQL timeouts (`QUERY_TIMEOUT_MS`) stay scoped inside transactions ra
 
 ### Built and Verified Today (V1)
 
-Tested across Postgres 14, 16, and 17 with 292 automated unit and real-Postgres integration tests:
+Tested across Postgres 14, 16, and 17 with 302 automated unit and real-Postgres integration tests:
 
 - **Database & schema discovery:** Live table/view/key/enum/link introspection, missing FK index warnings, SSL + custom CA support, boot retries, pooler-safe timeouts, and zero-restart `POST /system/schema/refresh`.
 - **Schema Builder API (`/system/schema/*`):** Admin-only HTTP creation, renaming, editing, and deletion of tables, fields, and `many-to-one`, `many-to-many`, and `many-to-any` relationships — with automatic FK indexes and row-count delete brakes.
 - **Instant REST API:** Full CRUD, filter-based deletes (including two-key join tables), single-query nested & polymorphic reads, full-word camelCase filtering, multi-column sorting, signed `after` bookmarks, grouped math summaries, transactional nested writes with exact error paths, and `$ref` batch writes.
-- **Auth, permissions & deploy:** `system_*` users (`human` and `ai`), roles, and allow-only policies with per-rule column masking and after-save `checkFilter` rollback; first-boot admin; email + password login, single-use magic links, Google & GitHub redirect sign-in (with `system_identities` verified-email auto-linking and configurable `invite_only` vs `open` sign-up), rotating refresh sessions, password reset emails, and revocable `baas_...` API tokens (`system_api_tokens`); caller-scoped OpenAPI + `/system/docs`; production Alpine `Dockerfile`.
+- **Auth, permissions & deploy:** `system_*` users (`human` and `ai`), roles, and allow-only policies with per-rule column masking and after-save `checkFilter` rollback; first-boot admin; email + password login, single-use magic links, Google & GitHub redirect sign-in, and external Clerk & OIDC / JWKS company SSO token verification (`AUTH_EXTERNAL_ISSUERS`, `AUTH_EXTERNAL_AUDIENCE`) across REST and live WebSockets (with `system_identities` verified-email auto-linking and configurable `invite_only` vs `open` sign-up); rotating refresh sessions, password reset emails, and revocable `baas_...` API tokens (`system_api_tokens`); caller-scoped OpenAPI + `/system/docs`; production Alpine `Dockerfile`.
 - **AI / MCP Server (`/system/mcp` & `@baas/mcp`):** Built-in Streamable HTTP MCP endpoint plus standalone zero-dependency stdio runner (`packages/mcp`) authenticating strictly as `"ai"` users via `baas_...` API tokens, scoping listed tools and schema visibility to that AI user's live policies, and enforcing `confirmDelete: true` brakes on destructive actions.
 - **File storage (`/system/files`):** Streaming `multipart/form-data` and binary uploads to local disk or zero-SDK SigV4 S3/R2/MinIO buckets, `system_files` policy governance + `checkFilter` orphan-free rollback, `ETag` + `Range` (`206`) downloads with XSS-safe headers, user-table FK links, and automatic storage cleanup on delete.
 - **WebSockets (`ws://<host>/system/websockets`):** Server-side pub/sub pushing live `create`, `update`, and `delete` events from committed writes with zero Postgres triggers or Redis, governed by global (`system_settings`) and auto-synced per-table (`system_tables`) switches, per-subscriber `read` policies + column masking, fast in-memory scalar filtering with SQL fallback for relation filters, and instant cutoff on toggle-off, token expiry, user suspension, or policy revocation.
@@ -136,8 +136,8 @@ Tested across Postgres 14, 16, and 17 with 292 automated unit and real-Postgres 
 
 These plug into the existing access gate and post-write hooks without changing how tables or policies work:
 
-- **Admin UI & Docs Site:** Spreadsheet data grid, visual schema editor, and browser policy management.
-- **External Auth & Enterprise SSO:** Clerk and OIDC / JWKS company SSO token verification.
+- **Schema Metadata Tables (`system_columns` & `system_relations`):** Auto-synced column and relationship metadata rows storing formatting, validation, and Admin UI display settings while keeping Postgres as the source of truth.
+- **Admin UI & Docs Site:** Spreadsheet data grid, visual schema editor, browser policy management, and hosted docs site.
 
 ## Next Steps
 

@@ -20,6 +20,11 @@ import type {
   TableSchema,
 } from '../schema/schema-types.js';
 import {
+  createBearerTokenVerifier,
+  extractBearerTokenFromHeader,
+} from '../system-access/bearer-token-verifier.js';
+import { createExternalOidcTokenVerifier } from '../system-access/oidc-token-verifier.js';
+import {
   isSystemTablesSyncedTableName,
   loadWebsocketsSystemState,
 } from '../system-access/system-tables.js';
@@ -27,10 +32,7 @@ import {
   canEvaluateSubscriptionInMemory,
   evaluateRowForSubscriptionInMemory,
 } from './in-memory-filter.js';
-import {
-  extractBearerTokenFromHeader,
-  verifyWebSocketBearerToken,
-} from './websocket-auth.js';
+import { verifyWebSocketBearerToken } from './websocket-auth.js';
 import {
   WEBSOCKET_CLOSE_GOING_AWAY,
   WEBSOCKET_CLOSE_UNAUTHORIZED,
@@ -79,6 +81,23 @@ export function createWebSocketHub(deps: WebSocketHubDependencies): WebSocketHub
     noServer: true,
     maxPayload: WEBSOCKET_MAX_CLIENT_PAYLOAD_BYTES,
   });
+
+  const sharedBearerTokenVerifier =
+    deps.bearerTokenVerifier ??
+    (deps.config.enableSystemTables
+      ? createBearerTokenVerifier({
+          dbClient: deps.dbClient,
+          databaseSchema: deps.config.databaseSchema,
+          jwtSecret: deps.config.jwtSecret,
+          externalTokenVerifier:
+            deps.config.authExternalIssuers.length > 0
+              ? createExternalOidcTokenVerifier({
+                  dbClient: deps.dbClient,
+                  config: deps.config,
+                })
+              : undefined,
+        })
+      : undefined);
 
   const connections = new Set<ClientConnection>();
   const subscriptionsByTable = new Map<
@@ -492,6 +511,7 @@ export function createWebSocketHub(deps: WebSocketHubDependencies): WebSocketHub
         const verified = await verifyWebSocketBearerToken(parsed.token, {
           dbClient: deps.dbClient,
           config: deps.config,
+          bearerTokenVerifier: sharedBearerTokenVerifier,
           customAuthResolver: deps.customAuthResolver,
         });
 
@@ -1216,6 +1236,7 @@ export function createWebSocketHub(deps: WebSocketHubDependencies): WebSocketHub
         const verified = await verifyWebSocketBearerToken(bearerToken, {
           dbClient: deps.dbClient,
           config: deps.config,
+          bearerTokenVerifier: sharedBearerTokenVerifier,
           customAuthResolver: deps.customAuthResolver,
         });
         initialActor = verified.actor;

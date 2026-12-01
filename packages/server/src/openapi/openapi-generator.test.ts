@@ -308,6 +308,14 @@ describe('generateOpenApiDocument', () => {
     expect(paths['/system/magic-link/request']?.post).toBeDefined();
     expect(paths['/system/oauth/{provider}']?.get).toBeDefined();
     expect(paths['/system/oauth/{provider}/callback']?.get).toBeDefined();
+
+    const securitySchemes = (
+      doc.components as {
+        securitySchemes: { bearerAuth: { description: string } };
+      }
+    ).securitySchemes;
+    expect(securitySchemes.bearerAuth.description).toContain('AUTH_EXTERNAL_ISSUERS');
+    expect(securitySchemes.bearerAuth.description).toContain('baas_...');
   });
 
   it('generates full CRUD routes and query parameters for user tables (/posts)', () => {

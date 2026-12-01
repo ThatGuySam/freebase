@@ -16,21 +16,11 @@
   - [ ] stores display and Admin UI settings per link
         Definition of Done: Boot, Schema Builder edits, and `/system/schema/refresh` keep `system_tables`, `system_columns`, and `system_relations` in lockstep with Postgres, and `GET /system/schema` surfaces their settings.
 
-### External Auth & Enterprise SSO
-
-> goal: Trust tokens from Clerk and company SSO providers without making users sign in twice.
-
-- [ ] Write external auth & SSO spec (`docs/auth.md`)
-- [ ] Unify HTTP and WebSocket Bearer token checks behind one shared verifier
-- [ ] Verify Clerk and OIDC / JWKS company SSO tokens (Okta, Auth0, Microsoft, Google Workspace) and map them via `system_identities`
-      Definition of Done: External Clerk and SSO tokens work across REST and live WebSockets, map cleanly to `system_users`, and cut off immediately on token expiry or user suspension.
-
 ### Admin UI & Docs Site
 
-> goal: Pick a frontend stack, build the Admin UI, and ship a hosted docs site from `docs/`.
+> goal: Build the Admin UI. Ship a hosted docs site from `docs/`.
 
-- [ ] Pick frontend framework (React vs Svelte vs Web Components)
-- [ ] Write Admin UI spec (use AI Canvas / SDLC as Code to wireframe)
+- [ ] Wireframe Admin UI (use AI Canvas)
 - [ ] Build core Admin UI screens
   - [ ] Login
   - [ ] Content — table-style data browsing & editing
@@ -80,7 +70,7 @@
 > goal: Clean up awkward names so the API reads like plain English and matches Postgres 1-to-1.
 
 - [ ] Rename "fields" to "columns" everywhere to match Postgres
-- [ ] Swap jargon (`filename_download` -> `original_filename`, `many-to-any` -> `polymorphic`) for plain English
+- [ ] Swap jargon (`filename_download` -> `original_filename`, `many-to-any` -> `polymorphic`, etc.)
 - [ ] Pick one style for system routes (no more mixing `api-tokens` and `api_tokens`)
 - [ ] Simplify nested queries (swap `deep` + underscores for a clean `include` style)
 - [ ] Tidy up polymorphic selection and pagination flags (`count` / `cursor`)
@@ -88,10 +78,11 @@
 - [ ] Keep README and specs focused on our core strengths (AI + MCP, single-query engine, Postgres as source of truth)
       Definition of Done: Names and query params feel clean and consistent across the API, MCP, OpenAPI, and tests.
 
-### Post-V1 Ideas Spike
+### Post-V1 Roadmap
 
 > goal: Gut-check the big ideas before building — decide what gets a spec, what gets parked, and what gets cut.
 
+- [ ] **Rate Limiting**
 - [ ] **Temporary access & approval flows**
   - expiring role and policy grants (`expires_at`) with automatic live WebSocket cutoff
   - lightweight access sign-offs vs Trigger + Email recipes
