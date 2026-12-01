@@ -234,5 +234,6 @@ Status `404` — identical to asking for `GET /projects/999999`. Callers can nev
 - **Model tables, fields, and links:** [`tables-and-links.md`](tables-and-links.md)
 - **Filter, page, and summarize data:** [`reading-data.md`](reading-data.md)
 - **Run nested and multi-step writes:** [`writing-data.md`](writing-data.md)
-- **Lock down users, roles, and fields:** [`auth-and-permissions.md`](auth-and-permissions.md)
+- **Sign in users and mint API tokens:** [`auth.md`](auth.md)
+- **Lock down roles, rows, and fields:** [`permissions.md`](permissions.md)
 - **Look up every operator, env var, and error code:** [`reference.md`](reference.md) or live at `GET /system/docs`

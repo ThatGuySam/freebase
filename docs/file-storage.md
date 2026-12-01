@@ -215,5 +215,5 @@ S3_FORCE_PATH_STYLE=false
 ## Next Steps
 
 - **Create foreign keys from your tables to `system_files`:** [`tables-and-links.md`](tables-and-links.md)
-- **Configure roles, `"public"` access, and `checkFilter` policies:** [`auth-and-permissions.md`](auth-and-permissions.md)
+- **Configure roles, `"public"` access, and `checkFilter` policies:** [`permissions.md`](permissions.md)
 - **Check all storage environment variables and routes:** [`reference.md`](reference.md)

@@ -6,8 +6,10 @@ export {
   SYSTEM_TABLE_NAMES,
   type PolicyRuleDefinition,
   type SystemApiTokenRow,
+  type SystemAuthCodeRow,
   type SystemEmailRow,
   type SystemFileRow,
+  type SystemIdentityRow,
   type SystemPolicyRow,
   type SystemRoleRow,
   type SystemSettingsRow,
@@ -37,6 +39,9 @@ export {
   API_TOKEN_PREFIX,
   createAuthService,
   createPasswordSignInProvider,
+  generateRandomToken,
+  MagicLinkSignInProvider,
+  OAuthCodeSignInProvider,
   PasswordSignInProvider,
   sha256Hex,
   type AuthService,
@@ -49,3 +54,25 @@ export {
   type SignInProvider,
   type VerifiedUser,
 } from './auth-service.js';
+
+export {
+  appendQueryParamToUrl,
+  loadActiveHumanUserByIdInTransaction,
+  normalizeAndValidateEmail,
+  purgeExpiredAuthCodesInTransaction,
+  resolveAllowedMagicLinkRedirectUrl,
+  resolveAllowedOAuthRedirectUrl,
+  resolveVerifiedHumanUserInTransaction,
+  type ResolveVerifiedHumanUserOptions,
+} from './identity-resolver.js';
+
+export {
+  createOAuthService,
+  MAX_OAUTH_RESPONSE_BYTES,
+  OAUTH_STATE_COOKIE_NAME,
+  type OAuthCallbackResult,
+  type OAuthRedirectInitResult,
+  type OAuthService,
+  type OAuthServiceOptions,
+  type SocialOAuthProviderName,
+} from './oauth-service.js';

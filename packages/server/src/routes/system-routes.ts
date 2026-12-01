@@ -26,7 +26,7 @@ import type {
   TableSchema,
 } from '../schema/schema-types.js';
 import type { FileService, StorageAdapter } from '../storage/index.js';
-import type { AuthService } from '../system-access/index.js';
+import type { AuthService, OAuthService } from '../system-access/index.js';
 import type { TriggerService } from '../triggers/index.js';
 import {
   executeBatchWrites,
@@ -46,6 +46,8 @@ const RESERVED_SYSTEM_SLUGS: ReadonlySet<string> = new Set([
   'refresh',
   'logout',
   'password-reset',
+  'magic-link',
+  'oauth',
   'api-tokens',
   'mcp',
   'settings',
@@ -260,7 +262,7 @@ export function createSystemRouter(deps: SystemRouteDependencies): Router {
   });
 
   router.post('/login', async (req, res) => {
-    if (!deps.authService) {
+    if (!deps.config.enableSystemTables || !deps.authService) {
       throw new AppError('NOT_FOUND');
     }
     const body = ensureObjectBody(req.body);
@@ -273,7 +275,7 @@ export function createSystemRouter(deps: SystemRouteDependencies): Router {
   });
 
   router.post('/refresh', async (req, res) => {
-    if (!deps.authService) {
+    if (!deps.config.enableSystemTables || !deps.authService) {
       throw new AppError('NOT_FOUND');
     }
     const body = ensureObjectBody(req.body);
@@ -285,7 +287,7 @@ export function createSystemRouter(deps: SystemRouteDependencies): Router {
   });
 
   router.post('/logout', async (req, res) => {
-    if (!deps.authService) {
+    if (!deps.config.enableSystemTables || !deps.authService) {
       throw new AppError('NOT_FOUND');
     }
     const body = ensureObjectBody(req.body);
@@ -297,7 +299,7 @@ export function createSystemRouter(deps: SystemRouteDependencies): Router {
   });
 
   router.post('/password-reset/request', async (req, res) => {
-    if (!deps.authService) {
+    if (!deps.config.enableSystemTables || !deps.authService) {
       throw new AppError('NOT_FOUND');
     }
     const body = ensureObjectBody(req.body);
@@ -309,7 +311,7 @@ export function createSystemRouter(deps: SystemRouteDependencies): Router {
   });
 
   router.post('/password-reset/confirm', async (req, res) => {
-    if (!deps.authService) {
+    if (!deps.config.enableSystemTables || !deps.authService) {
       throw new AppError('NOT_FOUND');
     }
     const body = ensureObjectBody(req.body);
@@ -324,6 +326,55 @@ export function createSystemRouter(deps: SystemRouteDependencies): Router {
       body.new_password,
     );
     res.status(200).json({ data: result });
+  });
+
+  router.post('/magic-link/request', async (req, res) => {
+    if (!deps.config.enableSystemTables || !deps.authService) {
+      throw new AppError('NOT_FOUND');
+    }
+    const body = ensureObjectBody(req.body);
+    if (typeof body.email !== 'string' || body.email.trim().length === 0) {
+      throw new AppError('BAD_REQUEST', 'email is required');
+    }
+    if (body.redirect_to !== undefined && typeof body.redirect_to !== 'string') {
+      throw new AppError('BAD_REQUEST', 'redirect_to must be a string');
+    }
+    const result = await deps.authService.requestMagicLink(body.email, body.redirect_to);
+    res.status(200).json({ data: result });
+  });
+
+  router.get('/oauth/:provider', (req, res) => {
+    if (!deps.config.enableSystemTables || !deps.oauthService) {
+      throw new AppError('NOT_FOUND');
+    }
+    const init = deps.oauthService.startRedirect(req, req.params.provider);
+    res
+      .setHeader('Set-Cookie', init.setCookieHeader)
+      .setHeader('Cache-Control', 'no-store')
+      .redirect(302, init.redirectUrl);
+  });
+
+  router.get('/oauth/:provider/callback', async (req, res) => {
+    if (!deps.config.enableSystemTables || !deps.oauthService) {
+      throw new AppError('NOT_FOUND');
+    }
+    try {
+      const outcome = await deps.oauthService.handleCallback(req, req.params.provider);
+      res
+        .setHeader('Set-Cookie', outcome.setCookieHeader)
+        .setHeader('Cache-Control', 'no-store')
+        .redirect(302, outcome.redirectUrl);
+    } catch (err) {
+      const errorCookie = deps.oauthService.buildCallbackErrorCookieHeader(
+        req,
+        req.params.provider,
+      );
+      if (errorCookie !== undefined) {
+        res.setHeader('Set-Cookie', errorCookie);
+      }
+      res.setHeader('Cache-Control', 'no-store');
+      throw err;
+    }
   });
 
   router.post('/files/upload', async (req, res) => {
@@ -815,6 +866,7 @@ export interface SystemRouteDependencies {
   accessGate: AccessGate;
   config: ServerConfig;
   authService?: AuthService;
+  oauthService?: OAuthService;
   fileService?: FileService;
   mcpServer?: McpServer;
   triggerService?: TriggerService;

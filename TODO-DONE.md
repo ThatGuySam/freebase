@@ -2,18 +2,18 @@
 
 > Finished milestones moved from [`TODO.md`](TODO.md). Architecture & roadmap: [`docs/architecture.md`](docs/architecture.md)
 
-### Email Basic
+### Passwordless & Social Sign-In (Completed 2026-11-30)
 
-> goal: Reliable baseline email so apps, bots, workflows, and auth never drop a message.
+> goal: Let people sign in with magic links, Google, or GitHub while landing on one user account.
 
-- [x] Lock down MVP choices
-- [x] Write spec (`docs/email.md`)
-- [x] Access-scoped send endpoint (`POST /system/email/send`) + MCP tool
-- [x] Postgres send queue with smart retries (skip permanent failures) and safe logs
-- [x] Pluggable email providers (`log`, `smtp`, `webhook`, plus `resend`)
-- [x] Run unit tests
-- [x] Write Resend test instructions for human verification
-      Definition of Done: Authorized apps, bots, and auth flows send email reliably through pluggable providers with smart retries and safe delivery logs.
+- [x] Lock down MVP choices (`.env` config, `system_identities`, verified-email auto-link, 60s OAuth handoff code, invite-only first)
+- [x] Write passwordless & social sign-in spec (`docs/auth.md` & `docs/permissions.md`)
+- [x] Add `system_identities` linking verified logins to one user (starting invite-only)
+- [x] Add single-use magic-link sign-in queued through `system_emails`
+- [x] Add Google and GitHub redirect sign-in (60s handoff code → `POST /system/login`)
+- [x] Add configurable open sign-up (`AUTH_SIGNUP_MODE=open`) with an optional default role
+- [x] Update relevant docs.
+      Definition of Done: Users can sign in with magic links, Google, or GitHub via `.env` config (invite-only by default or open sign-up when enabled), auto-link verified emails safely via `system_identities`, and get the exact same session and permission check.
 
 ### Project Setup & Architecture Specs (Completed 2026-11-25)
 
@@ -90,7 +90,7 @@
 
 > goal: Control which rows and fields each user can see or edit using live allow-only rules in Postgres.
 
-- [x] Write users, roles & policies guide (`docs/auth-and-permissions.md`)
+- [x] Write users, roles & policies guide (`docs/permissions.md`)
 - [x] Create platform tables for users, roles, policies, and assignments with indexed foreign keys
 - [x] Check allow-only additive rules (role policies + direct user policies) live on every request
 - [x] Enforce allowed fields, row filters, and after-save checks (rolling back disallowed writes) at every nesting level
@@ -102,7 +102,7 @@
 
 > goal: Sign users in with email + password, keep requests fast with short tokens, allow instant logout, and handle password resets.
 
-- [x] Write sign-in & session guide (`docs/auth-and-permissions.md`)
+- [x] Write sign-in & session guide (`docs/auth.md`)
 - [x] Build pluggable sign-in interface starting with email and password (plus server-hashed passwords when admins create or update users)
 - [x] Issue 15-minute access tokens (carrying only user ID) paired with hashed refresh sessions in Postgres
 - [x] Support login, token refresh, and instant logout by deleting the session row

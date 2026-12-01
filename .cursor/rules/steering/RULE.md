@@ -38,8 +38,8 @@ Fully open-source backend in a box: point it at an existing Postgres, get an ins
 
 - User tables at the root: `posts` → `/posts`
 - Platform tables and actions under `/system`, `system_` prefix stripped, underscores kept: `system_user_roles` → `/system/user_roles`
-- Platform actions built in V1: `/system/health`, `/system/docs`, `/system/openapi.json`, `/system/schema`, `/system/schema/*`, `/system/schema/refresh`, `/system/settings`, `/system/tables`, `/system/websockets`, `/system/triggers`, `/system/jobs`, `/system/jobs/:id/retry`, `/system/automations/:idOrSlug`, `/system/batch`, `/system/files/upload`, `/system/files/:id/content`, `/system/api-tokens`, `/system/mcp`, `/system/login`, `/system/refresh`, `/system/logout`, `/system/password-reset/request`, `/system/password-reset/confirm`
-- Internal tables with no route: `system_sessions`, `system_password_resets`, `system_relations`
+- Platform actions built in V1: `/system/health`, `/system/docs`, `/system/openapi.json`, `/system/schema`, `/system/schema/*`, `/system/schema/refresh`, `/system/settings`, `/system/tables`, `/system/websockets`, `/system/triggers`, `/system/jobs`, `/system/jobs/:id/retry`, `/system/automations/:idOrSlug`, `/system/batch`, `/system/files/upload`, `/system/files/:id/content`, `/system/api-tokens`, `/system/mcp`, `/system/login`, `/system/magic-link/request`, `/system/oauth/:provider`, `/system/oauth/:provider/callback`, `/system/refresh`, `/system/logout`, `/system/password-reset/request`, `/system/password-reset/confirm`
+- Internal tables with no route: `system_sessions`, `system_password_resets`, `system_identities`, `system_auth_codes`, `system_relations`
 - Exact system tables per future feature are picked when that feature is built
 
 ## Landmines

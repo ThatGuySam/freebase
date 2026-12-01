@@ -207,6 +207,8 @@ describe('Access Control, Auth & Email End-to-End Integration', () => {
         'system_user_policies',
         'system_sessions',
         'system_password_resets',
+        'system_identities',
+        'system_auth_codes',
       ];
 
       for (const tableName of expectedBootstrappedTables) {

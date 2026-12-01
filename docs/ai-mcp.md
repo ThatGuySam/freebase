@@ -233,7 +233,7 @@ Granting `delete` (or admin schema access) still keeps guardrails in front of ir
 
 ## Next Steps
 
-- **Fine-tune roles, field masking, and `checkFilter` rules:** [`auth-and-permissions.md`](auth-and-permissions.md)
+- **Fine-tune roles, field masking, and `checkFilter` rules:** [`permissions.md`](permissions.md)
 - **See every filter operator and nested `fields` / `deep` option:** [`reading-data.md`](reading-data.md)
 - **Learn nested relation writes and `$ref` batches:** [`writing-data.md`](writing-data.md)
 - **Look up full route, env var, and error specs:** [`reference.md`](reference.md)

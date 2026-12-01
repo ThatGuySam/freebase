@@ -18,3 +18,4 @@ npm-debug.log*
 pnpm-debug.log*
 .DS_Store
 storage/
+ai-canvas/

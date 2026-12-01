@@ -17,7 +17,7 @@ No setup on your database. No code generation. Permissions and settings live as 
 - **Push live changes over WebSockets:** Row creates, updates, and deletes sent live. Users only get what they're allowed to see. Turn on globally or per table.
 - **Triggers and automations:** Catch row changes, sign-ins, cron schedules, or custom endpoints in Postgres, and hand off work to Lambda, Hatchet, or any URL with retries and short-lived user tokens.
 - **Send reliable emails:** Queue emails in Postgres (`POST /system/email/send` and MCP `send_email`) through a generic provider registry (`log`, `resend`, `smtp`, `webhook`) with smart retries and privacy-safe envelope logs.
-- **Sign in people and scripts:** Email/password login, password resets, and sessions or API tokens you can cut off anytime.
+- **Sign in people and scripts:** Email/password, magic links, Google/GitHub sign-in, password resets, and sessions or API tokens you can cut off anytime.
 - **Plug in AI tools safely:** Cursor, Claude Desktop, and CLI agents connect over MCP under the same row and column rules.
 - **Docs that update themselves:** Built-in API browser and OpenAPI docs update when tables change, and only show what you have access to.
 
@@ -50,7 +50,8 @@ Client / Admin / AI → HTTP → Sign-in Check → Access Check → Query or Wri
 │   ├── tables-and-links.md    # Existing Postgres discovery & HTTP schema builder
 │   ├── reading-data.md        # Fields, joins, filters, bookmarks, and summaries
 │   ├── writing-data.md        # CRUD, transactional nested writes, and batches
-│   ├── auth-and-permissions.md # Users, sessions, API tokens, roles, policies, and masking
+│   ├── auth.md                # Users, sessions, passwordless & social sign-in, and API tokens
+│   ├── permissions.md         # Allow-only roles, policies, row/check filters, and masking
 │   ├── websockets.md          # Live WebSocket subscriptions, toggles, and policy filtering
 │   ├── triggers.md            # Data, auth, cron, and endpoint triggers + Lambda/Hatchet guides
 │   ├── email.md               # Outbound email queue, provider registry, MCP tool, and envelope logs
@@ -130,7 +131,9 @@ curl http://localhost:3000/system/health
 | `DELETE /:table/:id`                        | Delete a row by ID                                                 |
 | `DELETE /:table?filter=...`                 | Delete matching rows (including join-table links)                  |
 | `POST /system/batch`                        | Run multiple creates, updates, and deletes all-or-nothing          |
-| `POST /system/login`                        | Sign in with email and password; get access and refresh tokens     |
+| `POST /system/login`                        | Sign in with password, magic link, or OAuth code; get fresh tokens |
+| `POST /system/magic-link/request`           | Queue a single-use magic-link sign-in email                        |
+| `GET /system/oauth/:provider`               | Start Google or GitHub sign-in (`/callback` returns a 60s code)    |
 | `POST /system/refresh`                      | Trade a refresh token for fresh tokens                             |
 | `POST /system/logout`                       | End a session right away                                           |
 | `POST /system/password-reset/*`             | Send a reset email (`/request`) or set a new password (`/confirm`) |

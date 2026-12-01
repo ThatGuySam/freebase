@@ -543,6 +543,7 @@ async function executeWriteStepCore(
   let savedCtid: string;
   let effectiveCheckFilter: FilterNode | null = decision.checkFilter;
   let revokeSessionsForUserId: string | null = null;
+  let revokeAuthCodesForUserId: string | null = null;
 
   try {
     if (op.action === 'create') {
@@ -645,13 +646,29 @@ async function executeWriteStepCore(
         ctx.schemaRegistry,
       );
 
-      if (
-        tableSchema.name === 'system_users' &&
-        (Object.prototype.hasOwnProperty.call(preparedData, 'password_hash') ||
+      if (tableSchema.name === 'system_users') {
+        const shouldRevokeSessions =
+          Object.prototype.hasOwnProperty.call(preparedData, 'password_hash') ||
           preparedData.status === 'suspended' ||
-          preparedData.kind === 'ai')
-      ) {
-        revokeSessionsForUserId = op.id;
+          preparedData.kind === 'ai';
+        const previousEmail =
+          typeof lockedUpdateState.cleanedRow.email === 'string'
+            ? lockedUpdateState.cleanedRow.email.trim().toLowerCase()
+            : null;
+        const updatedEmail =
+          typeof preparedData.email === 'string'
+            ? preparedData.email.trim().toLowerCase()
+            : null;
+        const emailChanged =
+          Object.prototype.hasOwnProperty.call(preparedData, 'email') &&
+          updatedEmail !== previousEmail;
+
+        if (shouldRevokeSessions) {
+          revokeSessionsForUserId = op.id;
+        }
+        if (shouldRevokeSessions || emailChanged) {
+          revokeAuthCodesForUserId = op.id;
+        }
       }
     }
   } catch (err) {
@@ -685,6 +702,13 @@ async function executeWriteStepCore(
       tableSchema.schemaName,
       'system_sessions',
     )} WHERE user_id = ${revokeSessionsForUserId}::uuid`.execute(trx);
+  }
+
+  if (revokeAuthCodesForUserId !== null) {
+    await sql`DELETE FROM ${sql.id(
+      tableSchema.schemaName,
+      'system_auth_codes',
+    )} WHERE user_id = ${revokeAuthCodesForUserId}::uuid`.execute(trx);
   }
 
   for (const deferred of deferredM2OConnectProjections) {

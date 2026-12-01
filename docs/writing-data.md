@@ -221,6 +221,6 @@ curl -s -X DELETE -G "http://localhost:3000/post_tags" \
 
 ## Next Steps
 
-- **Write row filters and after-save `checkFilter` rules:** [`auth-and-permissions.md`](auth-and-permissions.md)
+- **Write row filters and after-save `checkFilter` rules:** [`permissions.md`](permissions.md)
 - **Filter and query the data you just saved:** [`reading-data.md`](reading-data.md)
 - **Look up constraint error codes (`409`, `422`, `504`):** [`reference.md`](reference.md) or `GET /system/docs`

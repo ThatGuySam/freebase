@@ -2,8 +2,15 @@ import { createHmac } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import { createAccessGate } from '../access/access-gate.js';
 import { createAnonymousActor } from '../auth/request-actor.js';
+import { loadServerConfig, SERVER_CONFIG_SPECS } from '../config/server-config.js';
 import { createMailer } from '../email/mailer.js';
 import { AppError } from '../errors/app-error.js';
+import {
+  appendQueryParamToUrl,
+  normalizeAndValidateEmail,
+  resolveAllowedMagicLinkRedirectUrl,
+  resolveAllowedOAuthRedirectUrl,
+} from './identity-resolver.js';
 import { signAccessToken, verifyAccessToken } from './jwt.js';
 import { hashPassword, verifyPassword } from './password-hash.js';
 
@@ -256,5 +263,127 @@ describe('createAccessGate bootstrapOpenAccess guardrails', () => {
       const sysDecision = await gate.authorizeTableAction(anon, sysTable, 'read');
       expect(sysDecision.allowed).toBe(false);
     }
+  });
+});
+
+describe('passwordless & OAuth config and redirect allowlists', () => {
+  const baseEnv = { DATABASE_URL: 'postgres://localhost:5432/test' };
+
+  it('defaults AUTH_SIGNUP_MODE to invite_only and validates OAuth client/redirect pairings', () => {
+    const defaults = loadServerConfig(baseEnv);
+    expect(defaults.authSignupMode).toBe('invite_only');
+    expect(defaults.authDefaultRole).toBeUndefined();
+    expect(defaults.authRedirectUrls).toEqual([]);
+    expect(defaults.magicLinkTtlSeconds).toBe(900);
+    expect(defaults.magicLinkUrlBase).toBe('http://localhost:3000/login');
+
+    expect(() =>
+      loadServerConfig({ ...baseEnv, AUTH_SIGNUP_MODE: 'invalid_mode' }),
+    ).toThrow(/AUTH_SIGNUP_MODE/);
+
+    expect(() => loadServerConfig({ ...baseEnv, GOOGLE_CLIENT_ID: 'gid-only' })).toThrow(
+      /GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET/,
+    );
+
+    expect(() =>
+      loadServerConfig({ ...baseEnv, GITHUB_CLIENT_SECRET: 'gh-secret-only' }),
+    ).toThrow(/GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET/);
+
+    expect(() =>
+      loadServerConfig({
+        ...baseEnv,
+        GOOGLE_CLIENT_ID: 'gid',
+        GOOGLE_CLIENT_SECRET: 'gsecret',
+      }),
+    ).toThrow(/AUTH_REDIRECT_URLS/);
+
+    const validOAuth = loadServerConfig({
+      ...baseEnv,
+      AUTH_SIGNUP_MODE: 'open',
+      AUTH_DEFAULT_ROLE: 'member',
+      AUTH_REDIRECT_URLS:
+        'https://app.example.com/auth/callback, http://localhost:5173/login',
+      GOOGLE_CLIENT_ID: 'gid',
+      GOOGLE_CLIENT_SECRET: 'gsecret',
+    });
+    expect(validOAuth.authSignupMode).toBe('open');
+    expect(validOAuth.authDefaultRole).toBe('member');
+    expect(validOAuth.authRedirectUrls).toEqual([
+      'https://app.example.com/auth/callback',
+      'http://localhost:5173/login',
+    ]);
+  });
+
+  it('blocks open-redirect URLs, embedded credentials, and URL hashes while allowing exact configured callbacks', () => {
+    const cfg = {
+      magicLinkUrlBase: 'https://app.example.com/magic',
+      authRedirectUrls: [
+        'https://app.example.com/callback',
+        'http://localhost:5173/auth',
+      ],
+    };
+
+    expect(resolveAllowedMagicLinkRedirectUrl(undefined, cfg)).toBe(
+      'https://app.example.com/magic',
+    );
+    expect(
+      resolveAllowedMagicLinkRedirectUrl('https://app.example.com/callback/', cfg),
+    ).toBe('https://app.example.com/callback/');
+    expect(() =>
+      resolveAllowedMagicLinkRedirectUrl('https://evil.example.com/callback', cfg),
+    ).toThrow(/AUTH_REDIRECT_URLS/);
+
+    expect(resolveAllowedOAuthRedirectUrl(undefined, cfg)).toBe(
+      'https://app.example.com/callback',
+    );
+    expect(resolveAllowedOAuthRedirectUrl('http://localhost:5173/auth', cfg)).toBe(
+      'http://localhost:5173/auth',
+    );
+    expect(() =>
+      resolveAllowedOAuthRedirectUrl('https://app.example.com/callback#leak', cfg),
+    ).toThrow(/hash/);
+    expect(() =>
+      resolveAllowedOAuthRedirectUrl('https://app.example.com/callback#', cfg),
+    ).toThrow(/hash/);
+    expect(() =>
+      resolveAllowedMagicLinkRedirectUrl('https://app.example.com/callback#', cfg),
+    ).toThrow(/hash/);
+    expect(() =>
+      resolveAllowedOAuthRedirectUrl('https://app.example.com\\callback', cfg),
+    ).toThrow(/backslash/);
+    expect(() =>
+      loadServerConfig({
+        ...baseEnv,
+        MAGIC_LINK_URL_BASE: 'https://app.example.com/magic#',
+      }),
+    ).toThrow(/hash/);
+    expect(() =>
+      loadServerConfig({
+        ...baseEnv,
+        AUTH_REDIRECT_URLS: 'https://app.example.com/callback\\evil',
+      }),
+    ).toThrow(/backslash/);
+    expect(() => resolveAllowedOAuthRedirectUrl('javascript:alert(1)', cfg)).toThrow(
+      /http/,
+    );
+
+    expect(appendQueryParamToUrl('https://app.example.com/login?', 'token', 'abc')).toBe(
+      'https://app.example.com/login?token=abc',
+    );
+    expect(
+      appendQueryParamToUrl('https://app.example.com/login?next=%2Fhome', 'token', 'abc'),
+    ).toBe('https://app.example.com/login?next=%2Fhome&token=abc');
+
+    const baasPublicSpec = SERVER_CONFIG_SPECS.find(
+      (s) => s.configKey === 'baasPublicUrl',
+    );
+    expect(baasPublicSpec?.description).toContain('/system/oauth/:provider/callback');
+    const emailFromSpec = SERVER_CONFIG_SPECS.find((s) => s.configKey === 'emailFrom');
+    expect(emailFromSpec?.description).toContain(
+      'password reset, magic-link sign-in, and transactional emails',
+    );
+
+    expect(normalizeAndValidateEmail('  Sam@Example.com  ')).toBe('sam@example.com');
+    expect(() => normalizeAndValidateEmail('not-an-email')).toThrow(/email/);
   });
 });

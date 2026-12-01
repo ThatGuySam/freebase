@@ -60,19 +60,80 @@ export function loadServerConfig(
       : nonEmptyString(env.BAAS_PUBLIC_URL);
   let baasPublicUrl: string | undefined;
   if (rawBaasPublicUrl !== undefined) {
-    let parsedPublicUrl: URL;
-    try {
-      parsedPublicUrl = new URL(rawBaasPublicUrl);
-    } catch {
-      throw new Error('BAAS_PUBLIC_URL must be a valid http:// or https:// URL');
-    }
-    if (parsedPublicUrl.protocol !== 'http:' && parsedPublicUrl.protocol !== 'https:') {
-      throw new Error('BAAS_PUBLIC_URL must use http:// or https:// protocol');
-    }
-    if (parsedPublicUrl.username.length > 0 || parsedPublicUrl.password.length > 0) {
-      throw new Error('BAAS_PUBLIC_URL must not embed credentials');
-    }
-    baasPublicUrl = rawBaasPublicUrl.replace(/\/+$/, '');
+    baasPublicUrl = validateHttpUrl(rawBaasPublicUrl, 'BAAS_PUBLIC_URL').replace(
+      /\/+$/,
+      '',
+    );
+  }
+
+  const authSignupMode =
+    overrides.authSignupMode ?? parseAuthSignupMode(env.AUTH_SIGNUP_MODE);
+  const authDefaultRole =
+    overrides.authDefaultRole !== undefined
+      ? nonEmptyString(overrides.authDefaultRole)
+      : nonEmptyString(env.AUTH_DEFAULT_ROLE);
+  const authRedirectUrls =
+    overrides.authRedirectUrls !== undefined
+      ? overrides.authRedirectUrls.map((entry) =>
+          validateHttpUrl(entry, 'AUTH_REDIRECT_URLS', { disallowHash: true }),
+        )
+      : parseAuthRedirectUrls(env.AUTH_REDIRECT_URLS);
+
+  const rawPasswordResetUrlBase =
+    overrides.passwordResetUrlBase ??
+    nonEmptyString(env.PASSWORD_RESET_URL_BASE) ??
+    'http://localhost:3000/reset-password';
+  const passwordResetUrlBase = validateHttpUrl(
+    rawPasswordResetUrlBase,
+    'PASSWORD_RESET_URL_BASE',
+    { disallowHash: true },
+  );
+
+  const rawMagicLinkUrlBase =
+    overrides.magicLinkUrlBase ??
+    nonEmptyString(env.MAGIC_LINK_URL_BASE) ??
+    'http://localhost:3000/login';
+  const magicLinkUrlBase = validateHttpUrl(rawMagicLinkUrlBase, 'MAGIC_LINK_URL_BASE', {
+    disallowHash: true,
+  });
+  const magicLinkTtlSeconds =
+    overrides.magicLinkTtlSeconds ?? parsePositiveInt(env.MAGIC_LINK_TTL_SECONDS, 900);
+
+  const googleClientId =
+    overrides.googleClientId !== undefined
+      ? nonEmptyString(overrides.googleClientId)
+      : nonEmptyString(env.GOOGLE_CLIENT_ID);
+  const googleClientSecret =
+    overrides.googleClientSecret !== undefined
+      ? nonEmptyRawString(overrides.googleClientSecret)
+      : nonEmptyRawString(env.GOOGLE_CLIENT_SECRET);
+  if ((googleClientId !== undefined) !== (googleClientSecret !== undefined)) {
+    throw new Error(
+      'Both GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET are required to enable Google OAuth',
+    );
+  }
+
+  const githubClientId =
+    overrides.githubClientId !== undefined
+      ? nonEmptyString(overrides.githubClientId)
+      : nonEmptyString(env.GITHUB_CLIENT_ID);
+  const githubClientSecret =
+    overrides.githubClientSecret !== undefined
+      ? nonEmptyRawString(overrides.githubClientSecret)
+      : nonEmptyRawString(env.GITHUB_CLIENT_SECRET);
+  if ((githubClientId !== undefined) !== (githubClientSecret !== undefined)) {
+    throw new Error(
+      'Both GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET are required to enable GitHub OAuth',
+    );
+  }
+
+  if (
+    (googleClientId !== undefined || githubClientId !== undefined) &&
+    authRedirectUrls.length === 0
+  ) {
+    throw new Error(
+      'AUTH_REDIRECT_URLS must include at least one allowed frontend URL when Google or GitHub OAuth is enabled',
+    );
   }
 
   if (s3Endpoint !== undefined) {
@@ -164,6 +225,14 @@ export function loadServerConfig(
     passwordResetTtlSeconds:
       overrides.passwordResetTtlSeconds ??
       parsePositiveInt(env.PASSWORD_RESET_TTL_SECONDS, 3600),
+    magicLinkTtlSeconds,
+    authSignupMode,
+    authDefaultRole,
+    authRedirectUrls,
+    googleClientId,
+    googleClientSecret,
+    githubClientId,
+    githubClientSecret,
     adminEmail: overrides.adminEmail ?? env.ADMIN_EMAIL ?? undefined,
     adminPassword: overrides.adminPassword ?? env.ADMIN_PASSWORD ?? undefined,
     enableSystemTables,
@@ -176,10 +245,8 @@ export function loadServerConfig(
     smtpUser: overrides.smtpUser ?? env.SMTP_USER ?? undefined,
     smtpPass: overrides.smtpPass ?? env.SMTP_PASS ?? undefined,
     emailWebhookUrl: overrides.emailWebhookUrl ?? env.EMAIL_WEBHOOK_URL ?? undefined,
-    passwordResetUrlBase:
-      overrides.passwordResetUrlBase ??
-      env.PASSWORD_RESET_URL_BASE ??
-      'http://localhost:3000/reset-password',
+    passwordResetUrlBase,
+    magicLinkUrlBase,
     storageDriver,
     storageLocalDir,
     storageMaxFileBytes,
@@ -348,6 +415,60 @@ function parseCorsOrigins(raw: string | undefined): string[] | '*' {
     .filter((origin) => origin.length > 0);
 }
 
+function parseAuthSignupMode(raw: string | undefined): 'invite_only' | 'open' {
+  if (raw === undefined || raw.trim() === '') {
+    return 'invite_only';
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === 'invite_only' || normalized === 'open') {
+    return normalized;
+  }
+  throw new Error('AUTH_SIGNUP_MODE must be "invite_only" or "open"');
+}
+
+function validateHttpUrl(
+  raw: string,
+  envName: string,
+  options: { disallowHash?: boolean } = {},
+): string {
+  const trimmed = raw.trim();
+  if (trimmed.includes('\\')) {
+    throw new Error(`${envName} must not contain backslashes`);
+  }
+  if (options.disallowHash && trimmed.includes('#')) {
+    throw new Error(`${envName} must not contain URL hash fragments`);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`${envName} must be a valid http:// or https:// URL`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`${envName} must use http:// or https:// protocol`);
+  }
+  if (parsed.username.length > 0 || parsed.password.length > 0) {
+    throw new Error(`${envName} must not embed credentials`);
+  }
+  if (options.disallowHash && parsed.hash.length > 0) {
+    throw new Error(`${envName} must not contain URL hash fragments`);
+  }
+  return trimmed;
+}
+
+function parseAuthRedirectUrls(raw: string | undefined): string[] {
+  if (!raw || raw.trim() === '') {
+    return [];
+  }
+  const entries = raw
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+  return entries.map((entry) =>
+    validateHttpUrl(entry, 'AUTH_REDIRECT_URLS', { disallowHash: true }),
+  );
+}
+
 export interface ServerConfig {
   port: number;
   databaseUrl: string;
@@ -364,6 +485,14 @@ export interface ServerConfig {
   accessTokenTtlSeconds: number;
   refreshTokenTtlSeconds: number;
   passwordResetTtlSeconds: number;
+  magicLinkTtlSeconds: number;
+  authSignupMode: 'invite_only' | 'open';
+  authDefaultRole?: string;
+  authRedirectUrls: string[];
+  googleClientId?: string;
+  googleClientSecret?: string;
+  githubClientId?: string;
+  githubClientSecret?: string;
   adminEmail?: string;
   adminPassword?: string;
   enableSystemTables: boolean;
@@ -377,6 +506,7 @@ export interface ServerConfig {
   smtpPass?: string;
   emailWebhookUrl?: string;
   passwordResetUrlBase: string;
+  magicLinkUrlBase: string;
   storageDriver: 'local' | 's3';
   storageLocalDir: string;
   storageMaxFileBytes: number;
@@ -625,6 +755,80 @@ const SERVER_CONFIG_SPEC_MAP: {
     productionRequirement: 'Optional',
     description: 'Lifetime in seconds for one-time password reset tokens (1 hour).',
   },
+  magicLinkTtlSeconds: {
+    envVar: 'MAGIC_LINK_TTL_SECONDS',
+    configKey: 'magicLinkTtlSeconds',
+    category: 'Auth, JWT & Bootstrap',
+    defaultValue: '900',
+    productionRequirement: 'Optional',
+    description:
+      'Lifetime in seconds for single-use magic-link sign-in tokens (15 minutes).',
+  },
+  authSignupMode: {
+    envVar: 'AUTH_SIGNUP_MODE',
+    configKey: 'authSignupMode',
+    category: 'Auth, JWT & Bootstrap',
+    defaultValue: 'invite_only',
+    productionRequirement: 'Optional',
+    description:
+      'Controls whether unknown emails on magic-link and social sign-in are rejected (`invite_only`) or auto-registered (`open`).',
+  },
+  authDefaultRole: {
+    envVar: 'AUTH_DEFAULT_ROLE',
+    configKey: 'authDefaultRole',
+    category: 'Auth, JWT & Bootstrap',
+    defaultValue: 'Unset',
+    productionRequirement: 'Optional',
+    description:
+      'Optional role name in `system_roles` automatically assigned when `AUTH_SIGNUP_MODE=open` creates a new user.',
+  },
+  authRedirectUrls: {
+    envVar: 'AUTH_REDIRECT_URLS',
+    configKey: 'authRedirectUrls',
+    category: 'Auth, JWT & Bootstrap',
+    defaultValue: 'Unset',
+    productionRequirement: 'Required when Google or GitHub OAuth is enabled',
+    description:
+      'Comma-separated allowlist of frontend callback URLs permitted for OAuth redirects and `redirect_to` overrides.',
+  },
+  googleClientId: {
+    envVar: 'GOOGLE_CLIENT_ID',
+    configKey: 'googleClientId',
+    category: 'Auth, JWT & Bootstrap',
+    defaultValue: 'Unset',
+    productionRequirement:
+      'Paired with GOOGLE_CLIENT_SECRET when Google OAuth is enabled',
+    description:
+      'OAuth 2.0 client ID enabling `GET /system/oauth/google` redirect sign-in.',
+  },
+  googleClientSecret: {
+    envVar: 'GOOGLE_CLIENT_SECRET',
+    configKey: 'googleClientSecret',
+    category: 'Auth, JWT & Bootstrap',
+    defaultValue: 'Unset',
+    productionRequirement: 'Paired with GOOGLE_CLIENT_ID when Google OAuth is enabled',
+    description:
+      'OAuth 2.0 client secret used during the Google authorization-code exchange.',
+  },
+  githubClientId: {
+    envVar: 'GITHUB_CLIENT_ID',
+    configKey: 'githubClientId',
+    category: 'Auth, JWT & Bootstrap',
+    defaultValue: 'Unset',
+    productionRequirement:
+      'Paired with GITHUB_CLIENT_SECRET when GitHub OAuth is enabled',
+    description:
+      'OAuth app client ID enabling `GET /system/oauth/github` redirect sign-in.',
+  },
+  githubClientSecret: {
+    envVar: 'GITHUB_CLIENT_SECRET',
+    configKey: 'githubClientSecret',
+    category: 'Auth, JWT & Bootstrap',
+    defaultValue: 'Unset',
+    productionRequirement: 'Paired with GITHUB_CLIENT_ID when GitHub OAuth is enabled',
+    description:
+      'OAuth app client secret used during the GitHub authorization-code exchange.',
+  },
   adminEmail: {
     envVar: 'ADMIN_EMAIL',
     configKey: 'adminEmail',
@@ -658,7 +862,8 @@ const SERVER_CONFIG_SPEC_MAP: {
     category: 'Outbound Email',
     defaultValue: 'noreply@localhost',
     productionRequirement: 'Optional',
-    description: 'Sender `From` address used on password reset and transactional emails.',
+    description:
+      'Sender `From` address used on password reset, magic-link sign-in, and transactional emails.',
   },
   emailApiKey: {
     envVar: 'EMAIL_API_KEY',
@@ -676,6 +881,15 @@ const SERVER_CONFIG_SPEC_MAP: {
     defaultValue: 'http://localhost:3000/reset-password',
     productionRequirement: 'Optional',
     description: 'Base URL used to construct password reset links (`?token=<token>`).',
+  },
+  magicLinkUrlBase: {
+    envVar: 'MAGIC_LINK_URL_BASE',
+    configKey: 'magicLinkUrlBase',
+    category: 'Outbound Email',
+    defaultValue: 'http://localhost:3000/login',
+    productionRequirement: 'Optional',
+    description:
+      'Default frontend URL used to construct magic-link sign-in links (`?token=<token>`).',
   },
   smtpHost: {
     envVar: 'SMTP_HOST',
@@ -841,7 +1055,7 @@ const SERVER_CONFIG_SPEC_MAP: {
     defaultValue: 'http://localhost:<PORT>',
     productionRequirement: 'Optional',
     description:
-      'Base URL sent in outbound trigger `auth.baas_url` payloads so external workflows know where to call back (`http://localhost:<PORT>` when unset).',
+      'Base URL sent in outbound trigger `auth.baas_url` payloads, used to build `${BAAS_PUBLIC_URL}/system/oauth/:provider/callback` redirect URIs and `Secure` OAuth state cookies (`http://localhost:<PORT>` when unset).',
   },
   triggersWorkerEnabled: {
     envVar: 'TRIGGERS_WORKER_ENABLED',

@@ -13,6 +13,8 @@ export const SYSTEM_TABLE_NAMES = [
   'system_user_policies',
   'system_sessions',
   'system_password_resets',
+  'system_identities',
+  'system_auth_codes',
   'system_relations',
   'system_files',
   'system_api_tokens',
@@ -46,6 +48,25 @@ export interface SystemUserRow {
   status: 'active' | 'suspended';
   created_at: string;
   updated_at: string;
+}
+
+export interface SystemIdentityRow {
+  id: string;
+  user_id: string;
+  provider: string;
+  provider_user_id: string;
+  created_at: string;
+}
+
+export interface SystemAuthCodeRow {
+  id: string;
+  kind: 'magic_link' | 'oauth_code';
+  token_hash: string;
+  user_id: string | null;
+  email: string | null;
+  expires_at: string;
+  used_at: string | null;
+  created_at: string;
 }
 
 export interface SystemRoleRow {
@@ -260,6 +281,51 @@ export async function bootstrapSystemTables(
     await sql`
       CREATE INDEX IF NOT EXISTS ${sql.id('idx_system_password_resets_user_id')}
       ON ${sql.id(schema, 'system_password_resets')} (user_id)
+    `.execute(trx);
+
+    await sql`
+      CREATE TABLE IF NOT EXISTS ${sql.id(schema, 'system_identities')} (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id uuid NOT NULL REFERENCES ${sql.id(schema, 'system_users')}(id) ON DELETE CASCADE,
+        provider text NOT NULL,
+        provider_user_id text NOT NULL,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (provider, provider_user_id)
+      )
+    `.execute(trx);
+
+    await sql`
+      CREATE INDEX IF NOT EXISTS ${sql.id('idx_system_identities_user_id')}
+      ON ${sql.id(schema, 'system_identities')} (user_id)
+    `.execute(trx);
+
+    await sql`
+      CREATE TABLE IF NOT EXISTS ${sql.id(schema, 'system_auth_codes')} (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        kind text NOT NULL CHECK (kind IN ('magic_link', 'oauth_code')),
+        token_hash text NOT NULL UNIQUE,
+        user_id uuid REFERENCES ${sql.id(schema, 'system_users')}(id) ON DELETE CASCADE,
+        email text,
+        expires_at timestamptz NOT NULL,
+        used_at timestamptz,
+        created_at timestamptz NOT NULL DEFAULT now()
+      )
+    `.execute(trx);
+
+    await sql`
+      CREATE INDEX IF NOT EXISTS ${sql.id('idx_system_auth_codes_user_id')}
+      ON ${sql.id(schema, 'system_auth_codes')} (user_id)
+    `.execute(trx);
+
+    await sql`
+      CREATE INDEX IF NOT EXISTS ${sql.id('idx_system_auth_codes_email_kind')}
+      ON ${sql.id(schema, 'system_auth_codes')} (LOWER(email), kind)
+      WHERE email IS NOT NULL
+    `.execute(trx);
+
+    await sql`
+      CREATE INDEX IF NOT EXISTS idx_system_auth_codes_expires_at
+      ON ${sql.id(schema, 'system_auth_codes')} (expires_at)
     `.execute(trx);
 
     await sql`

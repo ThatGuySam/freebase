@@ -10,184 +10,23 @@ import {
   insertMintedApiTokenInTransaction,
   type WriteContext,
 } from '../write-engine/write-executor.js';
+import {
+  appendQueryParamToUrl,
+  loadActiveHumanUserByIdInTransaction,
+  normalizeAndValidateEmail,
+  purgeExpiredAuthCodesInTransaction,
+  resolveAllowedMagicLinkRedirectUrl,
+  resolveVerifiedHumanUserInTransaction,
+} from './identity-resolver.js';
 import { signAccessToken } from './jwt.js';
 import { hashPassword, MAX_PASSWORD_BYTES, verifyPassword } from './password-hash.js';
 
 export const API_TOKEN_PREFIX = 'baas_';
 const TOKEN_RANDOM_BYTES = 32;
 const MIN_PASSWORD_LENGTH = 8;
-
-export interface VerifiedUser {
-  id: string;
-  email: string | null;
-  kind: 'human' | 'ai';
-  is_admin: boolean;
-}
-
-export interface SignInProvider {
-  readonly name: string;
-  authenticate(credentials: Record<string, unknown>): Promise<VerifiedUser>;
-}
-
-export interface LoginResult {
-  access_token: string;
-  refresh_token: string;
-  expires_in: number;
-  user: VerifiedUser;
-}
-
-export interface RefreshResult {
-  access_token: string;
-  refresh_token: string;
-  expires_in: number;
-}
-
-export interface MintApiTokenInput {
-  user_id?: string;
-  name: string;
-  expires_at?: string | null;
-  expires_in_seconds?: number;
-}
-
-export interface MintApiTokenResult {
-  token: string;
-  api_token: Record<string, unknown>;
-}
-
-export interface AuthTriggerEvent {
-  action: 'login' | 'logout' | 'password_reset';
-  userId: string;
-  userKind: 'human' | 'ai';
-  isAdmin: boolean;
-}
-
-export interface AuthServiceOptions {
-  dbClient: DatabaseClient;
-  config: ServerConfig;
-  mailer?: Mailer;
-  emailService?: EmailService;
-  plugins?: readonly ServerPlugin[];
-  onAuthEventInTransaction?: (
-    trx: Transaction<DynamicDatabase>,
-    event: AuthTriggerEvent,
-  ) => Promise<void> | void;
-  onAfterAuthCommit?: (event: AuthTriggerEvent) => Promise<void> | void;
-}
-
-export interface AuthService {
-  registerProvider(provider: SignInProvider): void;
-  login(
-    providerName?: string,
-    credentials?: Record<string, unknown>,
-  ): Promise<LoginResult>;
-  refresh(refreshToken: string): Promise<RefreshResult>;
-  logout(refreshToken: string): Promise<{ success: true }>;
-  requestPasswordReset(email: string): Promise<{ success: true }>;
-  confirmPasswordReset(token: string, newPassword: string): Promise<{ success: true }>;
-  mintApiToken(
-    body: unknown,
-    writeCtx: WriteContext,
-    plugins?: readonly ServerPlugin[],
-  ): Promise<MintApiTokenResult>;
-}
-
-interface PasswordLookupRow {
-  id: string;
-  email: string | null;
-  password_hash: string | null;
-  kind: 'human' | 'ai';
-  is_admin: boolean;
-  status: 'active' | 'suspended';
-}
-
-export function sha256Hex(raw: string): string {
-  return createHash('sha256').update(raw, 'utf8').digest('hex');
-}
-
-function generateRandomToken(): string {
-  return randomBytes(TOKEN_RANDOM_BYTES).toString('base64url');
-}
+const MAX_AUTH_TOKEN_LENGTH = 512;
 
 let cachedDummyHashPromise: Promise<string> | null = null;
-
-function getDummyPasswordHash(): Promise<string> {
-  if (!cachedDummyHashPromise) {
-    cachedDummyHashPromise = hashPassword('dummy-timing-guard-password-v1');
-  }
-  return cachedDummyHashPromise;
-}
-
-export class PasswordSignInProvider implements SignInProvider {
-  public readonly name = 'password';
-
-  private readonly dbClient: DatabaseClient;
-  private readonly schemaName: string;
-
-  constructor(dbClient: DatabaseClient, schemaName = 'public') {
-    this.dbClient = dbClient;
-    this.schemaName = schemaName;
-  }
-
-  public async authenticate(credentials: Record<string, unknown>): Promise<VerifiedUser> {
-    const rawEmail = credentials.email;
-    const rawPassword = credentials.password;
-
-    if (
-      typeof rawEmail !== 'string' ||
-      rawEmail.trim().length === 0 ||
-      typeof rawPassword !== 'string' ||
-      rawPassword.length === 0
-    ) {
-      throw new AppError('BAD_REQUEST', 'Email and password are required');
-    }
-
-    if (Buffer.byteLength(rawPassword, 'utf8') > MAX_PASSWORD_BYTES) {
-      throw new AppError('UNAUTHORIZED', 'Invalid email or password');
-    }
-
-    const normalizedEmail = rawEmail.trim().toLowerCase();
-
-    const lookup = await this.dbClient.withTimeout(async (trx) => {
-      return sql<PasswordLookupRow>`
-        SELECT id, email, password_hash, kind, is_admin, status
-        FROM ${sql.id(this.schemaName, 'system_users')}
-        WHERE LOWER(email) = LOWER(${normalizedEmail})
-        LIMIT 1
-      `.execute(trx);
-    });
-
-    const user = lookup.rows[0];
-    if (
-      !user ||
-      user.status !== 'active' ||
-      user.kind !== 'human' ||
-      !user.password_hash
-    ) {
-      const dummyHash = await getDummyPasswordHash();
-      await verifyPassword(rawPassword, dummyHash);
-      throw new AppError('UNAUTHORIZED', 'Invalid email or password');
-    }
-
-    const matches = await verifyPassword(rawPassword, user.password_hash);
-    if (!matches) {
-      throw new AppError('UNAUTHORIZED', 'Invalid email or password');
-    }
-
-    return {
-      id: user.id,
-      email: user.email,
-      kind: user.kind,
-      is_admin: user.is_admin,
-    };
-  }
-}
-
-export function createPasswordSignInProvider(
-  dbClient: DatabaseClient,
-  schemaName = 'public',
-): SignInProvider {
-  return new PasswordSignInProvider(dbClient, schemaName);
-}
 
 export function createAuthService(options: AuthServiceOptions): AuthService;
 export function createAuthService(
@@ -233,6 +72,10 @@ export function createAuthService(
 
   const defaultPasswordProvider = new PasswordSignInProvider(dbClient, schema);
   providers.set(defaultPasswordProvider.name, defaultPasswordProvider);
+  const defaultMagicLinkProvider = new MagicLinkSignInProvider(dbClient, config);
+  providers.set(defaultMagicLinkProvider.name, defaultMagicLinkProvider);
+  const defaultOAuthCodeProvider = new OAuthCodeSignInProvider(dbClient, schema);
+  providers.set(defaultOAuthCodeProvider.name, defaultOAuthCodeProvider);
 
   const runAfterAuthCommit = async (event: AuthTriggerEvent): Promise<void> => {
     if (!onAfterAuthCommit) {
@@ -328,7 +171,11 @@ export function createAuthService(
     },
 
     async refresh(refreshToken: string): Promise<RefreshResult> {
-      if (typeof refreshToken !== 'string' || refreshToken.trim().length === 0) {
+      if (
+        typeof refreshToken !== 'string' ||
+        refreshToken.trim().length === 0 ||
+        refreshToken.length > MAX_AUTH_TOKEN_LENGTH
+      ) {
         throw new AppError('UNAUTHORIZED', 'Invalid or expired refresh token');
       }
 
@@ -389,7 +236,11 @@ export function createAuthService(
     },
 
     async logout(refreshToken: string): Promise<{ success: true }> {
-      if (typeof refreshToken === 'string' && refreshToken.trim().length > 0) {
+      if (
+        typeof refreshToken === 'string' &&
+        refreshToken.trim().length > 0 &&
+        refreshToken.length <= MAX_AUTH_TOKEN_LENGTH
+      ) {
         const tokenHash = sha256Hex(refreshToken);
         let authEvent: AuthTriggerEvent | null = null;
         try {
@@ -512,31 +363,19 @@ export function createAuthService(
         return { success: true };
       }
 
-      const separator = config.passwordResetUrlBase.includes('?') ? '&' : '?';
-      const resetLink = `${config.passwordResetUrlBase}${separator}token=${encodeURIComponent(rawToken)}`;
+      const resetLink = appendQueryParamToUrl(
+        config.passwordResetUrlBase,
+        'token',
+        rawToken,
+      );
       const ttlMinutes = Math.max(1, Math.round(config.passwordResetTtlSeconds / 60));
       const subject = 'Reset your password';
       const text = `Use the following link to reset your password:\n\n${resetLink}\n\nThis link expires in ${ttlMinutes} minutes.`;
 
-      try {
-        if (emailService) {
-          await emailService.enqueueSystemEmail({
-            to: targetEmail,
-            subject,
-            text,
-          });
-        } else {
-          await mailer.send({
-            to: targetEmail,
-            subject,
-            text,
-          });
-        }
-      } catch {
-        process.stderr.write(
-          `${JSON.stringify({ level: 'error', event: 'email.send_failed' })}\n`,
-        );
-      }
+      await deliverAuthEmail(
+        { emailService, mailer },
+        { to: targetEmail, subject, text },
+      );
 
       return { success: true };
     },
@@ -561,6 +400,10 @@ export function createAuthService(
           'VALIDATION_ERROR',
           `Password must not exceed ${MAX_PASSWORD_BYTES} bytes`,
         );
+      }
+
+      if (token.length > MAX_AUTH_TOKEN_LENGTH) {
+        throw new AppError('BAD_REQUEST', 'Invalid or expired password reset token');
       }
 
       const tokenHash = sha256Hex(token);
@@ -609,6 +452,11 @@ export function createAuthService(
             WHERE user_id = ${resetRow.user_id}::uuid
           `.execute(trx);
 
+          await sql`
+            DELETE FROM ${sql.id(schema, 'system_auth_codes')}
+            WHERE user_id = ${resetRow.user_id}::uuid
+          `.execute(trx);
+
           const event: AuthTriggerEvent = {
             action: 'password_reset',
             userId: resetRow.user_id,
@@ -627,6 +475,113 @@ export function createAuthService(
       }
 
       await runAfterAuthCommit(authEvent);
+
+      return { success: true };
+    },
+
+    async requestMagicLink(
+      email: string,
+      redirectTo?: string,
+    ): Promise<{ success: true }> {
+      const normalizedEmail = normalizeAndValidateEmail(email, 'BAD_REQUEST');
+      const targetRedirectBase = resolveAllowedMagicLinkRedirectUrl(redirectTo, config);
+      const rawToken = generateRandomToken();
+      const tokenHash = sha256Hex(rawToken);
+      const expiresAt = new Date(
+        Date.now() + config.magicLinkTtlSeconds * 1000,
+      ).toISOString();
+
+      const targetEmail = await dbClient.withTimeout(async (trx) => {
+        await purgeExpiredAuthCodesInTransaction(trx, schema);
+
+        await sql`
+          SELECT pg_advisory_xact_lock(hashtextextended(${`magic_link:${normalizedEmail}`}, 0))
+        `.execute(trx);
+
+        const lookup = await sql<{
+          id: string;
+          email: string;
+          kind: 'human' | 'ai';
+          status: 'active' | 'suspended';
+        }>`
+          SELECT id, email, kind, status
+          FROM ${sql.id(schema, 'system_users')}
+          WHERE LOWER(email) = LOWER(${normalizedEmail})
+            AND email IS NOT NULL
+          LIMIT 1
+        `.execute(trx);
+
+        const existingUser = lookup.rows[0];
+        if (existingUser) {
+          if (existingUser.status !== 'active' || existingUser.kind !== 'human') {
+            return null;
+          }
+        } else if (config.authSignupMode !== 'open') {
+          return null;
+        }
+
+        await sql`
+          DELETE FROM ${sql.id(schema, 'system_auth_codes')}
+          WHERE kind = 'magic_link'
+            AND LOWER(email) = LOWER(${normalizedEmail})
+            AND expires_at <= now()
+        `.execute(trx);
+
+        const recentCheck = await sql<{ id: string }>`
+          SELECT id
+          FROM ${sql.id(schema, 'system_auth_codes')}
+          WHERE kind = 'magic_link'
+            AND LOWER(email) = LOWER(${normalizedEmail})
+            AND used_at IS NULL
+            AND expires_at > now()
+            AND created_at > now() - interval '60 seconds'
+          LIMIT 1
+        `.execute(trx);
+
+        if (recentCheck.rows.length > 0) {
+          return null;
+        }
+
+        await sql`
+          DELETE FROM ${sql.id(schema, 'system_auth_codes')}
+          WHERE kind = 'magic_link'
+            AND LOWER(email) = LOWER(${normalizedEmail})
+            AND used_at IS NULL
+        `.execute(trx);
+
+        await sql`
+          INSERT INTO ${sql.id(schema, 'system_auth_codes')} (
+            kind,
+            token_hash,
+            user_id,
+            email,
+            expires_at
+          )
+          VALUES (
+            'magic_link',
+            ${tokenHash},
+            ${existingUser ? existingUser.id : null}::uuid,
+            ${normalizedEmail},
+            ${expiresAt}::timestamptz
+          )
+        `.execute(trx);
+
+        return existingUser?.email ?? normalizedEmail;
+      });
+
+      if (!targetEmail) {
+        return { success: true };
+      }
+
+      const magicLink = appendQueryParamToUrl(targetRedirectBase, 'token', rawToken);
+      const ttlMinutes = Math.max(1, Math.round(config.magicLinkTtlSeconds / 60));
+      const subject = 'Your sign-in link';
+      const text = `Use the following link to sign in:\n\n${magicLink}\n\nThis link expires in ${ttlMinutes} minutes.`;
+
+      await deliverAuthEmail(
+        { emailService, mailer },
+        { to: targetEmail, subject, text },
+      );
 
       return { success: true };
     },
@@ -686,8 +641,354 @@ export function createAuthService(
   };
 }
 
+export function createPasswordSignInProvider(
+  dbClient: DatabaseClient,
+  schemaName = 'public',
+): SignInProvider {
+  return new PasswordSignInProvider(dbClient, schemaName);
+}
+
+export function sha256Hex(raw: string): string {
+  return createHash('sha256').update(raw, 'utf8').digest('hex');
+}
+
+export function generateRandomToken(): string {
+  return randomBytes(TOKEN_RANDOM_BYTES).toString('base64url');
+}
+
+export class PasswordSignInProvider implements SignInProvider {
+  public readonly name = 'password';
+
+  private readonly dbClient: DatabaseClient;
+  private readonly schemaName: string;
+
+  constructor(dbClient: DatabaseClient, schemaName = 'public') {
+    this.dbClient = dbClient;
+    this.schemaName = schemaName;
+  }
+
+  public async authenticate(credentials: Record<string, unknown>): Promise<VerifiedUser> {
+    const rawEmail = credentials.email;
+    const rawPassword = credentials.password;
+
+    if (
+      typeof rawEmail !== 'string' ||
+      rawEmail.trim().length === 0 ||
+      typeof rawPassword !== 'string' ||
+      rawPassword.length === 0
+    ) {
+      throw new AppError('BAD_REQUEST', 'Email and password are required');
+    }
+
+    if (Buffer.byteLength(rawPassword, 'utf8') > MAX_PASSWORD_BYTES) {
+      throw new AppError('UNAUTHORIZED', 'Invalid email or password');
+    }
+
+    const normalizedEmail = rawEmail.trim().toLowerCase();
+
+    const lookup = await this.dbClient.withTimeout(async (trx) => {
+      return sql<PasswordLookupRow>`
+        SELECT id, email, password_hash, kind, is_admin, status
+        FROM ${sql.id(this.schemaName, 'system_users')}
+        WHERE LOWER(email) = LOWER(${normalizedEmail})
+        LIMIT 1
+      `.execute(trx);
+    });
+
+    const user = lookup.rows[0];
+    if (
+      !user ||
+      user.status !== 'active' ||
+      user.kind !== 'human' ||
+      !user.password_hash
+    ) {
+      const dummyHash = await getDummyPasswordHash();
+      await verifyPassword(rawPassword, dummyHash);
+      throw new AppError('UNAUTHORIZED', 'Invalid email or password');
+    }
+
+    const matches = await verifyPassword(rawPassword, user.password_hash);
+    if (!matches) {
+      throw new AppError('UNAUTHORIZED', 'Invalid email or password');
+    }
+
+    return {
+      id: user.id,
+      email: user.email,
+      kind: user.kind,
+      is_admin: user.is_admin,
+    };
+  }
+}
+
+export class MagicLinkSignInProvider implements SignInProvider {
+  public readonly name = 'magic_link';
+
+  private readonly dbClient: DatabaseClient;
+  private readonly config: Pick<
+    ServerConfig,
+    'databaseSchema' | 'authSignupMode' | 'authDefaultRole'
+  >;
+
+  constructor(
+    dbClient: DatabaseClient,
+    config: Pick<ServerConfig, 'databaseSchema' | 'authSignupMode' | 'authDefaultRole'>,
+  ) {
+    this.dbClient = dbClient;
+    this.config = config;
+  }
+
+  public async authenticate(credentials: Record<string, unknown>): Promise<VerifiedUser> {
+    const rawToken = credentials.token;
+    if (typeof rawToken !== 'string' || rawToken.trim().length === 0) {
+      throw new AppError('BAD_REQUEST', 'Magic link token is required');
+    }
+
+    const trimmedToken = rawToken.trim();
+    if (trimmedToken.length > MAX_AUTH_TOKEN_LENGTH) {
+      throw new AppError('UNAUTHORIZED', 'Invalid or expired magic link token');
+    }
+
+    const tokenHash = sha256Hex(trimmedToken);
+    const schema = this.config.databaseSchema;
+
+    return this.dbClient.withTimeout(async (trx) => {
+      const claimed = await sql<{
+        id: string;
+        user_id: string | null;
+        email: string | null;
+      }>`
+        UPDATE ${sql.id(schema, 'system_auth_codes')}
+        SET used_at = now()
+        WHERE token_hash = ${tokenHash}
+          AND kind = 'magic_link'
+          AND used_at IS NULL
+          AND expires_at > now()
+        RETURNING id, user_id, email
+      `.execute(trx);
+
+      const authCode = claimed.rows[0];
+      if (!authCode) {
+        throw new AppError('UNAUTHORIZED', 'Invalid or expired magic link token');
+      }
+
+      let verifiedUser: VerifiedUser;
+
+      if (authCode.user_id) {
+        verifiedUser = await loadActiveHumanUserByIdInTransaction(
+          trx,
+          schema,
+          authCode.user_id,
+          'Invalid or expired magic link token',
+        );
+
+        if (
+          verifiedUser.email === null ||
+          authCode.email === null ||
+          verifiedUser.email.toLowerCase() !== authCode.email.toLowerCase()
+        ) {
+          throw new AppError('UNAUTHORIZED', 'Invalid or expired magic link token');
+        }
+      } else {
+        verifiedUser = await resolveVerifiedHumanUserInTransaction(trx, {
+          schemaName: schema,
+          signupMode: this.config.authSignupMode,
+          defaultRoleName: this.config.authDefaultRole,
+          email: authCode.email,
+          emailVerified: true,
+        });
+      }
+
+      if (authCode.email) {
+        await sql`
+          DELETE FROM ${sql.id(schema, 'system_auth_codes')}
+          WHERE kind = 'magic_link'
+            AND LOWER(email) = LOWER(${authCode.email})
+            AND (expires_at <= now() OR used_at IS NOT NULL)
+        `.execute(trx);
+      }
+
+      await purgeExpiredAuthCodesInTransaction(trx, schema);
+
+      return verifiedUser;
+    });
+  }
+}
+
+export class OAuthCodeSignInProvider implements SignInProvider {
+  public readonly name = 'oauth';
+
+  private readonly dbClient: DatabaseClient;
+  private readonly schemaName: string;
+
+  constructor(dbClient: DatabaseClient, schemaName = 'public') {
+    this.dbClient = dbClient;
+    this.schemaName = schemaName;
+  }
+
+  public async authenticate(credentials: Record<string, unknown>): Promise<VerifiedUser> {
+    const rawCode = credentials.code;
+    if (typeof rawCode !== 'string' || rawCode.trim().length === 0) {
+      throw new AppError('BAD_REQUEST', 'OAuth code is required');
+    }
+
+    const trimmedCode = rawCode.trim();
+    if (trimmedCode.length > MAX_AUTH_TOKEN_LENGTH) {
+      throw new AppError('UNAUTHORIZED', 'Invalid or expired OAuth code');
+    }
+
+    const tokenHash = sha256Hex(trimmedCode);
+    const schema = this.schemaName;
+
+    return this.dbClient.withTimeout(async (trx) => {
+      const claimed = await sql<{
+        user_id: string | null;
+      }>`
+        UPDATE ${sql.id(schema, 'system_auth_codes')}
+        SET used_at = now()
+        WHERE token_hash = ${tokenHash}
+          AND kind = 'oauth_code'
+          AND used_at IS NULL
+          AND expires_at > now()
+        RETURNING user_id
+      `.execute(trx);
+
+      const authCode = claimed.rows[0];
+      if (!authCode?.user_id) {
+        throw new AppError('UNAUTHORIZED', 'Invalid or expired OAuth code');
+      }
+
+      const verifiedUser = await loadActiveHumanUserByIdInTransaction(
+        trx,
+        schema,
+        authCode.user_id,
+        'Invalid or expired OAuth code',
+      );
+
+      await sql`
+        DELETE FROM ${sql.id(schema, 'system_auth_codes')}
+        WHERE kind = 'oauth_code'
+          AND user_id = ${verifiedUser.id}::uuid
+          AND (expires_at <= now() OR used_at IS NOT NULL)
+      `.execute(trx);
+
+      await purgeExpiredAuthCodesInTransaction(trx, schema);
+
+      return verifiedUser;
+    });
+  }
+}
+
+async function deliverAuthEmail(
+  delivery: { emailService?: EmailService; mailer: Mailer },
+  message: { to: string; subject: string; text: string },
+): Promise<void> {
+  try {
+    if (delivery.emailService) {
+      await delivery.emailService.enqueueSystemEmail(message);
+    } else {
+      await delivery.mailer.send(message);
+    }
+  } catch {
+    process.stderr.write(
+      `${JSON.stringify({ level: 'error', event: 'email.send_failed' })}\n`,
+    );
+  }
+}
+
+function getDummyPasswordHash(): Promise<string> {
+  if (!cachedDummyHashPromise) {
+    cachedDummyHashPromise = hashPassword('dummy-timing-guard-password-v1');
+  }
+  return cachedDummyHashPromise;
+}
+
 function isAuthServiceOptions(
   value: DatabaseClient | AuthServiceOptions,
 ): value is AuthServiceOptions {
   return 'dbClient' in value && 'config' in value;
+}
+
+export interface VerifiedUser {
+  id: string;
+  email: string | null;
+  kind: 'human' | 'ai';
+  is_admin: boolean;
+}
+
+export interface SignInProvider {
+  readonly name: string;
+  authenticate(credentials: Record<string, unknown>): Promise<VerifiedUser>;
+}
+
+export interface LoginResult {
+  access_token: string;
+  refresh_token: string;
+  expires_in: number;
+  user: VerifiedUser;
+}
+
+export interface RefreshResult {
+  access_token: string;
+  refresh_token: string;
+  expires_in: number;
+}
+
+export interface MintApiTokenInput {
+  user_id?: string;
+  name: string;
+  expires_at?: string | null;
+  expires_in_seconds?: number;
+}
+
+export interface MintApiTokenResult {
+  token: string;
+  api_token: Record<string, unknown>;
+}
+
+export interface AuthTriggerEvent {
+  action: 'login' | 'logout' | 'password_reset';
+  userId: string;
+  userKind: 'human' | 'ai';
+  isAdmin: boolean;
+}
+
+export interface AuthServiceOptions {
+  dbClient: DatabaseClient;
+  config: ServerConfig;
+  mailer?: Mailer;
+  emailService?: EmailService;
+  plugins?: readonly ServerPlugin[];
+  onAuthEventInTransaction?: (
+    trx: Transaction<DynamicDatabase>,
+    event: AuthTriggerEvent,
+  ) => Promise<void> | void;
+  onAfterAuthCommit?: (event: AuthTriggerEvent) => Promise<void> | void;
+}
+
+export interface AuthService {
+  registerProvider(provider: SignInProvider): void;
+  login(
+    providerName?: string,
+    credentials?: Record<string, unknown>,
+  ): Promise<LoginResult>;
+  refresh(refreshToken: string): Promise<RefreshResult>;
+  logout(refreshToken: string): Promise<{ success: true }>;
+  requestPasswordReset(email: string): Promise<{ success: true }>;
+  confirmPasswordReset(token: string, newPassword: string): Promise<{ success: true }>;
+  requestMagicLink(email: string, redirectTo?: string): Promise<{ success: true }>;
+  mintApiToken(
+    body: unknown,
+    writeCtx: WriteContext,
+    plugins?: readonly ServerPlugin[],
+  ): Promise<MintApiTokenResult>;
+}
+
+interface PasswordLookupRow {
+  id: string;
+  email: string | null;
+  password_hash: string | null;
+  kind: 'human' | 'ai';
+  is_admin: boolean;
+  status: 'active' | 'suspended';
 }

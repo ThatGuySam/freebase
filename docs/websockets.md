@@ -48,7 +48,7 @@ CREATE TABLE IF NOT EXISTS system_tables (
 );
 ```
 
-- **What gets synced:** Every writable table in `DATABASE_SCHEMA` — all user tables plus exposed `system_*` tables (`system_users`, `system_roles`, `system_policies`, `system_role_policies`, `system_user_roles`, `system_user_policies`, `system_api_tokens`, `system_files`). Read-only Postgres views and internal tables (`system_sessions`, `system_password_resets`, `system_relations`, `system_settings`, `system_tables`) are excluded.
+- **What gets synced:** Every writable table in `DATABASE_SCHEMA` — all user tables plus synced exposed `system_*` tables (`system_users`, `system_roles`, `system_policies`, `system_role_policies`, `system_user_roles`, `system_user_policies`, `system_api_tokens`, `system_files`, `system_triggers`). Read-only Postgres views, internal tables (`system_sessions`, `system_password_resets`, `system_identities`, `system_auth_codes`, `system_relations`), and non-synced system tables (`system_settings`, `system_tables`, `system_jobs`, `system_emails`) are excluded.
 - **When it syncs:** Automatically on server boot, after any Schema Builder table create/rename/drop (`/system/schema/tables/*`), and on `POST /system/schema/refresh`:
   - **New table discovered:** Inserts `{ name, websockets_enabled: false }`.
   - **Table renamed via Schema Builder:** Updates `system_tables.name` in the same operation, keeping `id` and `websockets_enabled` intact.

@@ -196,5 +196,5 @@ curl -s -G "http://localhost:3000/posts" \
 ## Next Steps
 
 - **Create, update, and nest writes in one transaction:** [`writing-data.md`](writing-data.md)
-- **See how field masking and row filters apply to reads:** [`auth-and-permissions.md`](auth-and-permissions.md)
+- **See how field masking and row filters apply to reads:** [`permissions.md`](permissions.md)
 - **Look up every filter operator, limit cap, and error code:** [`reference.md`](reference.md) or `GET /system/docs`

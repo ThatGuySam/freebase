@@ -11,7 +11,7 @@ Before exposing the server to real traffic, verify these four settings:
 1. **`NODE_ENV=production`:** Turns on strict startup checks. The server refuses to boot if `JWT_SECRET` or `CURSOR_SECRET` is missing, shorter than 32 characters, or left at a dev/example placeholder, or if `ADMIN_PASSWORD` is left as `change-me-admin-password`.
 2. **Unique 32+ character `JWT_SECRET` and `CURSOR_SECRET`:** Generate two separate random secrets (for example `openssl rand -base64 36`). `JWT_SECRET` signs access tokens; `CURSOR_SECRET` signs `after` pagination bookmarks.
 3. **`BOOTSTRAP_OPEN_ACCESS=false`:** Keep disabled in production (the default) so access is governed strictly by `system_*` roles and policies.
-4. **Explicit `CORS_ORIGINS` and `EMAIL_TRANSPORT`:** Lock `CORS_ORIGINS` to your real frontend origins instead of `*`, and switch `EMAIL_TRANSPORT` from `log` to `smtp` or `webhook` so password reset links actually deliver.
+4. **Explicit `CORS_ORIGINS` and `EMAIL_TRANSPORT`:** Lock `CORS_ORIGINS` to your real frontend origins instead of `*`, and switch `EMAIL_TRANSPORT` from `log` to `resend`, `smtp`, or `webhook` so password-reset, magic-link, and app emails actually deliver.
 
 ---
 
@@ -100,13 +100,16 @@ Set `CORS_ORIGINS` to control which browser apps can call the API directly:
 
 ---
 
-## Outbound Email (Password Resets)
+## Outbound Email
 
-Configure how `POST /system/password-reset/request` delivers reset links (`PASSWORD_RESET_URL_BASE`, e.g. `https://app.example.com/reset-password`, from `EMAIL_FROM`):
+All app, AI agent, and built-in auth emails (`POST /system/email/send`, MCP `send_email`, `POST /system/password-reset/request` using `PASSWORD_RESET_URL_BASE`, and `POST /system/magic-link/request` using `MAGIC_LINK_URL_BASE`) queue in `system_emails` and send from `EMAIL_FROM` via `EMAIL_TRANSPORT`:
 
+- **`EMAIL_TRANSPORT=resend`:** Cloud HTTPS delivery via Resend using `EMAIL_API_KEY` — works on every cloud host with zero SMTP port restrictions.
 - **`EMAIL_TRANSPORT=smtp`:** Standard SMTP delivery using `SMTP_HOST`, `SMTP_PORT` (default `587`), `SMTP_SECURE` (`true` for implicit TLS on `465`, `false` for STARTTLS), `SMTP_USER`, and `SMTP_PASS`.
-- **`EMAIL_TRANSPORT=webhook`:** Sends a `POST` with `Content-Type: application/json` and a 10-second timeout to `EMAIL_WEBHOOK_URL` containing `{ "from", "to", "subject", "text" }` — handy for Resend, Postmark, SendGrid, or internal mail workers.
-- **`EMAIL_TRANSPORT=log`:** Local dev default. Logs `{ event: "email.logged", from, to, subject }` metadata without printing secret reset tokens to stdout.
+- **`EMAIL_TRANSPORT=webhook`:** Sends a `POST` with `Content-Type: application/json` and a 10-second timeout to `EMAIL_WEBHOOK_URL` containing `{ "from", "to", "subject", "text", "html" }` — handy for Postmark, SendGrid, or internal mail workers.
+- **`EMAIL_TRANSPORT=log`:** Local dev default. Logs `{ event: "email.logged", from, to, subject }` metadata without printing secret reset or magic-link tokens to stdout.
+
+Full email queue and provider details live in [`email.md`](email.md), and password-reset / magic-link settings live in [`auth.md`](auth.md).
 
 ## Next Steps
 

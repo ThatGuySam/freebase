@@ -6,6 +6,8 @@ export const INTERNAL_SYSTEM_TABLES = new Set([
   'system_sessions',
   'system_password_resets',
   'system_relations',
+  'system_identities',
+  'system_auth_codes',
 ]);
 
 /**
@@ -17,6 +19,7 @@ export const WRITE_ONLY_TABLE_COLUMNS: ReadonlyMap<string, ReadonlySet<string>> 
     ['system_users', new Set(['password_hash'])],
     ['system_sessions', new Set(['refresh_token_hash'])],
     ['system_password_resets', new Set(['token_hash'])],
+    ['system_auth_codes', new Set(['token_hash'])],
     ['system_api_tokens', new Set(['token_hash'])],
     ['system_triggers', new Set(['signing_secret', 'webhook_secret_hash'])],
     ['system_emails', new Set(['text_body', 'html_body'])],

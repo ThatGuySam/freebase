@@ -2143,8 +2143,11 @@ describe('Triggers & Automations Real-Postgres Integration Suite', () => {
       const dailyTwoAmId =
         readBody<ApiItemResponse<{ id: string }>>(dailyTwoAmRes).data.id;
 
-      // Tick 1: 2026-12-01T02:00:15.000Z -> both '* * * * *' and '0 2 * * *' match!
-      await runServerTickNow(new Date('2026-12-01T02:00:15.000Z'));
+      const futureDay1 = new Date(Date.now() + 7 * 86_400_000).toISOString().slice(0, 10);
+      const futureDay2 = new Date(Date.now() + 8 * 86_400_000).toISOString().slice(0, 10);
+
+      // Tick 1: futureDay1 at 02:00:15.000Z -> both '* * * * *' and '0 2 * * *' match!
+      await runServerTickNow(new Date(`${futureDay1}T02:00:15.000Z`));
 
       const minDeliveries1 = getReceiver().deliveriesForPath('/hooks/cron-every-minute');
       const dailyDeliveries1 = getReceiver().deliveriesForPath('/hooks/cron-daily-2am');
@@ -2152,40 +2155,40 @@ describe('Triggers & Automations Real-Postgres Integration Suite', () => {
       expect(dailyDeliveries1).toHaveLength(1);
       expect(minDeliveries1[0]?.envelope.data).toEqual({
         cron: '* * * * *',
-        scheduled_for: '2026-12-01T02:00:00.000Z',
+        scheduled_for: `${futureDay1}T02:00:00.000Z`,
       });
       expect(minDeliveries1[0]?.envelope.auth?.user_id).toBe(aiBotUserId);
       expect(dailyDeliveries1[0]?.envelope.data).toEqual({
         cron: '0 2 * * *',
-        scheduled_for: '2026-12-01T02:00:00.000Z',
+        scheduled_for: `${futureDay1}T02:00:00.000Z`,
       });
       expect(dailyDeliveries1[0]?.envelope.auth).toBeNull();
 
       // Tick 2: Same UTC minute (02:00:45Z) -> must NOT double-enqueue either trigger!
-      await runServerTickNow(new Date('2026-12-01T02:00:45.000Z'));
+      await runServerTickNow(new Date(`${futureDay1}T02:00:45.000Z`));
       expect(getReceiver().deliveriesForPath('/hooks/cron-every-minute')).toHaveLength(1);
       expect(getReceiver().deliveriesForPath('/hooks/cron-daily-2am')).toHaveLength(1);
 
       // Tick 3: Next minute (02:01:00Z) -> '* * * * *' fires again, '0 2 * * *' does NOT!
-      await runServerTickNow(new Date('2026-12-01T02:01:00.000Z'));
+      await runServerTickNow(new Date(`${futureDay1}T02:01:00.000Z`));
       expect(getReceiver().deliveriesForPath('/hooks/cron-every-minute')).toHaveLength(2);
       expect(
         getReceiver().deliveriesForPath('/hooks/cron-every-minute')[1]?.envelope.data,
       ).toEqual({
         cron: '* * * * *',
-        scheduled_for: '2026-12-01T02:01:00.000Z',
+        scheduled_for: `${futureDay1}T02:01:00.000Z`,
       });
       expect(getReceiver().deliveriesForPath('/hooks/cron-daily-2am')).toHaveLength(1);
 
       // Tick 4: Next day at 02:00:00Z -> both fire!
-      await runServerTickNow(new Date('2026-12-02T02:00:00.000Z'));
+      await runServerTickNow(new Date(`${futureDay2}T02:00:00.000Z`));
       expect(getReceiver().deliveriesForPath('/hooks/cron-every-minute')).toHaveLength(3);
       expect(getReceiver().deliveriesForPath('/hooks/cron-daily-2am')).toHaveLength(2);
       expect(
         getReceiver().deliveriesForPath('/hooks/cron-daily-2am')[1]?.envelope.data,
       ).toEqual({
         cron: '0 2 * * *',
-        scheduled_for: '2026-12-02T02:00:00.000Z',
+        scheduled_for: `${futureDay2}T02:00:00.000Z`,
       });
 
       await request(server.app)

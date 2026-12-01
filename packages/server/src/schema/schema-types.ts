@@ -86,7 +86,7 @@ export interface TableSchema {
   routeSlug: string; // e.g. 'posts' or 'users' (under /system)
   isSystem: boolean;
   isView: boolean;
-  isInternal: boolean; // true for system_sessions, system_password_resets, system_relations
+  isInternal: boolean; // true for system_sessions, system_password_resets, system_identities, system_auth_codes, system_relations
   websocketsEnabled?: boolean;
   primaryKey: string[];
   columns: ReadonlyMap<string, ColumnSchema>;

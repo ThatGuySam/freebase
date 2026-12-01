@@ -305,6 +305,9 @@ describe('generateOpenApiDocument', () => {
     expect(paths['/system/logout']?.post).toBeDefined();
     expect(paths['/system/password-reset/request']?.post).toBeDefined();
     expect(paths['/system/password-reset/confirm']?.post).toBeDefined();
+    expect(paths['/system/magic-link/request']?.post).toBeDefined();
+    expect(paths['/system/oauth/{provider}']?.get).toBeDefined();
+    expect(paths['/system/oauth/{provider}/callback']?.get).toBeDefined();
   });
 
   it('generates full CRUD routes and query parameters for user tables (/posts)', () => {
@@ -494,15 +497,17 @@ describe('generateOpenApiDocument', () => {
       additionalProperties: false,
     });
 
-    // 2. /system/login defines optional `provider` alongside required `email` and `password`
+    // 2. /system/login defines password, magic_link, and oauth sign-in variants
     const loginPost = paths['/system/login']?.post as {
       requestBody: {
         required: boolean;
         content: {
           'application/json': {
             schema: {
-              required: string[];
-              properties: Record<string, unknown>;
+              oneOf: Array<{
+                required: string[];
+                properties: Record<string, unknown>;
+              }>;
             };
           };
         };
@@ -510,8 +515,14 @@ describe('generateOpenApiDocument', () => {
     };
     const loginSchema = loginPost.requestBody.content['application/json'].schema;
     expect(loginPost.requestBody.required).toBe(true);
-    expect(loginSchema.required).toEqual(['email', 'password']);
-    expect(loginSchema.properties.provider).toEqual({ type: 'string' });
+    expect(loginSchema.oneOf).toHaveLength(3);
+    expect(loginSchema.oneOf[0]?.required).toEqual(['email', 'password']);
+    expect(loginSchema.oneOf[0]?.properties.provider).toEqual({
+      type: 'string',
+      enum: ['password'],
+    });
+    expect(loginSchema.oneOf[1]?.required).toEqual(['provider', 'token']);
+    expect(loginSchema.oneOf[2]?.required).toEqual(['provider', 'code']);
 
     // 3. /system/logout requires requestBody with `refresh_token`
     const logoutPost = paths['/system/logout']?.post as {

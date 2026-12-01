@@ -72,6 +72,11 @@ const RESERVED_PLATFORM_PATHS: ReadonlySet<string> = new Set([
   '/system/password-reset',
   '/system/password-reset/request',
   '/system/password-reset/confirm',
+  '/system/magic-link',
+  '/system/magic-link/request',
+  '/system/oauth',
+  '/system/oauth/{provider}',
+  '/system/oauth/{provider}/callback',
   '/system/files/upload',
   '/system/api-tokens',
   '/system/mcp',
@@ -1543,20 +1548,43 @@ function buildPlatformPaths(
     paths['/system/login'] = {
       post: {
         tags: ['Auth'],
-        summary: 'Authenticate with email and password',
+        summary:
+          'Sign in with email/password, single-use magic link, or 60-second OAuth handoff code',
         requestBody: {
           required: true,
           content: {
             'application/json': {
               schema: {
-                type: 'object',
-                required: ['email', 'password'],
-                properties: {
-                  provider: { type: 'string' },
-                  email: { type: 'string', format: 'email' },
-                  password: { type: 'string' },
-                },
-                additionalProperties: false,
+                oneOf: [
+                  {
+                    type: 'object',
+                    required: ['email', 'password'],
+                    properties: {
+                      provider: { type: 'string', enum: ['password'] },
+                      email: { type: 'string', format: 'email' },
+                      password: { type: 'string' },
+                    },
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    required: ['provider', 'token'],
+                    properties: {
+                      provider: { type: 'string', const: 'magic_link' },
+                      token: { type: 'string' },
+                    },
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    required: ['provider', 'code'],
+                    properties: {
+                      provider: { type: 'string', const: 'oauth' },
+                      code: { type: 'string' },
+                    },
+                    additionalProperties: false,
+                  },
+                ],
               },
             },
           },
@@ -1573,7 +1601,8 @@ function buildPlatformPaths(
               },
             },
           },
-          '401': errorResponseRef('Invalid credentials'),
+          '400': errorResponseRef('Missing or unsupported sign-in credentials'),
+          '401': errorResponseRef('Invalid or expired credentials'),
         },
       },
     };
@@ -1718,6 +1747,115 @@ function buildPlatformPaths(
           },
           '400': errorResponseRef('Invalid or expired reset token'),
           '422': errorResponseRef('Password validation error'),
+        },
+      },
+    };
+
+    paths['/system/magic-link/request'] = {
+      post: {
+        tags: ['Auth'],
+        summary: 'Request a single-use magic-link sign-in email',
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                required: ['email'],
+                properties: {
+                  email: { type: 'string', format: 'email' },
+                  redirect_to: { type: 'string', format: 'uri' },
+                },
+                additionalProperties: false,
+              },
+            },
+          },
+        },
+        responses: {
+          '200': {
+            description: 'Magic-link request accepted',
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  additionalProperties: true,
+                },
+              },
+            },
+          },
+          '400': errorResponseRef('Invalid email or disallowed redirect_to URL'),
+        },
+      },
+    };
+
+    paths['/system/oauth/{provider}'] = {
+      get: {
+        tags: ['Auth'],
+        summary: 'Start Google or GitHub OAuth redirect sign-in',
+        parameters: [
+          {
+            name: 'provider',
+            in: 'path',
+            required: true,
+            schema: { type: 'string', enum: ['google', 'github'] },
+          },
+          {
+            name: 'redirect_to',
+            in: 'query',
+            required: false,
+            description: 'Allowed frontend callback URL from AUTH_REDIRECT_URLS',
+            schema: { type: 'string', format: 'uri' },
+          },
+        ],
+        responses: {
+          '302': {
+            description:
+              'Redirects browser to external OAuth provider with signed PKCE state cookie',
+          },
+          '400': errorResponseRef('Disallowed redirect_to URL'),
+          '404': errorResponseRef('Provider not enabled'),
+        },
+      },
+    };
+
+    paths['/system/oauth/{provider}/callback'] = {
+      get: {
+        tags: ['Auth'],
+        summary:
+          'Complete Google or GitHub OAuth callback and redirect with 60s handoff code',
+        parameters: [
+          {
+            name: 'provider',
+            in: 'path',
+            required: true,
+            schema: { type: 'string', enum: ['google', 'github'] },
+          },
+          {
+            name: 'code',
+            in: 'query',
+            required: false,
+            schema: { type: 'string' },
+          },
+          {
+            name: 'state',
+            in: 'query',
+            required: false,
+            schema: { type: 'string' },
+          },
+          {
+            name: 'error',
+            in: 'query',
+            required: false,
+            schema: { type: 'string' },
+          },
+        ],
+        responses: {
+          '302': {
+            description:
+              'Redirects back to frontend with ?code=<handoffCode> or ?error=access_denied',
+          },
+          '400': errorResponseRef('Invalid or expired OAuth state'),
+          '404': errorResponseRef('Provider not enabled'),
         },
       },
     };

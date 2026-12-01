@@ -46,8 +46,10 @@ import {
   bootstrapSystemTables,
   createAuthService,
   createDatabasePolicyProvider,
+  createOAuthService,
   syncSystemTables,
   type AuthService,
+  type OAuthService,
 } from './system-access/index.js';
 import { createTriggerService, type TriggerService } from './triggers/index.js';
 import { createWebSocketHub, type WebSocketHub } from './websockets/index.js';
@@ -182,6 +184,16 @@ export async function createBaasServer(
         })
       : undefined);
 
+  const oauthService: OAuthService | undefined =
+    options.oauthService ??
+    (config.enableSystemTables
+      ? createOAuthService({
+          dbClient,
+          config,
+          fetchImpl: options.oauthFetchImpl,
+        })
+      : undefined);
+
   const fileService = config.enableSystemTables
     ? createFileService({
         dbClient,
@@ -277,6 +289,7 @@ export async function createBaasServer(
       accessGate,
       config,
       authService,
+      oauthService,
       fileService,
       mcpServer,
       triggerService,
@@ -331,6 +344,7 @@ export async function createBaasServer(
     mailer,
     storageAdapter,
     authService,
+    oauthService,
     mcpServer,
     triggerService,
     emailService,
@@ -406,6 +420,8 @@ export interface CreateBaasServerOptions {
   authResolver?: AuthResolver;
   policyProvider?: PolicyProvider;
   authService?: AuthService;
+  oauthService?: OAuthService;
+  oauthFetchImpl?: typeof fetch;
   triggerFetchImpl?: typeof fetch;
   plugins?: ServerPlugin[];
   polymorphicRelations?: PolymorphicRelationConfig[];
@@ -420,6 +436,7 @@ export interface BaasServerInstance {
   mailer: Mailer;
   storageAdapter: StorageAdapter;
   authService?: AuthService;
+  oauthService?: OAuthService;
   mcpServer?: McpServer;
   triggerService?: TriggerService;
   emailService?: EmailService;
