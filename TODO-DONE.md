@@ -1,6 +1,19 @@
 # Completed TODOs
 
-> Finished milestones moved from [`TODO.md`](../TODO.md). Architecture & roadmap: [`architecture.md`](architecture.md)
+> Finished milestones moved from [`TODO.md`](TODO.md). Architecture & roadmap: [`docs/architecture.md`](docs/architecture.md)
+
+### Email Basic
+
+> goal: Reliable baseline email so apps, bots, workflows, and auth never drop a message.
+
+- [x] Lock down MVP choices
+- [x] Write spec (`docs/email.md`)
+- [x] Access-scoped send endpoint (`POST /system/email/send`) + MCP tool
+- [x] Postgres send queue with smart retries (skip permanent failures) and safe logs
+- [x] Pluggable email providers (`log`, `smtp`, `webhook`, plus `resend`)
+- [x] Run unit tests
+- [x] Write Resend test instructions for human verification
+      Definition of Done: Authorized apps, bots, and auth flows send email reliably through pluggable providers with smart retries and safe delivery logs.
 
 ### Project Setup & Architecture Specs (Completed 2026-11-25)
 
@@ -151,3 +164,29 @@
 - [x] Add `system_settings` (`GET`/`PATCH /system/settings` with `websockets_enabled`, default `true`) and auto-synced `system_tables` (`GET`/`PATCH /system/tables?filter=...` and `PATCH /system/tables/:id` with `id`, `name`, `websockets_enabled`, default `false`) — blocking direct `POST`/`DELETE` and keeping `system_tables` synced on boot, Schema Builder edits, and `/system/schema/refresh`
 - [x] Build `ws://<host>/system/websockets` pub/sub server firing from committed writes, enforcing live `read` policies, column masking, instant cutoff on toggle-off/revocation, and connection/subscription limits (`WEBSOCKETS_MAX_CONNECTIONS`, `WEBSOCKETS_MAX_SUBSCRIPTIONS_PER_CONNECTION`, `WEBSOCKETS_HEARTBEAT_MS`)
       Definition of Done: Admins can toggle WebSockets globally via `/system/settings` or for one/many/all tables via `/system/tables?filter=...`, and subscribed clients on `ws://<host>/system/websockets` receive live creates, updates, and deletes strictly within their policies — cutting off immediately when toggled off or revoked.
+
+### Workflows & Triggers (Completed 2026-11-30)
+
+> goal: Catch data changes, auth events, schedules, and custom automation endpoints in Postgres, and hand off workflow steps to external tools (Lambda, Hatchet, etc.) under the right user or bot permissions.
+
+- [x] Pick workflow approach: reliable triggers and events in Postgres, offload workflow execution to external tools (local file-based workflows optional later)
+- [x] Write triggers & events spec (`docs/triggers.md`)
+  - [x] Trigger types (data changes, auth events, cron schedules, and access-scoped sync/async automation endpoints)
+  - [x] Outbound event contract, short-lived user/bot tokens, and infinite loop protection
+- [x] Write simple "Hello World" setup guides for AWS Lambda and Hatchet, plus a note on archiving old jobs via cron
+- [x] Build trigger management, Postgres delivery queue with retries and crash recovery, and failed-job replay
+- [x] Wire up data, auth, schedule, and automation endpoint triggers with live permission filtering and loop protection
+- [x] Test it in sandbox and stress-test under burst, slow-webhook, sync-spike, and multi-node load (`docs/benchmarks/triggers-without-redis/`)
+      Definition of Done: Events, schedules, and automation endpoints reliably kick off external tools across server restarts, enforce user/bot policies on every run, and ship with Hello World guides for AWS Lambda and Hatchet.
+
+### Email Basic (Completed 2026-11-30)
+
+> goal: Minimum reliable email service so apps, bots, workflows, and auth flows can send emails without dropping messages.
+
+- [x] Lock down MVP choices
+- [x] Write spec (`docs/email.md`)
+- [x] Access-scoped send endpoint (`POST /system/email/send`) + MCP tool (`send_email`)
+- [x] Postgres send queue (`system_emails`) with automatic retries (skipping permanent rejections) and safe envelope logs
+- [x] Generic email provider registry (`log`, `smtp`, `webhook`, plus `resend` as the first cloud HTTPS provider)
+- [x] Run unit and real-Postgres integration testing, plus 2-minute Resend smoke-test instructions (`docs/email.md`)
+      Definition of Done: Authorized apps, bots, and auth flows send emails reliably through a generic provider registry with smart retries and safe delivery logs.

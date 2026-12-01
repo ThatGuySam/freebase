@@ -1,0 +1,232 @@
+{
+  "timestamp": "2026-12-01T00:20:13.545Z",
+  "environment": {
+    "nodeVersion": "v20.19.6",
+    "platform": "darwin",
+    "arch": "arm64",
+    "cpuModel": "Apple M1 Max",
+    "cpuCores": 10,
+    "memoryGb": 32,
+    "postgresImage": "postgres:16-alpine",
+    "postgresVersion": "PostgreSQL 16.12 on aarch64-unknown-linux-musl, compiled by gcc (Alpine 15.2.0) 15.2.0, 64-bit",
+    "postgresDurability": "default (fsync=on, synchronous_commit=on)",
+    "serverDefaults": {
+      "databasePoolMax": 20,
+      "triggersConcurrency": 5,
+      "triggersPollIntervalMs": 1000
+    }
+  },
+  "scenarios": {
+    "writeOverhead": {
+      "baselineNoTriggers": {
+        "count": 500,
+        "errors": 0,
+        "durationMs": 461.43,
+        "throughputPerSec": 1083.59,
+        "minMs": 11.71,
+        "meanMs": 22.78,
+        "p50Ms": 20.04,
+        "p95Ms": 45.75,
+        "p99Ms": 69.88,
+        "maxMs": 95.81
+      },
+      "withActiveTrigger": {
+        "count": 500,
+        "errors": 0,
+        "durationMs": 556.39,
+        "throughputPerSec": 898.66,
+        "minMs": 13.45,
+        "meanMs": 27.49,
+        "p50Ms": 25.72,
+        "p95Ms": 44.02,
+        "p99Ms": 53,
+        "maxMs": 58.25
+      },
+      "enqueueOverheadP50Ms": 5.68,
+      "enqueueOverheadP95Ms": -1.73,
+      "drainDurationMs": 1635.37,
+      "drainThroughputJobsPerSec": 305.74,
+      "deliveryLatencyMs": {
+        "p50": 713.71,
+        "p95": 1011.84,
+        "p99": 1044.69,
+        "max": 1055.02
+      },
+      "receiver": {
+        "totalHits": 500,
+        "uniqueEventIds": 500,
+        "duplicateHits": 0,
+        "invalidSignatures": 0,
+        "hitsByBaasUrl": {
+          "http://127.0.0.1:58893": 500
+        },
+        "firstHitMs": 3109.167334,
+        "lastHitMs": 4651.341459
+      },
+      "jobStatusCounts": {
+        "completed": 500
+      }
+    },
+    "multiNodeBurst": {
+      "totalWrites": 1000,
+      "concurrency": 40,
+      "writes": {
+        "count": 1000,
+        "errors": 0,
+        "durationMs": 942.27,
+        "throughputPerSec": 1061.26,
+        "minMs": 9.88,
+        "meanMs": 37.29,
+        "p50Ms": 30,
+        "p95Ms": 82.39,
+        "p99Ms": 135.15,
+        "maxMs": 188.02
+      },
+      "drainDurationMs": 2332.39,
+      "drainThroughputJobsPerSec": 428.74,
+      "receiver": {
+        "totalHits": 1000,
+        "uniqueEventIds": 1000,
+        "duplicateHits": 0,
+        "invalidSignatures": 0,
+        "hitsByBaasUrl": {
+          "http://127.0.0.1:58893": 531,
+          "http://127.0.0.1:58956": 469
+        },
+        "firstHitMs": 5135.80975,
+        "lastHitMs": 7377.335042
+      },
+      "jobStatusCounts": {
+        "completed": 1000
+      }
+    },
+    "slowWebhookIsolation": {
+      "webhookDelayMs": 1500,
+      "slowJobsEnqueued": 100,
+      "baselineReads": {
+        "count": 4520,
+        "errors": 0,
+        "durationMs": 3008.37,
+        "throughputPerSec": 1502.48,
+        "minMs": 5.67,
+        "meanMs": 9.97,
+        "p50Ms": 9.33,
+        "p95Ms": 14.67,
+        "p99Ms": 23.52,
+        "maxMs": 35.78
+      },
+      "readsDuringSaturation": {
+        "count": 8609,
+        "errors": 0,
+        "durationMs": 6008.92,
+        "throughputPerSec": 1432.7,
+        "minMs": 6.34,
+        "meanMs": 10.46,
+        "p50Ms": 9.85,
+        "p95Ms": 14.58,
+        "p99Ms": 23.93,
+        "maxMs": 45
+      },
+      "writesDuringSaturation": {
+        "count": 2371,
+        "errors": 0,
+        "durationMs": 6005.68,
+        "throughputPerSec": 394.79,
+        "minMs": 5.83,
+        "meanMs": 12.66,
+        "p50Ms": 11.97,
+        "p95Ms": 17.89,
+        "p99Ms": 29,
+        "maxMs": 42.41
+      },
+      "poolDuringSaturation": {
+        "sampleCount": 30,
+        "maxTotalConnections": 40,
+        "maxActiveConnections": 4,
+        "avgActiveConnections": 1.43,
+        "maxIdleInTransaction": 17
+      },
+      "allSlowJobsCompleted": true,
+      "slowDrainDurationMs": 15390.77,
+      "jobStatusCounts": {
+        "completed": 100
+      }
+    },
+    "syncEndpointSaturation": {
+      "upstreamDelayMs": 500,
+      "concurrentSyncCalls": 60,
+      "syncCalls": {
+        "count": 60,
+        "errors": 0,
+        "durationMs": 590.96,
+        "throughputPerSec": 101.53,
+        "minMs": 557.06,
+        "meanMs": 573.31,
+        "p50Ms": 570.56,
+        "p95Ms": 586.74,
+        "p99Ms": 587.44,
+        "maxMs": 587.44
+      },
+      "concurrentApiReads": {
+        "count": 1065,
+        "errors": 0,
+        "durationMs": 1006.03,
+        "throughputPerSec": 1058.62,
+        "minMs": 5.62,
+        "meanMs": 9.42,
+        "p50Ms": 8.5,
+        "p95Ms": 13.82,
+        "p99Ms": 34.32,
+        "maxMs": 44.91
+      },
+      "poolDuringSyncBurst": {
+        "sampleCount": 10,
+        "maxTotalConnections": 40,
+        "maxActiveConnections": 1,
+        "avgActiveConnections": 0.2,
+        "maxIdleInTransaction": 10
+      }
+    },
+    "outageAndRetryRecovery": {
+      "totalJobs": 100,
+      "firstAttemptFailuresSimulated": 100,
+      "recoveryDurationMs": 2479.44,
+      "receiver": {
+        "totalHits": 200,
+        "uniqueEventIds": 100,
+        "duplicateHits": 0,
+        "invalidSignatures": 0,
+        "hitsByBaasUrl": {
+          "http://127.0.0.1:58893": 100,
+          "http://127.0.0.1:58956": 100
+        },
+        "firstHitMs": 26979.55875,
+        "lastHitMs": 29356.19325
+      },
+      "jobStatusCounts": {
+        "completed": 100
+      },
+      "attemptHistogram": {
+        "2": 100
+      }
+    },
+    "concurrencyTuningComparison": {
+      "concurrency5DrainMs": 1635.37,
+      "concurrency5JobsPerSec": 305.74,
+      "concurrency20DrainMs": 1195.22,
+      "concurrency20JobsPerSec": 418.33,
+      "speedupFactor": 1.37,
+      "concurrency20Receiver": {
+        "totalHits": 500,
+        "uniqueEventIds": 500,
+        "duplicateHits": 0,
+        "invalidSignatures": 0,
+        "hitsByBaasUrl": {
+          "http://127.0.0.1:59201": 500
+        },
+        "firstHitMs": 29924.531375,
+        "lastHitMs": 31032.011542
+      }
+    }
+  }
+}

@@ -57,10 +57,10 @@ Client / Admin / AI → HTTP → Sign-in Check → Access Check → Query or Wri
 │   ├── ai-mcp.md              # AI users, revocable API tokens, and MCP client setup
 │   ├── file-storage.md        # Local & S3 file uploads, streaming, and file policies
 │   ├── deploying.md           # Docker, secrets, SSL, poolers, CORS, and email
-│   ├── reference.md           # Complete API, operator, env var, and error reference
-│   └── TODO-DONE.md           # Completed milestones
+│   └── reference.md           # Complete API, operator, env var, and error reference
 ├── CHANGELOG.md               # Notable changes & releases
 ├── TODO.md                    # Public release checklist & upcoming milestones
+├── TODO-DONE.md               # Completed milestones
 ├── .env.example               # Default environment settings
 ├── Dockerfile                 # Production container image
 └── docker-compose.yml         # Local dev Postgres

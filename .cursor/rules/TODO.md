@@ -10,7 +10,7 @@ alwaysApply: true
 4. **CRITICAL!**
    - `TODO.md` contains clear, plain-English actionable TODOs ONLY.
    - Extra implementation detail goes in the linked guides under `docs/` (plus `docs/reference.md`).
-   - Check items off (`- [x]`) as you complete them. Once a whole section is finished, move it to `docs/TODO-DONE.md`.
+   - Check items off (`- [x]`) as you complete them. Once a whole section is finished, move it to `TODO-DONE.md`.
 5. **TODO Format:**
    ```markdown
    ### Thing to do
