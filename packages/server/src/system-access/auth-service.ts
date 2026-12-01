@@ -2,6 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { sql, type Transaction } from 'kysely';
 import type { ServerConfig } from '../config/server-config.js';
 import type { DatabaseClient, DynamicDatabase } from '../db/database-types.js';
+import type { EmailService } from '../email/email-types.js';
 import { createMailer, type Mailer } from '../email/mailer.js';
 import { AppError, mapDatabaseError } from '../errors/app-error.js';
 import type { ServerPlugin, WriteLifecycleEvent } from '../plugins/server-plugin.js';
@@ -64,6 +65,7 @@ export interface AuthServiceOptions {
   dbClient: DatabaseClient;
   config: ServerConfig;
   mailer?: Mailer;
+  emailService?: EmailService;
   plugins?: readonly ServerPlugin[];
   onAuthEventInTransaction?: (
     trx: Transaction<DynamicDatabase>,
@@ -202,6 +204,7 @@ export function createAuthService(
     dbClient,
     config,
     mailer,
+    emailService,
     defaultPlugins,
     onAuthEventInTransaction,
     onAfterAuthCommit,
@@ -210,6 +213,7 @@ export function createAuthService(
         dbClient: dbClientOrOptions.dbClient,
         config: dbClientOrOptions.config,
         mailer: dbClientOrOptions.mailer ?? createMailer(dbClientOrOptions.config),
+        emailService: dbClientOrOptions.emailService,
         defaultPlugins: dbClientOrOptions.plugins ?? [],
         onAuthEventInTransaction: dbClientOrOptions.onAuthEventInTransaction,
         onAfterAuthCommit: dbClientOrOptions.onAfterAuthCommit,
@@ -218,6 +222,7 @@ export function createAuthService(
         dbClient: dbClientOrOptions,
         config: maybeConfig as ServerConfig,
         mailer: maybeMailer ?? createMailer(maybeConfig as ServerConfig),
+        emailService: undefined,
         defaultPlugins: [] as readonly ServerPlugin[],
         onAuthEventInTransaction: undefined,
         onAfterAuthCommit: undefined,
@@ -510,13 +515,23 @@ export function createAuthService(
       const separator = config.passwordResetUrlBase.includes('?') ? '&' : '?';
       const resetLink = `${config.passwordResetUrlBase}${separator}token=${encodeURIComponent(rawToken)}`;
       const ttlMinutes = Math.max(1, Math.round(config.passwordResetTtlSeconds / 60));
+      const subject = 'Reset your password';
+      const text = `Use the following link to reset your password:\n\n${resetLink}\n\nThis link expires in ${ttlMinutes} minutes.`;
 
       try {
-        await mailer.send({
-          to: targetEmail,
-          subject: 'Reset your password',
-          text: `Use the following link to reset your password:\n\n${resetLink}\n\nThis link expires in ${ttlMinutes} minutes.`,
-        });
+        if (emailService) {
+          await emailService.enqueueSystemEmail({
+            to: targetEmail,
+            subject,
+            text,
+          });
+        } else {
+          await mailer.send({
+            to: targetEmail,
+            subject,
+            text,
+          });
+        }
       } catch {
         process.stderr.write(
           `${JSON.stringify({ level: 'error', event: 'email.send_failed' })}\n`,

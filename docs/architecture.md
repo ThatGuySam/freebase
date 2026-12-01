@@ -89,28 +89,29 @@ Per-request SQL timeouts (`QUERY_TIMEOUT_MS`) stay scoped inside transactions ra
 - **Internal `system_*` tables have no HTTP route:** `system_sessions`, `system_password_resets`, and `system_relations` stay completely off the wire
 - **User routes block `system_*` names:** Attempting to write or create `system_*` at root returns `403 RESERVED_TABLE`
 
-| Resource or Action           | HTTP Route                                                                                         |
-| ---------------------------- | -------------------------------------------------------------------------------------------------- |
-| User table (`posts`)         | `GET`, `POST`, `DELETE /posts` · `GET`, `PATCH`, `DELETE /posts/:id`                               |
-| Users (`system_users`)       | `/system/users`, `/system/users/:id`                                                               |
-| Roles (`system_roles`)       | `/system/roles`, `/system/roles/:id`                                                               |
-| Policies & grants            | `/system/policies`, `/system/role_policies`, `/system/user_roles`, `/system/user_policies`         |
-| Files (`system_files`)       | `POST /system/files/upload`, `GET /system/files/:id/content`, `/system/files`, `/system/files/:id` |
-| Interactive API explorer     | `GET /system/docs`                                                                                 |
-| Live caller OpenAPI 3.1      | `GET /system/openapi.json`                                                                         |
-| Health check                 | `GET /system/health`                                                                               |
-| Schema inspect & builder     | `GET /system/schema`, `/system/schema/tables/*`, `/system/schema/relationships/*`                  |
-| Live schema reload           | `POST /system/schema/refresh`                                                                      |
-| Multi-step batch writes      | `POST /system/batch`                                                                               |
-| Sign-in & session refresh    | `POST /system/login`, `POST /system/refresh`, `POST /system/logout`                                |
-| Password reset               | `POST /system/password-reset/request`, `POST /system/password-reset/confirm`                       |
-| API tokens                   | `POST /system/api-tokens`, `GET`, `DELETE /system/api_tokens`, `/system/api_tokens/:id`            |
-| AI / MCP server              | `POST /system/mcp`                                                                                 |
-| WebSocket switches           | `GET`, `PATCH /system/settings` · `GET`, `PATCH /system/tables?filter=...`, `/system/tables/:id`   |
-| Live WebSockets              | `ws://<host>/system/websockets`                                                                    |
-| Triggers (`system_triggers`) | `/system/triggers`, `/system/triggers/:id`                                                         |
-| Custom automations           | `POST /system/automations/:idOrSlug`                                                               |
-| Trigger jobs (`system_jobs`) | `GET`, `DELETE /system/jobs`, `/system/jobs/:id` · `POST /system/jobs/:id/retry`                   |
+| Resource or Action               | HTTP Route                                                                                         |
+| -------------------------------- | -------------------------------------------------------------------------------------------------- |
+| User table (`posts`)             | `GET`, `POST`, `DELETE /posts` · `GET`, `PATCH`, `DELETE /posts/:id`                               |
+| Users (`system_users`)           | `/system/users`, `/system/users/:id`                                                               |
+| Roles (`system_roles`)           | `/system/roles`, `/system/roles/:id`                                                               |
+| Policies & grants                | `/system/policies`, `/system/role_policies`, `/system/user_roles`, `/system/user_policies`         |
+| Files (`system_files`)           | `POST /system/files/upload`, `GET /system/files/:id/content`, `/system/files`, `/system/files/:id` |
+| Interactive API explorer         | `GET /system/docs`                                                                                 |
+| Live caller OpenAPI 3.1          | `GET /system/openapi.json`                                                                         |
+| Health check                     | `GET /system/health`                                                                               |
+| Schema inspect & builder         | `GET /system/schema`, `/system/schema/tables/*`, `/system/schema/relationships/*`                  |
+| Live schema reload               | `POST /system/schema/refresh`                                                                      |
+| Multi-step batch writes          | `POST /system/batch`                                                                               |
+| Sign-in & session refresh        | `POST /system/login`, `POST /system/refresh`, `POST /system/logout`                                |
+| Password reset                   | `POST /system/password-reset/request`, `POST /system/password-reset/confirm`                       |
+| API tokens                       | `POST /system/api-tokens`, `GET`, `DELETE /system/api_tokens`, `/system/api_tokens/:id`            |
+| AI / MCP server                  | `POST /system/mcp`                                                                                 |
+| WebSocket switches               | `GET`, `PATCH /system/settings` · `GET`, `PATCH /system/tables?filter=...`, `/system/tables/:id`   |
+| Live WebSockets                  | `ws://<host>/system/websockets`                                                                    |
+| Triggers (`system_triggers`)     | `/system/triggers`, `/system/triggers/:id`                                                         |
+| Custom automations               | `POST /system/automations/:idOrSlug`                                                               |
+| Trigger jobs (`system_jobs`)     | `GET`, `DELETE /system/jobs`, `/system/jobs/:id` · `POST /system/jobs/:id/retry`                   |
+| Outbound email (`system_emails`) | `POST /system/email/send` · `GET`, `DELETE /system/emails`, `/system/emails/:id`                   |
 
 ---
 
@@ -118,7 +119,7 @@ Per-request SQL timeouts (`QUERY_TIMEOUT_MS`) stay scoped inside transactions ra
 
 ### Built and Verified Today (V1)
 
-Tested across Postgres 14, 16, and 17 with 243 automated unit and real-Postgres integration tests:
+Tested across Postgres 14, 16, and 17 with 284 automated unit and real-Postgres integration tests:
 
 - **Database & schema discovery:** Live table/view/key/enum/link introspection, missing FK index warnings, SSL + custom CA support, boot retries, pooler-safe timeouts, and zero-restart `POST /system/schema/refresh`.
 - **Schema Builder API (`/system/schema/*`):** Admin-only HTTP creation, renaming, editing, and deletion of tables, fields, and `many-to-one`, `many-to-many`, and `many-to-any` relationships — with automatic FK indexes and row-count delete brakes.
@@ -128,6 +129,7 @@ Tested across Postgres 14, 16, and 17 with 243 automated unit and real-Postgres 
 - **File storage (`/system/files`):** Streaming `multipart/form-data` and binary uploads to local disk or zero-SDK SigV4 S3/R2/MinIO buckets, `system_files` policy governance + `checkFilter` orphan-free rollback, `ETag` + `Range` (`206`) downloads with XSS-safe headers, user-table FK links, and automatic storage cleanup on delete.
 - **WebSockets (`ws://<host>/system/websockets`):** Server-side pub/sub pushing live `create`, `update`, and `delete` events from committed writes with zero Postgres triggers or Redis, governed by global (`system_settings`) and auto-synced per-table (`system_tables`) switches, per-subscriber `read` policies + column masking, fast in-memory scalar filtering with SQL fallback for relation filters, and instant cutoff on toggle-off, token expiry, user suspension, or policy revocation.
 - **Workflows & Triggers (`/system/triggers`, `/system/automations/:idOrSlug`, `/system/jobs`):** Postgres-backed `data`, `auth`, `schedule` (5-field UTC cron), and sync/async `endpoint` triggers with `FOR UPDATE SKIP LOCKED` retries and crash recovery, failed-job replay, outbound read-policy row/column masking, fresh short-lived `actor` or `user` callback JWTs, and three-layer loop protection.
+- **Email Service (`POST /system/email/send`, `/system/emails`, MCP `send_email`):** Postgres-backed outbound email queue and generic provider registry (`log`, `resend`, `smtp`, `webhook`) shared by apps, AI bots, and built-in auth password resets — with smart transient retries, crash recovery, and privacy-safe envelope logs that wipe message bodies after delivery or permanent failure.
 
 ### Planned Next ([`TODO.md`](../TODO.md))
 
@@ -144,6 +146,7 @@ These plug into the existing access gate and post-write hooks without changing h
 - **Configure roles and row rules:** [`auth-and-permissions.md`](auth-and-permissions.md)
 - **Stream live changes over WebSockets:** [`websockets.md`](websockets.md)
 - **Automate workflows and webhooks:** [`triggers.md`](triggers.md)
+- **Send emails from apps and bots:** [`email.md`](email.md)
 - **Connect AI agents safely over MCP:** [`ai-mcp.md`](ai-mcp.md)
 - **Upload and stream files:** [`file-storage.md`](file-storage.md)
 - **Check full env vars, operators, and error codes:** [`reference.md`](reference.md) or `GET /system/docs`

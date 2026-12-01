@@ -2,6 +2,7 @@ import type { AccessGate, TableAction } from '../access/access-gate.js';
 import type { RequestActor } from '../auth/request-actor.js';
 import type { ServerConfig } from '../config/server-config.js';
 import type { DatabaseClient } from '../db/database-types.js';
+import type { EmailService } from '../email/email-types.js';
 import type { ServerPlugin } from '../plugins/server-plugin.js';
 import type {
   PolymorphicRelationConfig,
@@ -115,6 +116,7 @@ export interface McpServerDependencies {
   plugins?: readonly ServerPlugin[];
   polymorphicRelations?: PolymorphicRelationConfig[];
   triggerService?: TriggerService;
+  emailService?: EmailService;
 }
 
 export interface McpServer {

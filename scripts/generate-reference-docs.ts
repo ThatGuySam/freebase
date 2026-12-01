@@ -481,6 +481,49 @@ function createSampleSchemaRegistry(): SchemaRegistry {
     relations: new Map(),
   };
 
+  const emailToCol: ColumnSchema = {
+    name: 'to_address',
+    dataType: 'text',
+    udtName: 'text',
+    jsonType: 'string',
+    isNullable: false,
+    hasDefault: false,
+    isPrimaryKey: false,
+    isEnum: false,
+    isLargeInteger: false,
+  };
+
+  const emailSubjectCol: ColumnSchema = {
+    name: 'subject',
+    dataType: 'text',
+    udtName: 'text',
+    jsonType: 'string',
+    isNullable: false,
+    hasDefault: false,
+    isPrimaryKey: false,
+    isEnum: false,
+    isLargeInteger: false,
+  };
+
+  const systemEmailsTable: TableSchema = {
+    name: 'system_emails',
+    schemaName: 'public',
+    routePath: '/system/emails',
+    routeSlug: 'emails',
+    isSystem: true,
+    isView: false,
+    isInternal: false,
+    primaryKey: ['id'],
+    columns: new Map([
+      ['id', fileIdCol],
+      ['status', jobStatusCol],
+      ['to_address', emailToCol],
+      ['subject', emailSubjectCol],
+    ]),
+    foreignKeys: [],
+    relations: new Map(),
+  };
+
   return {
     schemaName: 'public',
     tables: new Map([
@@ -491,6 +534,7 @@ function createSampleSchemaRegistry(): SchemaRegistry {
       ['system_tables', systemTablesTable],
       ['system_triggers', systemTriggersTable],
       ['system_jobs', systemJobsTable],
+      ['system_emails', systemEmailsTable],
     ]),
     userRouteMap: new Map([['example_records', sampleTable]]),
     systemRouteMap: new Map([
@@ -500,6 +544,7 @@ function createSampleSchemaRegistry(): SchemaRegistry {
       ['tables', systemTablesTable],
       ['triggers', systemTriggersTable],
       ['jobs', systemJobsTable],
+      ['emails', systemEmailsTable],
     ]),
     warnings: [],
     refreshedAt: '2026-01-01T00:00:00.000Z',
@@ -700,7 +745,7 @@ export function buildReferenceMarkdown(): string {
     '| User table (single-column PK) | `PATCH` | `/:table/:id` | Partially update a record (and optional nested relations) in a single transaction. |',
     '| User table (single-column PK) | `DELETE` | `/:table/:id` | Delete a single record by primary key and return the permitted deleted projection. |',
     '| PostgreSQL view | `GET` | `/:view`, `/:view/:id` | Read-only collection and single-row queries (`POST`, `PATCH`, and `DELETE` return `403 READ_ONLY_VIEW`). |',
-    '| Exposed system table | `GET`, `POST`, `PATCH`, `DELETE` | `/system/:slug`, `/system/:slug/:id` | Same CRUD contract for exposed `system_*` tables (such as `/system/users`, `/system/roles`, `/system/policies`, `/system/user_roles`, `/system/files`, `/system/api_tokens`, `/system/triggers`, `/system/jobs`) when `ENABLE_SYSTEM_TABLES=true` (`system_files` creates go through `POST /system/files/upload`; `system_api_tokens` creates go through `POST /system/api-tokens`; `system_jobs` rows are created only by triggers and retried via `POST /system/jobs/:id/retry`). Internal tables (`system_sessions`, `system_password_resets`, `system_relations`) are never exposed. |',
+    '| Exposed system table | `GET`, `POST`, `PATCH`, `DELETE` | `/system/:slug`, `/system/:slug/:id` | Same CRUD contract for exposed `system_*` tables (such as `/system/users`, `/system/roles`, `/system/policies`, `/system/user_roles`, `/system/files`, `/system/api_tokens`, `/system/triggers`, `/system/jobs`, `/system/emails`) when `ENABLE_SYSTEM_TABLES=true` (`system_files` creates go through `POST /system/files/upload`; `system_api_tokens` creates go through `POST /system/api-tokens`; `system_jobs` rows are created only by triggers and retried via `POST /system/jobs/:id/retry`; `system_emails` rows are queued via `POST /system/email/send`). Internal tables (`system_sessions`, `system_password_resets`, `system_relations`) are never exposed. |',
     '',
     '### Collection Query Parameters (`GET /:table` & `GET /system/:slug`)',
     '',

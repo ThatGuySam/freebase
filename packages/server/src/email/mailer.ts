@@ -1,8 +1,59 @@
-import nodemailer, { type Transporter } from 'nodemailer';
 import type { ServerConfig } from '../config/server-config.js';
 import { AppError } from '../errors/app-error.js';
+import { EmailDeliveryError, type EmailProviderRegistry } from './email-types.js';
+import { createDefaultEmailProviderRegistry } from './providers.js';
 
 const MAX_IN_MEMORY_MESSAGES = 100;
+
+export function createMailer(
+  config: MailerConfig,
+  options?: CreateMailerOptions,
+): Mailer {
+  const sentMessages: EmailMessage[] = [];
+
+  function recordMessage(msg: EmailMessage): void {
+    if (sentMessages.length >= MAX_IN_MEMORY_MESSAGES) {
+      sentMessages.shift();
+    }
+    sentMessages.push({ ...msg });
+  }
+
+  const registry =
+    options?.registry ?? createDefaultEmailProviderRegistry(config, recordMessage);
+
+  return {
+    sentMessages,
+    registry,
+
+    async send(msg: EmailMessage): Promise<void> {
+      const provider = registry.get(config.emailTransport);
+      if (!provider) {
+        throw new AppError(
+          'INTERNAL_ERROR',
+          `Unsupported email transport "${config.emailTransport}"`,
+        );
+      }
+
+      try {
+        await provider.send({
+          from: config.emailFrom,
+          to: msg.to,
+          subject: msg.subject,
+          text: msg.text,
+          ...(msg.html !== undefined ? { html: msg.html } : {}),
+        });
+      } catch (err: unknown) {
+        if (err instanceof AppError) {
+          throw err;
+        }
+        if (err instanceof EmailDeliveryError) {
+          throw new AppError('INTERNAL_ERROR', err.message);
+        }
+        throw err;
+      }
+    },
+  };
+}
 
 export interface EmailMessage {
   to: string;
@@ -14,12 +65,18 @@ export interface EmailMessage {
 export interface Mailer {
   send(msg: EmailMessage): Promise<void>;
   sentMessages: EmailMessage[];
+  registry?: EmailProviderRegistry;
+}
+
+export interface CreateMailerOptions {
+  registry?: EmailProviderRegistry;
 }
 
 export type MailerConfig = Pick<
   ServerConfig,
   | 'emailTransport'
   | 'emailFrom'
+  | 'emailApiKey'
   | 'smtpHost'
   | 'smtpPort'
   | 'smtpSecure'
@@ -27,103 +84,3 @@ export type MailerConfig = Pick<
   | 'smtpPass'
   | 'emailWebhookUrl'
 >;
-
-export function createMailer(config: MailerConfig): Mailer {
-  const sentMessages: EmailMessage[] = [];
-  let smtpTransporter: Transporter | null = null;
-
-  function recordMessage(msg: EmailMessage): void {
-    if (sentMessages.length >= MAX_IN_MEMORY_MESSAGES) {
-      sentMessages.shift();
-    }
-    sentMessages.push({ ...msg });
-  }
-
-  function getSmtpTransporter(): Transporter {
-    if (smtpTransporter) {
-      return smtpTransporter;
-    }
-    if (!config.smtpHost) {
-      throw new AppError(
-        'INTERNAL_ERROR',
-        'SMTP_HOST is required when EMAIL_TRANSPORT is set to "smtp"',
-      );
-    }
-    smtpTransporter = nodemailer.createTransport({
-      host: config.smtpHost,
-      port: config.smtpPort,
-      secure: config.smtpSecure,
-      ...(config.smtpUser
-        ? {
-            auth: {
-              user: config.smtpUser,
-              pass: config.smtpPass ?? '',
-            },
-          }
-        : {}),
-    });
-    return smtpTransporter;
-  }
-
-  return {
-    sentMessages,
-
-    async send(msg: EmailMessage): Promise<void> {
-      switch (config.emailTransport) {
-        case 'smtp': {
-          const transporter = getSmtpTransporter();
-          await transporter.sendMail({
-            from: config.emailFrom,
-            to: msg.to,
-            subject: msg.subject,
-            text: msg.text,
-            ...(msg.html ? { html: msg.html } : {}),
-          });
-          return;
-        }
-
-        case 'webhook': {
-          if (!config.emailWebhookUrl) {
-            throw new AppError(
-              'INTERNAL_ERROR',
-              'EMAIL_WEBHOOK_URL is required when EMAIL_TRANSPORT is set to "webhook"',
-            );
-          }
-          const response = await fetch(config.emailWebhookUrl, {
-            method: 'POST',
-            headers: {
-              'content-type': 'application/json',
-            },
-            body: JSON.stringify({
-              from: config.emailFrom,
-              ...msg,
-            }),
-            signal: AbortSignal.timeout(10_000),
-          });
-          if (!response.ok) {
-            throw new AppError(
-              'INTERNAL_ERROR',
-              `Email webhook request failed with status ${response.status}`,
-            );
-          }
-          return;
-        }
-
-        case 'log': {
-          recordMessage(msg);
-          // Log metadata only — never log email body/reset tokens to stdout.
-          console.info(
-            JSON.stringify({
-              level: 'info',
-              event: 'email.logged',
-              from: config.emailFrom,
-              to: msg.to,
-              subject: msg.subject,
-            }),
-          );
-          return;
-        }
-      }
-    },
-  };
-}

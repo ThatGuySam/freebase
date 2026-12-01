@@ -360,11 +360,12 @@ function evaluateRowInMemoryWithPolicy(
 
   if (params.triggerFilter !== null) {
     if (
-      params.accessDecision.allowedFields !== '*' &&
-      filterReferencesDisallowedScalarField(
-        params.triggerFilter,
-        params.accessDecision.allowedFields,
-      )
+      filterReferencesConcealedField(params.triggerFilter, params.tableSchema.name) ||
+      (params.accessDecision.allowedFields !== '*' &&
+        filterReferencesDisallowedScalarField(
+          params.triggerFilter,
+          params.accessDecision.allowedFields,
+        ))
     ) {
       return null;
     }
@@ -388,6 +389,21 @@ function evaluateRowInMemoryWithPolicy(
     setSafeObjectProperty(projected, col.name, rawVal === undefined ? null : rawVal);
   }
   return projected;
+}
+
+function filterReferencesConcealedField(node: FilterNode, tableName: string): boolean {
+  switch (node.kind) {
+    case 'comparison':
+      return isConcealedTriggerColumn(tableName, node.field);
+    case 'not':
+      return filterReferencesConcealedField(node.child, tableName);
+    case 'logical':
+      return node.children.some((child) =>
+        filterReferencesConcealedField(child, tableName),
+      );
+    case 'relation':
+      return false;
+  }
 }
 
 function filterReferencesDisallowedScalarField(

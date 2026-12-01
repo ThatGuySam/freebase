@@ -25,6 +25,18 @@ export function loadServerConfig(
   const rawJwtSecret = overrides.jwtSecret ?? env.JWT_SECRET;
   const rawAdminPassword = overrides.adminPassword ?? env.ADMIN_PASSWORD;
 
+  const emailTransport =
+    overrides.emailTransport ?? parseEmailTransport(env.EMAIL_TRANSPORT);
+  const rawEmailApiKey = overrides.emailApiKey ?? nonEmptyString(env.EMAIL_API_KEY);
+  const emailApiKey =
+    rawEmailApiKey !== undefined ? nonEmptyString(rawEmailApiKey) : undefined;
+
+  if (emailTransport === 'resend') {
+    if (!emailApiKey || emailApiKey.trim().length === 0) {
+      throw new Error('EMAIL_API_KEY is required when EMAIL_TRANSPORT is "resend"');
+    }
+  }
+
   const storageDriver = overrides.storageDriver ?? parseStorageDriver(env.STORAGE_DRIVER);
   const storageLocalDir =
     overrides.storageLocalDir ?? nonEmptyString(env.STORAGE_LOCAL_DIR) ?? './storage';
@@ -155,8 +167,9 @@ export function loadServerConfig(
     adminEmail: overrides.adminEmail ?? env.ADMIN_EMAIL ?? undefined,
     adminPassword: overrides.adminPassword ?? env.ADMIN_PASSWORD ?? undefined,
     enableSystemTables,
-    emailTransport: overrides.emailTransport ?? parseEmailTransport(env.EMAIL_TRANSPORT),
+    emailTransport,
     emailFrom: overrides.emailFrom ?? env.EMAIL_FROM ?? 'noreply@localhost',
+    emailApiKey,
     smtpHost: overrides.smtpHost ?? env.SMTP_HOST ?? undefined,
     smtpPort: overrides.smtpPort ?? parsePositiveInt(env.SMTP_PORT, 587),
     smtpSecure: overrides.smtpSecure ?? parseBoolean(env.SMTP_SECURE, false),
@@ -213,11 +226,22 @@ export function loadServerConfig(
   };
 }
 
-function parseEmailTransport(raw: string | undefined): 'smtp' | 'webhook' | 'log' {
-  if (raw === 'smtp' || raw === 'webhook' || raw === 'log') {
-    return raw;
+function parseEmailTransport(
+  raw: string | undefined,
+): 'log' | 'resend' | 'smtp' | 'webhook' {
+  if (raw === undefined || raw.trim() === '') {
+    return 'log';
   }
-  return 'log';
+  const normalized = raw.trim().toLowerCase();
+  if (
+    normalized === 'log' ||
+    normalized === 'resend' ||
+    normalized === 'smtp' ||
+    normalized === 'webhook'
+  ) {
+    return normalized;
+  }
+  throw new Error('EMAIL_TRANSPORT must be "log", "resend", "smtp", or "webhook"');
 }
 
 function parseStorageDriver(raw: string | undefined): 'local' | 's3' {
@@ -343,8 +367,9 @@ export interface ServerConfig {
   adminEmail?: string;
   adminPassword?: string;
   enableSystemTables: boolean;
-  emailTransport: 'smtp' | 'webhook' | 'log';
+  emailTransport: 'log' | 'resend' | 'smtp' | 'webhook';
   emailFrom: string;
+  emailApiKey?: string;
   smtpHost?: string;
   smtpPort: number;
   smtpSecure: boolean;
@@ -624,8 +649,8 @@ const SERVER_CONFIG_SPEC_MAP: {
     configKey: 'emailTransport',
     category: 'Outbound Email',
     defaultValue: 'log',
-    productionRequirement: 'Optional (`smtp` or `webhook` recommended)',
-    description: 'Outbound email transport mode (`log`, `smtp`, or `webhook`).',
+    productionRequirement: 'Optional (`resend`, `smtp`, or `webhook` recommended)',
+    description: 'Outbound email transport mode (`log`, `resend`, `smtp`, or `webhook`).',
   },
   emailFrom: {
     envVar: 'EMAIL_FROM',
@@ -634,6 +659,15 @@ const SERVER_CONFIG_SPEC_MAP: {
     defaultValue: 'noreply@localhost',
     productionRequirement: 'Optional',
     description: 'Sender `From` address used on password reset and transactional emails.',
+  },
+  emailApiKey: {
+    envVar: 'EMAIL_API_KEY',
+    configKey: 'emailApiKey',
+    category: 'Outbound Email',
+    defaultValue: 'Unset',
+    productionRequirement: 'Required when EMAIL_TRANSPORT=resend',
+    description:
+      'API key for the active cloud HTTPS email provider (required when `EMAIL_TRANSPORT=resend`).',
   },
   passwordResetUrlBase: {
     envVar: 'PASSWORD_RESET_URL_BASE',

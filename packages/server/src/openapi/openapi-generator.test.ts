@@ -1461,6 +1461,256 @@ describe('generateScopedOpenApiDocument', () => {
     expect(disabledPaths['/system/api-tokens']).toBeUndefined();
     expect(disabledPaths['/system/mcp']).toBeUndefined();
   });
+
+  it('documents POST /system/email/send and envelope CRUD on /system/emails while omitting direct create/update and concealing email bodies', async () => {
+    const baseRegistry = createFixtureRegistry();
+    const systemEmailsTable = createTable(
+      {
+        name: 'system_emails',
+        routePath: '/system/emails',
+        routeSlug: 'emails',
+        isSystem: true,
+        primaryKey: ['id'],
+        foreignKeys: [
+          {
+            constraintName: 'system_emails_sent_by_user_id_fkey',
+            columns: ['sent_by_user_id'],
+            referencedTable: 'system_users',
+            referencedColumns: ['id'],
+            hasCoveringIndex: true,
+          },
+        ],
+      },
+      [
+        createColumn({
+          name: 'id',
+          dataType: 'uuid',
+          udtName: 'uuid',
+          jsonType: 'string',
+          isPrimaryKey: true,
+          hasDefault: true,
+        }),
+        createColumn({ name: 'status', hasDefault: true }),
+        createColumn({ name: 'to_address' }),
+        createColumn({ name: 'subject' }),
+        createColumn({ name: 'text_body', isNullable: true }),
+        createColumn({ name: 'html_body', isNullable: true }),
+        createColumn({
+          name: 'sent_by_user_id',
+          dataType: 'uuid',
+          udtName: 'uuid',
+          jsonType: 'string',
+          isNullable: true,
+        }),
+        createColumn({
+          name: 'attempts',
+          dataType: 'integer',
+          udtName: 'int4',
+          jsonType: 'integer',
+          hasDefault: true,
+        }),
+        createColumn({
+          name: 'next_run_at',
+          dataType: 'timestamp with time zone',
+          udtName: 'timestamptz',
+          jsonType: 'string',
+          hasDefault: true,
+        }),
+        createColumn({
+          name: 'locked_at',
+          dataType: 'timestamp with time zone',
+          udtName: 'timestamptz',
+          jsonType: 'string',
+          isNullable: true,
+        }),
+        createColumn({ name: 'last_error', isNullable: true }),
+        createColumn({
+          name: 'sent_at',
+          dataType: 'timestamp with time zone',
+          udtName: 'timestamptz',
+          jsonType: 'string',
+          isNullable: true,
+        }),
+        createColumn({
+          name: 'created_at',
+          dataType: 'timestamp with time zone',
+          udtName: 'timestamptz',
+          jsonType: 'string',
+          hasDefault: true,
+        }),
+      ],
+    );
+
+    const existingUsers = baseRegistry.tables.get('system_users');
+    if (!existingUsers) {
+      throw new Error('Expected system_users in fixture registry');
+    }
+    const usersRelations = new Map(existingUsers.relations);
+    usersRelations.set('system_emails', {
+      name: 'system_emails',
+      kind: 'one-to-many',
+      sourceTable: 'system_users',
+      sourceColumn: 'id',
+      targetTable: 'system_emails',
+      targetColumn: 'sent_by_user_id',
+    });
+    const usersWithEmailsRel: TableSchema = {
+      ...existingUsers,
+      relations: usersRelations,
+    };
+
+    const nextTables = new Map(baseRegistry.tables);
+    nextTables.set('system_users', usersWithEmailsRel);
+    nextTables.set('system_emails', systemEmailsTable);
+    const nextSystemRoutes = new Map(baseRegistry.systemRouteMap);
+    nextSystemRoutes.set('users', usersWithEmailsRel);
+    nextSystemRoutes.set('emails', systemEmailsTable);
+
+    const registry: SchemaRegistry = {
+      ...baseRegistry,
+      tables: nextTables,
+      systemRouteMap: nextSystemRoutes,
+    };
+
+    // 1. Unscoped & admin OpenAPI
+    const unscopedDoc = generateOpenApiDocument(registry);
+    const unscopedPaths = unscopedDoc.paths as Record<string, Record<string, unknown>>;
+    const unscopedSchemas = (
+      unscopedDoc.components as {
+        schemas: Record<string, { properties: Record<string, unknown> }>;
+      }
+    ).schemas;
+
+    const sendPost = unscopedPaths['/system/email/send']?.post as
+      Record<string, unknown> | undefined;
+    expect(sendPost).toBeDefined();
+    expect(sendPost?.tags).toEqual(['Outbound Email']);
+    expect(sendPost?.security).toEqual([{ bearerAuth: [] }]);
+    const sendResponses = sendPost?.responses as Record<string, unknown> | undefined;
+    expect(sendResponses?.['202']).toBeDefined();
+    expect(sendResponses?.['400']).toBeDefined();
+    expect(sendResponses?.['403']).toBeDefined();
+    expect(sendResponses?.['404']).toBeDefined();
+    expect(sendResponses?.['422']).toBeDefined();
+
+    expect(unscopedPaths['/system/emails']?.get).toBeDefined();
+    expect(unscopedPaths['/system/emails']?.delete).toBeDefined();
+    expect(unscopedPaths['/system/emails']?.post).toBeUndefined();
+    expect(unscopedPaths['/system/emails']?.patch).toBeUndefined();
+
+    expect(unscopedPaths['/system/emails/{id}']?.get).toBeDefined();
+    expect(unscopedPaths['/system/emails/{id}']?.delete).toBeDefined();
+    expect(unscopedPaths['/system/emails/{id}']?.patch).toBeUndefined();
+    expect(unscopedSchemas.SystemEmailsWriteInput).toBeUndefined();
+
+    // 2. SystemEmailsRow conceals text_body and html_body
+    expect(unscopedSchemas.SystemEmailsRow).toBeDefined();
+    expect(unscopedSchemas.SystemEmailsRow?.properties.id).toBeDefined();
+    expect(unscopedSchemas.SystemEmailsRow?.properties.status).toBeDefined();
+    expect(unscopedSchemas.SystemEmailsRow?.properties.to_address).toBeDefined();
+    expect(unscopedSchemas.SystemEmailsRow?.properties.subject).toBeDefined();
+    expect(unscopedSchemas.SystemEmailsRow?.properties.text_body).toBeUndefined();
+    expect(unscopedSchemas.SystemEmailsRow?.properties.html_body).toBeUndefined();
+
+    // Nested O2M relation to system_emails never advertises nested create or update
+    const usersEmailsRelSchema = unscopedSchemas.SystemUsersWriteInput?.properties
+      .system_emails as
+      { oneOf?: Array<{ properties?: Record<string, unknown> }> } | undefined;
+    const o2mObjectBranch = usersEmailsRelSchema?.oneOf?.find(
+      (branch) => branch.properties !== undefined,
+    );
+    expect(o2mObjectBranch?.properties?.create).toBeUndefined();
+    expect(o2mObjectBranch?.properties?.update).toBeUndefined();
+    expect(o2mObjectBranch?.properties?.delete).toBeDefined();
+
+    // Admin scoped OpenAPI matches unscoped email paths
+    const adminGate = createAccessGate({
+      bootstrapOpenAccess: false,
+      policyProvider: {
+        getRulesForActor: () => [],
+      },
+    });
+    const adminDoc = await generateScopedOpenApiDocument(registry, adminGate, {
+      userId: '00000000-0000-0000-0000-000000000001',
+      isAdmin: true,
+      roleIds: [],
+    });
+    const adminPaths = adminDoc.paths as Record<string, Record<string, unknown>>;
+    expect(adminPaths['/system/email/send']?.post).toBeDefined();
+    expect(adminPaths['/system/emails']?.get).toBeDefined();
+    expect(adminPaths['/system/emails']?.delete).toBeDefined();
+    expect(adminPaths['/system/emails']?.post).toBeUndefined();
+    expect(adminPaths['/system/emails/{id}']?.patch).toBeUndefined();
+
+    // 3. Caller with ONLY create on system_emails sees POST /system/email/send and NO /system/emails*
+    const senderOnlyGate = createAccessGate({
+      bootstrapOpenAccess: false,
+      policyProvider: {
+        getRulesForActor: (_actor, table, action) => {
+          if (table === 'system_emails' && action === 'create') {
+            return [{ table: 'system_emails', action: 'create', fields: '*' }];
+          }
+          return [];
+        },
+        canPerformSystemAction: (_actor, action) => action === 'openapi',
+      },
+    });
+    const senderOnlyDoc = await generateScopedOpenApiDocument(registry, senderOnlyGate, {
+      userId: '00000000-0000-0000-0000-000000000021',
+      isAdmin: false,
+      roleIds: [],
+    });
+    const senderPaths = senderOnlyDoc.paths as Record<string, Record<string, unknown>>;
+    const senderSchemas = (
+      senderOnlyDoc.components as { schemas: Record<string, unknown> }
+    ).schemas;
+    expect(senderPaths['/system/email/send']?.post).toBeDefined();
+    expect(senderPaths['/system/emails']).toBeUndefined();
+    expect(senderPaths['/system/emails/{id}']).toBeUndefined();
+    expect(senderSchemas.SystemEmailsRow).toBeUndefined();
+    expect(senderSchemas.SystemEmailsWriteInput).toBeUndefined();
+
+    // 4. Caller with ONLY read on system_emails sees GET /system/emails* and NO send or delete
+    const readerOnlyGate = createAccessGate({
+      bootstrapOpenAccess: false,
+      policyProvider: {
+        getRulesForActor: (_actor, table, action) => {
+          if (table === 'system_emails' && action === 'read') {
+            return [{ table: 'system_emails', action: 'read', fields: '*' }];
+          }
+          return [];
+        },
+        canPerformSystemAction: (_actor, action) => action === 'openapi',
+      },
+    });
+    const readerOnlyDoc = await generateScopedOpenApiDocument(registry, readerOnlyGate, {
+      userId: '00000000-0000-0000-0000-000000000022',
+      isAdmin: false,
+      roleIds: [],
+    });
+    const readerPaths = readerOnlyDoc.paths as Record<string, Record<string, unknown>>;
+    const readerSchemas = (
+      readerOnlyDoc.components as {
+        schemas: Record<string, { properties: Record<string, unknown> }>;
+      }
+    ).schemas;
+    expect(readerPaths['/system/emails']?.get).toBeDefined();
+    expect(readerPaths['/system/emails/{id}']?.get).toBeDefined();
+    expect(readerPaths['/system/email/send']).toBeUndefined();
+    expect(readerPaths['/system/emails']?.delete).toBeUndefined();
+    expect(readerPaths['/system/emails/{id}']?.delete).toBeUndefined();
+    expect(readerSchemas.SystemEmailsRow?.properties.text_body).toBeUndefined();
+    expect(readerSchemas.SystemEmailsRow?.properties.html_body).toBeUndefined();
+
+    // 5. enableSystemTables: false omits both /system/email/send and /system/emails*
+    const disabledSystemDoc = generateOpenApiDocument(registry, {
+      enableSystemTables: false,
+    });
+    const disabledSystemPaths = disabledSystemDoc.paths as Record<string, unknown>;
+    expect(disabledSystemPaths['/system/email/send']).toBeUndefined();
+    expect(disabledSystemPaths['/system/emails']).toBeUndefined();
+    expect(disabledSystemPaths['/system/emails/{id}']).toBeUndefined();
+  });
 });
 
 describe('Self-hosted Scalar API reference (GET /system/docs)', () => {

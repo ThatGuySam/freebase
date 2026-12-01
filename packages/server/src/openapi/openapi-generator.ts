@@ -79,6 +79,8 @@ const RESERVED_PLATFORM_PATHS: ReadonlySet<string> = new Set([
   '/system/automations',
   '/system/automations/{idOrSlug}',
   '/system/jobs/{id}/retry',
+  '/system/email',
+  '/system/email/send',
 ]);
 
 function setSafeProperty(
@@ -202,13 +204,15 @@ export function generateOpenApiDocument(
     const isSystemTables = table.name === 'system_tables';
     const isSystemTriggers = table.name === 'system_triggers';
     const isSystemJobs = table.name === 'system_jobs';
+    const isSystemEmails = table.name === 'system_emails';
     const disallowDirectCreate =
       isSystemFiles ||
       isSystemApiTokens ||
       isSystemSettings ||
       isSystemTables ||
-      isSystemJobs;
-    const disallowDirectUpdate = isSystemJobs;
+      isSystemJobs ||
+      isSystemEmails;
+    const disallowDirectUpdate = isSystemJobs || isSystemEmails;
     const disallowDirectDelete = isSystemSettings || isSystemTables;
 
     const canRead = permissions ? tablePerms?.read.allowed === true : true;
@@ -223,7 +227,7 @@ export function generateOpenApiDocument(
       !disallowDirectDelete &&
       (permissions ? tablePerms?.delete.allowed === true : true);
 
-    const hasCustomCreateRoute = isSystemFiles || isSystemApiTokens;
+    const hasCustomCreateRoute = isSystemFiles || isSystemApiTokens || isSystemEmails;
     const effectiveCanCreate = hasCustomCreateRoute
       ? canCreate
       : !disallowDirectCreate && canCreate;
@@ -243,12 +247,14 @@ export function generateOpenApiDocument(
       ? (tablePerms?.read.allowedFields ?? EMPTY_FIELD_SET)
       : '*';
 
-    usedNames.add(rowSchemaName);
-    setSafeProperty(
-      schemas,
-      rowSchemaName,
-      buildTableRowSchema(table, canRead, readAllowedFields),
-    );
+    if (!isSystemEmails || canRead || canDelete) {
+      usedNames.add(rowSchemaName);
+      setSafeProperty(
+        schemas,
+        rowSchemaName,
+        buildTableRowSchema(table, canRead, readAllowedFields),
+      );
+    }
 
     if (isSystemTriggers) {
       if (canCreate) {
@@ -356,6 +362,10 @@ export function generateOpenApiDocument(
         '/system/api-tokens',
         buildSystemApiTokensMintPathItem(rowSchemaName),
       );
+    }
+
+    if (isSystemEmails && effectiveCanCreate) {
+      setSafeProperty(paths, '/system/email/send', buildSystemEmailSendPathItem());
     }
 
     if (table.primaryKey.length === 1) {
@@ -588,9 +598,14 @@ function buildTableWriteInputSchema(
       targetTable.name === 'system_api_tokens' ||
       targetTable.name === 'system_settings' ||
       targetTable.name === 'system_tables' ||
-      targetTable.name === 'system_jobs';
+      targetTable.name === 'system_jobs' ||
+      targetTable.name === 'system_emails';
+    const isTargetDisallowDirectUpdate =
+      targetTable.name === 'system_jobs' || targetTable.name === 'system_emails';
     const targetCanCreate =
       !isTargetSpecialCreate && targetPerms?.create.allowed === true;
+    const targetCanUpdate =
+      !isTargetDisallowDirectUpdate && targetPerms?.update.allowed === true;
 
     if (rel.kind === 'many-to-one') {
       if (allowedFields !== '*' && !allowedFields.has(rel.sourceColumn)) {
@@ -599,7 +614,7 @@ function buildTableWriteInputSchema(
       if (
         permissions &&
         !targetCanCreate &&
-        targetPerms?.update.allowed !== true &&
+        !targetCanUpdate &&
         targetPerms?.read.allowed !== true
       ) {
         continue;
@@ -615,7 +630,7 @@ function buildTableWriteInputSchema(
       if (
         permissions &&
         !targetCanCreate &&
-        targetPerms?.update.allowed !== true &&
+        !targetCanUpdate &&
         targetPerms?.delete.allowed !== true
       ) {
         continue;
@@ -629,10 +644,14 @@ function buildTableWriteInputSchema(
               },
             }
           : {}),
-        update: {
-          type: 'array',
-          items: { type: 'object', additionalProperties: true },
-        },
+        ...(!isTargetDisallowDirectUpdate
+          ? {
+              update: {
+                type: 'array',
+                items: { type: 'object', additionalProperties: true },
+              },
+            }
+          : {}),
         delete: {
           type: 'array',
           items: {
@@ -678,7 +697,7 @@ function buildTableWriteInputSchema(
         junctionPerms?.create.allowed === true || junctionPerms?.delete.allowed === true;
       const canAccessTarget =
         targetCanCreate ||
-        targetPerms?.update.allowed === true ||
+        targetCanUpdate ||
         targetPerms?.delete.allowed === true ||
         targetPerms?.read.allowed === true;
       if (!canMutateJunction || !canAccessTarget) {
@@ -707,10 +726,14 @@ function buildTableWriteInputSchema(
         type: 'array',
         items: idOrObjectItem,
       },
-      update: {
-        type: 'array',
-        items: { type: 'object', additionalProperties: true },
-      },
+      ...(!isTargetDisallowDirectUpdate
+        ? {
+            update: {
+              type: 'array',
+              items: { type: 'object', additionalProperties: true },
+            },
+          }
+        : {}),
       disconnect: {
         type: 'array',
         items: idOrObjectItem,
@@ -1837,6 +1860,83 @@ function buildSystemJobsRetryPathItem(rowSchemaName: string): Record<string, unk
         },
         '404': errorResponseRef('Job not found or retry access denied'),
         '409': errorResponseRef('Job is not in failed status'),
+      },
+    },
+  };
+}
+
+function buildSystemEmailSendPathItem(): Record<string, unknown> {
+  return {
+    post: {
+      tags: ['Outbound Email'],
+      summary: 'Queue an email for background delivery',
+      description:
+        'Queues an email in system_emails for background delivery from EMAIL_FROM via the configured EMAIL_TRANSPORT provider. Requires create permission on system_emails.',
+      security: [{ bearerAuth: [] }],
+      requestBody: {
+        required: true,
+        content: {
+          'application/json': {
+            schema: {
+              type: 'object',
+              required: ['to', 'subject'],
+              properties: {
+                to: {
+                  type: 'string',
+                  format: 'email',
+                  description: 'Recipient email address',
+                },
+                subject: {
+                  type: 'string',
+                  description: 'Single-line email subject (newlines rejected)',
+                },
+                text: {
+                  type: 'string',
+                  description: 'Plain-text email body (provide text, html, or both)',
+                },
+                html: {
+                  type: 'string',
+                  description: 'HTML email body (provide text, html, or both)',
+                },
+              },
+              additionalProperties: false,
+            },
+          },
+        },
+      },
+      responses: {
+        '202': {
+          description: 'Email queued for background delivery',
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                required: ['data'],
+                properties: {
+                  data: {
+                    type: 'object',
+                    required: ['id', 'status', 'to_address', 'subject', 'created_at'],
+                    properties: {
+                      id: { type: 'string', format: 'uuid' },
+                      status: { type: 'string', enum: ['pending'] },
+                      to_address: { type: 'string', format: 'email' },
+                      subject: { type: 'string' },
+                      created_at: { type: 'string', format: 'date-time' },
+                    },
+                    additionalProperties: false,
+                  },
+                },
+                additionalProperties: false,
+              },
+            },
+          },
+        },
+        '400': errorResponseRef('Malformed request body'),
+        '403': errorResponseRef('Email blocked by policy checkFilter'),
+        '404': errorResponseRef('Access denied or system tables disabled'),
+        '422': errorResponseRef(
+          'Invalid recipient address, subject newline, or missing body',
+        ),
       },
     },
   };

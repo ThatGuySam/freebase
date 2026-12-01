@@ -1,0 +1,2305 @@
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import request from 'supertest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { WebSocket } from 'ws';
+import { startTestPostgres, type TestPostgresInstance } from '@baas/test-harness';
+import {
+  createBaasServer,
+  createResendEmailProvider,
+  type BaasServerInstance,
+  type ManagedSchemaSnapshot,
+  type QueuedEmailSummary,
+  type SystemEmailEnvelopeRow,
+  type WebSocketServerMessage,
+} from '../index.js';
+
+interface ApiItemResponse<T = Record<string, unknown>> {
+  data: T;
+}
+
+interface ApiListResponse<T = Record<string, unknown>> {
+  data: T[];
+  meta?: Record<string, unknown>;
+}
+
+interface ApiErrorResponse {
+  error: {
+    code: string;
+    message: string;
+    details?: Record<string, unknown>;
+  };
+}
+
+interface LoginPayload {
+  access_token: string;
+  refresh_token: string;
+  user: {
+    id: string;
+    email: string | null;
+    kind: 'human' | 'ai';
+    is_admin: boolean;
+  };
+}
+
+interface MintedTokenPayload {
+  token: string;
+  api_token: {
+    id: string;
+    user_id: string;
+    name: string;
+    token_prefix: string;
+  };
+}
+
+interface SystemTableRecord {
+  id: string;
+  name: string;
+  websockets_enabled: boolean;
+}
+
+interface OpenApiSchemaObject {
+  properties?: Record<string, Record<string, unknown>>;
+  required?: string[];
+}
+
+interface OpenApiDocument {
+  openapi: string;
+  paths: Record<string, Record<string, unknown>>;
+  components?: {
+    schemas?: Record<string, OpenApiSchemaObject>;
+  };
+}
+
+interface JsonRpcSuccessEnvelope<T = Record<string, unknown>> {
+  jsonrpc: '2.0';
+  id: string | number | null;
+  result: T;
+  error?: undefined;
+}
+
+interface JsonRpcErrorEnvelope {
+  jsonrpc: '2.0';
+  id: string | number | null;
+  error: {
+    code: number;
+    message: string;
+    data?: unknown;
+  };
+  result?: undefined;
+}
+
+type JsonRpcEnvelope<T = Record<string, unknown>> =
+  JsonRpcSuccessEnvelope<T> | JsonRpcErrorEnvelope;
+
+interface McpToolListingResult {
+  tools: Array<{
+    name: string;
+    description: string;
+    inputSchema: Record<string, unknown>;
+  }>;
+}
+
+interface McpToolCallEnvelopeResult {
+  content: Array<{
+    type: 'text';
+    text: string;
+  }>;
+  isError?: boolean;
+}
+
+interface RawDbEmailRow {
+  id: string;
+  status: string;
+  to_address: string;
+  subject: string;
+  text_body: string | null;
+  html_body: string | null;
+  sent_by_user_id: string | null;
+  attempts: number;
+  next_run_at: Date | string;
+  locked_at: Date | string | null;
+  last_error: string | null;
+  sent_at: Date | string | null;
+  created_at: Date | string;
+}
+
+function readBody<T>(res: { body: T }): T {
+  return res.body;
+}
+
+function parseToolText<T = Record<string, unknown>>(
+  envelope: JsonRpcEnvelope<McpToolCallEnvelopeResult>,
+  _typeHint?: T,
+): { isError: boolean; data: T } {
+  if ('error' in envelope && envelope.error !== undefined) {
+    throw new Error(
+      `Expected JSON-RPC tool result, received protocol error ${envelope.error.code}: ${envelope.error.message}`,
+    );
+  }
+  const firstText = envelope.result.content[0]?.text ?? '{}';
+  return {
+    isError: envelope.result.isError === true,
+    data: JSON.parse(firstText) as T,
+  };
+}
+
+function waitMs(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+async function pollUntil<T>(
+  fn: () => Promise<T>,
+  predicate: (value: T) => boolean,
+  timeoutMs = 5_000,
+  intervalMs = 15,
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  let lastValue = await fn();
+  while (!predicate(lastValue)) {
+    if (Date.now() >= deadline) {
+      throw new Error(
+        `Timed out after ${timeoutMs}ms waiting for condition; last value: ${JSON.stringify(lastValue)}`,
+      );
+    }
+    await waitMs(intervalMs);
+    lastValue = await fn();
+  }
+  return lastValue;
+}
+
+async function connectWsAndReadOnce(
+  url: string,
+  headers: Record<string, string>,
+  outboundPayload: Record<string, unknown>,
+): Promise<WebSocketServerMessage> {
+  const ws = new WebSocket(url, { headers });
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const onOpen = (): void => {
+        ws.off('error', onErr);
+        resolve();
+      };
+      const onErr = (err: Error): void => {
+        ws.off('open', onOpen);
+        reject(err);
+      };
+      ws.once('open', onOpen);
+      ws.once('error', onErr);
+    });
+
+    const msgPromise = new Promise<WebSocketServerMessage>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(new Error('Timed out waiting for WebSocket server message'));
+      }, 4_000);
+
+      ws.once('message', (raw) => {
+        clearTimeout(timer);
+        const text = Buffer.isBuffer(raw)
+          ? raw.toString('utf8')
+          : Array.isArray(raw)
+            ? Buffer.concat(raw).toString('utf8')
+            : Buffer.from(raw).toString('utf8');
+        resolve(JSON.parse(text) as WebSocketServerMessage);
+      });
+
+      ws.once('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+
+    ws.send(JSON.stringify(outboundPayload));
+    return await msgPromise;
+  } finally {
+    ws.close();
+  }
+}
+
+describe('Email Basic Service, Queue Guardrails, Provider Retries & MCP End-to-End Integration', () => {
+  let pg: TestPostgresInstance;
+  let server: BaasServerInstance;
+  let boundPort = 0;
+
+  let adminAccessToken = '';
+  let adminUserId = '';
+
+  let unprivilegedAccessToken = '';
+
+  let senderUserId = '';
+  let senderAccessToken = '';
+  let senderApiToken = '';
+
+  beforeAll(async () => {
+    pg = await startTestPostgres();
+
+    await pg.pool.query(`
+      CREATE TABLE notes (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        title text NOT NULL
+      );
+    `);
+
+    server = await createBaasServer({
+      config: {
+        databaseUrl: pg.connectionString,
+        enableSystemTables: true,
+        bootstrapOpenAccess: false,
+        adminEmail: 'email-admin@example.com',
+        adminPassword: 'AdminPassword123!',
+        emailTransport: 'log',
+        emailFrom: 'noreply@baas.example',
+        passwordResetUrlBase: 'https://app.baas.example/reset-password',
+        logRequests: false,
+      },
+    });
+
+    boundPort = await server.start(0);
+
+    const loginRes = await request(server.app).post('/system/login').send({
+      email: 'email-admin@example.com',
+      password: 'AdminPassword123!',
+    });
+    expect(loginRes.status).toBe(200);
+    const loginData = readBody<ApiItemResponse<LoginPayload>>(loginRes).data;
+    adminAccessToken = loginData.access_token;
+    adminUserId = loginData.user.id;
+
+    // Create a signed-in human user WITHOUT any policy on system_emails
+    const unprivCreate = await request(server.app)
+      .post('/system/users')
+      .set('Authorization', `Bearer ${adminAccessToken}`)
+      .send({
+        email: 'unpriv@example.com',
+        password: 'UnprivPassword123!',
+        kind: 'human',
+        is_admin: false,
+        status: 'active',
+      });
+    expect(unprivCreate.status).toBe(201);
+
+    const unprivLogin = await request(server.app).post('/system/login').send({
+      email: 'unpriv@example.com',
+      password: 'UnprivPassword123!',
+    });
+    expect(unprivLogin.status).toBe(200);
+    unprivilegedAccessToken =
+      readBody<ApiItemResponse<LoginPayload>>(unprivLogin).data.access_token;
+
+    // Create a human user WITH create permission on system_emails scoped by checkFilter
+    const senderCreate = await request(server.app)
+      .post('/system/users')
+      .set('Authorization', `Bearer ${adminAccessToken}`)
+      .send({
+        email: 'sender@example.com',
+        password: 'SenderPassword123!',
+        kind: 'human',
+        is_admin: false,
+        status: 'active',
+      });
+    expect(senderCreate.status).toBe(201);
+    senderUserId = readBody<ApiItemResponse<{ id: string }>>(senderCreate).data.id;
+
+    const policyRes = await request(server.app)
+      .post('/system/policies')
+      .set('Authorization', `Bearer ${adminAccessToken}`)
+      .send({
+        name: 'allowed-domain-email-sender',
+        description: 'Can send emails only to @allowed.example recipients',
+        rules: [
+          {
+            table: 'system_emails',
+            action: 'create',
+            fields: '*',
+            checkFilter: {
+              to_address: { _endsWith: '@allowed.example' },
+            },
+          },
+        ],
+      });
+    expect(policyRes.status).toBe(201);
+    const policyId = readBody<ApiItemResponse<{ id: string }>>(policyRes).data.id;
+
+    const attachRes = await request(server.app)
+      .post('/system/user_policies')
+      .set('Authorization', `Bearer ${adminAccessToken}`)
+      .send({
+        user_id: senderUserId,
+        policy_id: policyId,
+      });
+    expect(attachRes.status).toBe(201);
+
+    const senderLogin = await request(server.app).post('/system/login').send({
+      email: 'sender@example.com',
+      password: 'SenderPassword123!',
+    });
+    expect(senderLogin.status).toBe(200);
+    senderAccessToken =
+      readBody<ApiItemResponse<LoginPayload>>(senderLogin).data.access_token;
+
+    const mintSenderToken = await request(server.app)
+      .post('/system/api-tokens')
+      .set('Authorization', `Bearer ${adminAccessToken}`)
+      .send({ user_id: senderUserId, name: 'sender-personal-token' });
+    expect(mintSenderToken.status).toBe(201);
+    senderApiToken =
+      readBody<ApiItemResponse<MintedTokenPayload>>(mintSenderToken).data.token;
+  });
+
+  afterAll(async () => {
+    try {
+      await (server as BaasServerInstance | undefined)?.stop();
+    } finally {
+      await (pg as TestPostgresInstance | undefined)?.stop();
+    }
+  });
+
+  async function getRawDbEmail(emailId: string): Promise<RawDbEmailRow | undefined> {
+    const res = await pg.pool.query<RawDbEmailRow>(
+      `SELECT
+         id,
+         status,
+         to_address,
+         subject,
+         text_body,
+         html_body,
+         sent_by_user_id,
+         attempts,
+         next_run_at,
+         locked_at,
+         last_error,
+         sent_at,
+         created_at
+       FROM system_emails
+       WHERE id = $1::uuid`,
+      [emailId],
+    );
+    return res.rows[0];
+  }
+
+  describe('1. Schema Bootstrap & Introspection Health', () => {
+    it('bootstraps system_emails outside system_tables/WebSockets, emits zero MISSING_FK_INDEX warnings, and conceals text_body & html_body in /system/schema and /system/openapi.json', async () => {
+      // 1a. Physical table exists in PostgreSQL with expected columns & indexes
+      const colRes = await pg.pool.query<{ column_name: string }>(
+        `SELECT column_name
+         FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'system_emails'
+         ORDER BY ordinal_position ASC`,
+      );
+      expect(colRes.rows.map((r) => r.column_name)).toEqual([
+        'id',
+        'status',
+        'to_address',
+        'subject',
+        'text_body',
+        'html_body',
+        'sent_by_user_id',
+        'attempts',
+        'next_run_at',
+        'locked_at',
+        'last_error',
+        'sent_at',
+        'created_at',
+      ]);
+
+      // 1b. system_emails is NOT synced into system_tables (no WebSockets sync row)
+      const rawSysTables = await pg.pool.query<{ count: string }>(
+        `SELECT count(*)::text AS count FROM system_tables WHERE name = 'system_emails'`,
+      );
+      expect(rawSysTables.rows[0]?.count).toBe('0');
+
+      const getTablesRes = await request(server.app)
+        .get('/system/tables?limit=100')
+        .set('Authorization', `Bearer ${adminAccessToken}`);
+      expect(getTablesRes.status).toBe(200);
+      const tableNames = readBody<ApiListResponse<SystemTableRecord>>(
+        getTablesRes,
+      ).data.map((t) => t.name);
+      expect(tableNames).toContain('notes');
+      expect(tableNames).not.toContain('system_emails');
+
+      // Subscribing to system_emails over WebSockets returns NOT_FOUND even when global WebSockets are enabled
+      const enableWsRes = await request(server.app)
+        .patch('/system/settings')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({ websockets_enabled: true });
+      expect(enableWsRes.status).toBe(200);
+
+      const wsMsg = await connectWsAndReadOnce(
+        `ws://127.0.0.1:${boundPort}/system/websockets`,
+        { Authorization: `Bearer ${adminAccessToken}` },
+        {
+          type: 'subscribe',
+          id: 'sub-system-emails',
+          table: 'system_emails',
+        },
+      );
+      expect(wsMsg).toEqual({
+        type: 'error',
+        id: 'sub-system-emails',
+        code: 'NOT_FOUND',
+        message: 'Resource not found',
+      });
+
+      // 1c. GET /system/schema emits zero MISSING_FK_INDEX warnings on system_emails AND conceals text_body & html_body
+      const schemaRes = await request(server.app)
+        .get('/system/schema')
+        .set('Authorization', `Bearer ${adminAccessToken}`);
+      expect(schemaRes.status).toBe(200);
+      const snapshot = readBody<ApiItemResponse<ManagedSchemaSnapshot>>(schemaRes).data;
+
+      const emailFkWarnings = snapshot.warnings.filter((w) => {
+        const code: string = w.code;
+        return code === 'MISSING_FK_INDEX' && w.table === 'system_emails';
+      });
+      expect(emailFkWarnings).toEqual([]);
+
+      const allSystemFkWarnings = snapshot.warnings.filter((w) => {
+        const code: string = w.code;
+        return code === 'MISSING_FK_INDEX' && w.table.startsWith('system_');
+      });
+      expect(allSystemFkWarnings).toEqual([]);
+
+      const emailsTable = snapshot.tables.find((t) => t.name === 'system_emails');
+      expect(emailsTable).toBeDefined();
+      const exposedColumnNames = emailsTable?.columns.map((c) => c.name) ?? [];
+      expect(exposedColumnNames).not.toContain('text_body');
+      expect(exposedColumnNames).not.toContain('html_body');
+      expect(exposedColumnNames).toEqual([
+        'id',
+        'status',
+        'to_address',
+        'subject',
+        'sent_by_user_id',
+        'attempts',
+        'next_run_at',
+        'locked_at',
+        'last_error',
+        'sent_at',
+        'created_at',
+      ]);
+
+      const sentByFk = emailsTable?.foreignKeys.find((fk) =>
+        fk.columns.includes('sent_by_user_id'),
+      );
+      expect(sentByFk).toMatchObject({
+        columns: ['sent_by_user_id'],
+        referencedTable: 'system_users',
+        referencedColumns: ['id'],
+        hasCoveringIndex: true,
+        onDelete: 'set_null',
+      });
+
+      // 1d. Caller-scoped OpenAPI conceals text_body/html_body and scopes /system/email/send
+      const adminOpenApiRes = await request(server.app)
+        .get('/system/openapi.json')
+        .set('Authorization', `Bearer ${adminAccessToken}`);
+      expect(adminOpenApiRes.status).toBe(200);
+      const adminOpenApi = readBody<OpenApiDocument>(adminOpenApiRes);
+      expect(adminOpenApi.paths['/system/email/send']?.post).toBeDefined();
+      const emailsRowProps =
+        adminOpenApi.components?.schemas?.SystemEmailsRow?.properties ?? {};
+      expect(emailsRowProps.text_body).toBeUndefined();
+      expect(emailsRowProps.html_body).toBeUndefined();
+      expect(emailsRowProps.to_address).toBeDefined();
+
+      const senderOpenApiRes = await request(server.app)
+        .get('/system/openapi.json')
+        .set('Authorization', `Bearer ${senderAccessToken}`);
+      expect(senderOpenApiRes.status).toBe(200);
+      const senderOpenApi = readBody<OpenApiDocument>(senderOpenApiRes);
+      expect(senderOpenApi.paths['/system/email/send']?.post).toBeDefined();
+      expect(senderOpenApi.paths['/system/emails']).toBeUndefined();
+
+      const unprivOpenApiRes = await request(server.app)
+        .get('/system/openapi.json')
+        .set('Authorization', `Bearer ${unprivilegedAccessToken}`);
+      expect(unprivOpenApiRes.status).toBe(200);
+      const unprivOpenApi = readBody<OpenApiDocument>(unprivOpenApiRes);
+      expect(unprivOpenApi.paths['/system/email/send']).toBeUndefined();
+      expect(unprivOpenApi.paths['/system/emails']).toBeUndefined();
+    });
+  });
+
+  describe('2. Access Control, Policy checkFilter & Payload Validation on POST /system/email/send', () => {
+    it('returns 404 NOT_FOUND to anonymous callers and signed-in users without policy (even with invalid body or BOOTSTRAP_OPEN_ACCESS=true)', async () => {
+      // Anonymous caller with empty invalid body {} -> 404 NOT_FOUND (never leaks validation error!)
+      const anonEmptyRes = await request(server.app).post('/system/email/send').send({});
+      expect(anonEmptyRes.status).toBe(404);
+      expect(readBody<ApiErrorResponse>(anonEmptyRes).error.code).toBe('NOT_FOUND');
+
+      // Anonymous caller with valid-looking payload -> 404 NOT_FOUND
+      const anonValidRes = await request(server.app).post('/system/email/send').send({
+        to: 'alex@allowed.example',
+        subject: 'Hello',
+        text: 'Body',
+      });
+      expect(anonValidRes.status).toBe(404);
+      expect(readBody<ApiErrorResponse>(anonValidRes).error.code).toBe('NOT_FOUND');
+
+      // Signed-in human user without create policy -> 404 NOT_FOUND (even with invalid body {})
+      const unprivEmptyRes = await request(server.app)
+        .post('/system/email/send')
+        .set('Authorization', `Bearer ${unprivilegedAccessToken}`)
+        .send({});
+      expect(unprivEmptyRes.status).toBe(404);
+      expect(readBody<ApiErrorResponse>(unprivEmptyRes).error.code).toBe('NOT_FOUND');
+
+      const unprivValidRes = await request(server.app)
+        .post('/system/email/send')
+        .set('Authorization', `Bearer ${unprivilegedAccessToken}`)
+        .send({
+          to: 'alex@allowed.example',
+          subject: 'Hello',
+          text: 'Body',
+        });
+      expect(unprivValidRes.status).toBe(404);
+      expect(readBody<ApiErrorResponse>(unprivValidRes).error.code).toBe('NOT_FOUND');
+
+      // Even when BOOTSTRAP_OPEN_ACCESS=true, system_emails remains protected against anonymous & unprivileged callers
+      const openBootstrapServer = await createBaasServer({
+        dbClient: server.dbClient,
+        config: {
+          databaseUrl: pg.connectionString,
+          enableSystemTables: true,
+          bootstrapOpenAccess: true,
+          jwtSecret: server.config.jwtSecret,
+          cursorSecret: server.config.cursorSecret,
+          emailTransport: 'log',
+          logRequests: false,
+        },
+      });
+
+      try {
+        const openAnonRes = await request(openBootstrapServer.app)
+          .post('/system/email/send')
+          .send({ to: 'alex@allowed.example', subject: 'Open?', text: 'No' });
+        expect(openAnonRes.status).toBe(404);
+
+        const openUnprivRes = await request(openBootstrapServer.app)
+          .post('/system/email/send')
+          .set('Authorization', `Bearer ${unprivilegedAccessToken}`)
+          .send({ to: 'alex@allowed.example', subject: 'Open?', text: 'No' });
+        expect(openUnprivRes.status).toBe(404);
+      } finally {
+        await openBootstrapServer.stop();
+      }
+    });
+
+    it('enforces policy checkFilter on POST /system/email/send: 202 Accepted for allowed domain, 403 FORBIDDEN with clean rollback for disallowed domain', async () => {
+      // Allowed recipient via human JWT -> 202 Accepted
+      const allowedRes = await request(server.app)
+        .post('/system/email/send')
+        .set('Authorization', `Bearer ${senderAccessToken}`)
+        .send({
+          to: 'alex@allowed.example',
+          subject: 'Your receipt is ready',
+          text: 'Thanks for your order!',
+        });
+      expect(allowedRes.status).toBe(202);
+      const queued = readBody<ApiItemResponse<QueuedEmailSummary>>(allowedRes).data;
+      expect(queued).toMatchObject({
+        status: 'pending',
+        to_address: 'alex@allowed.example',
+        subject: 'Your receipt is ready',
+      });
+      expect(typeof queued.id).toBe('string');
+      expect(typeof queued.created_at).toBe('string');
+
+      // Allowed recipient via human personal API token (baas_...) -> 202 Accepted
+      const tokenAllowedRes = await request(server.app)
+        .post('/system/email/send')
+        .set('Authorization', `Bearer ${senderApiToken}`)
+        .send({
+          to: 'billing@allowed.example',
+          subject: 'Invoice paid',
+          html: '<p>Paid in full</p>',
+        });
+      expect(tokenAllowedRes.status).toBe(202);
+      const tokenQueued =
+        readBody<ApiItemResponse<QueuedEmailSummary>>(tokenAllowedRes).data;
+
+      // Wait for background worker to finish delivering both queued emails
+      await pollUntil(
+        () => getRawDbEmail(queued.id),
+        (row) => row?.status === 'sent',
+      );
+      await pollUntil(
+        () => getRawDbEmail(tokenQueued.id),
+        (row) => row?.status === 'sent',
+      );
+
+      // Verify sent_by_user_id equals senderUserId in GET /system/emails
+      const adminListRes = await request(server.app)
+        .get(
+          `/system/emails?filter=${encodeURIComponent(
+            JSON.stringify({ id: { _in: [queued.id, tokenQueued.id] } }),
+          )}`,
+        )
+        .set('Authorization', `Bearer ${adminAccessToken}`);
+      expect(adminListRes.status).toBe(200);
+      const listed = readBody<ApiListResponse<SystemEmailEnvelopeRow>>(adminListRes).data;
+      expect(listed).toHaveLength(2);
+      for (const item of listed) {
+        expect(item.sent_by_user_id).toBe(senderUserId);
+        expect(item.status).toBe('sent');
+      }
+
+      // Disallowed recipient violating checkFilter -> 403 FORBIDDEN and zero row in system_emails
+      const forbiddenRes = await request(server.app)
+        .post('/system/email/send')
+        .set('Authorization', `Bearer ${senderAccessToken}`)
+        .send({
+          to: 'mallory@evil.example',
+          subject: 'Exfiltrate data',
+          text: 'Should roll back completely',
+        });
+      expect(forbiddenRes.status).toBe(403);
+      expect(readBody<ApiErrorResponse>(forbiddenRes).error.code).toBe('FORBIDDEN');
+
+      const malloryCheck = await pg.pool.query<{ count: string }>(
+        `SELECT count(*)::text AS count FROM system_emails WHERE to_address = 'mallory@evil.example'`,
+      );
+      expect(malloryCheck.rows[0]?.count).toBe('0');
+    });
+
+    it('validates email payloads strictly for authorized callers (400 for non-object, 422 for bad fields/newlines/missing body)', async () => {
+      // Non-object JSON array body -> 400 BAD_REQUEST
+      const arrayBodyRes = await request(server.app)
+        .post('/system/email/send')
+        .set('Authorization', `Bearer ${senderAccessToken}`)
+        .set('Content-Type', 'application/json')
+        .send('["not", "an", "object"]');
+      expect(arrayBodyRes.status).toBe(400);
+      expect(readBody<ApiErrorResponse>(arrayBodyRes).error.code).toBe('BAD_REQUEST');
+
+      // Missing both text and html -> 422 VALIDATION_ERROR
+      const missingBodyRes = await request(server.app)
+        .post('/system/email/send')
+        .set('Authorization', `Bearer ${senderAccessToken}`)
+        .send({
+          to: 'alex@allowed.example',
+          subject: 'No body at all',
+        });
+      expect(missingBodyRes.status).toBe(422);
+      expect(readBody<ApiErrorResponse>(missingBodyRes).error.code).toBe(
+        'VALIDATION_ERROR',
+      );
+
+      // Both text and html empty "" -> 422 VALIDATION_ERROR
+      const emptyBodyRes = await request(server.app)
+        .post('/system/email/send')
+        .set('Authorization', `Bearer ${senderAccessToken}`)
+        .send({
+          to: 'alex@allowed.example',
+          subject: 'Empty strings',
+          text: '',
+          html: '',
+        });
+      expect(emptyBodyRes.status).toBe(422);
+      expect(readBody<ApiErrorResponse>(emptyBodyRes).error.code).toBe(
+        'VALIDATION_ERROR',
+      );
+
+      // Newline \n or \r in subject -> 422 VALIDATION_ERROR
+      for (const badSubject of [
+        'Line one\nBcc: attacker@evil.example',
+        'Carriage\rReturn',
+        '   ',
+      ]) {
+        const badSubjectRes = await request(server.app)
+          .post('/system/email/send')
+          .set('Authorization', `Bearer ${senderAccessToken}`)
+          .send({
+            to: 'alex@allowed.example',
+            subject: badSubject,
+            text: 'Valid body',
+          });
+        expect(badSubjectRes.status).toBe(422);
+        expect(readBody<ApiErrorResponse>(badSubjectRes).error.code).toBe(
+          'VALIDATION_ERROR',
+        );
+      }
+
+      // Invalid `to` addresses (malformed, comma-separated list, header injection) -> 422 VALIDATION_ERROR
+      for (const badTo of [
+        'not-an-email',
+        'a@b.com, c@d.com',
+        'a@b.com\r\nBcc: x@y.com',
+        '',
+      ]) {
+        const badToRes = await request(server.app)
+          .post('/system/email/send')
+          .set('Authorization', `Bearer ${senderAccessToken}`)
+          .send({
+            to: badTo,
+            subject: 'Valid subject',
+            text: 'Valid body',
+          });
+        expect(badToRes.status).toBe(422);
+        expect(readBody<ApiErrorResponse>(badToRes).error.code).toBe('VALIDATION_ERROR');
+      }
+
+      // Unknown properties (e.g. cc or from) -> 422 VALIDATION_ERROR
+      for (const extraPayload of [
+        {
+          to: 'alex@allowed.example',
+          subject: 'Hi',
+          text: 'Body',
+          cc: 'extra@allowed.example',
+        },
+        {
+          to: 'alex@allowed.example',
+          subject: 'Hi',
+          text: 'Body',
+          from: 'spoofed@allowed.example',
+        },
+      ]) {
+        const unknownPropRes = await request(server.app)
+          .post('/system/email/send')
+          .set('Authorization', `Bearer ${senderAccessToken}`)
+          .send(extraPayload);
+        expect(unknownPropRes.status).toBe(422);
+        expect(readBody<ApiErrorResponse>(unknownPropRes).error.code).toBe(
+          'VALIDATION_ERROR',
+        );
+      }
+    });
+  });
+
+  describe('3. Background Queue Delivery, Envelope Logging, & Wiping the Letter (text_body / html_body)', () => {
+    it('delivers queued email with text & html, conceals text_body/html_body from all API queries (even while pending), and wipes both to NULL in Postgres once sent', async () => {
+      // 3a. Verify even while a row is 'pending' in Postgres with populated bodies, API conceals text_body & html_body
+      const pendingInsert = await pg.pool.query<{ id: string }>(
+        `INSERT INTO system_emails (status, to_address, subject, text_body, html_body, next_run_at)
+         VALUES ('pending', 'future@example.com', 'Future Delivery', 'PENDING_SECRET_TEXT_123', '<p>PENDING_SECRET_HTML_123</p>', now() + interval '1 hour')
+         RETURNING id`,
+      );
+      const pendingId = pendingInsert.rows[0]?.id ?? '';
+      expect(pendingId.length).toBeGreaterThan(0);
+
+      try {
+        const getPendingRes = await request(server.app)
+          .get(`/system/emails/${pendingId}`)
+          .set('Authorization', `Bearer ${adminAccessToken}`);
+        expect(getPendingRes.status).toBe(200);
+        const pendingEnvelope = readBody<ApiItemResponse>(getPendingRes).data;
+        expect(pendingEnvelope.status).toBe('pending');
+        expect(pendingEnvelope.text_body).toBeUndefined();
+        expect(pendingEnvelope.html_body).toBeUndefined();
+        expect(JSON.stringify(getPendingRes.body)).not.toContain('PENDING_SECRET_');
+      } finally {
+        await pg.pool.query(`DELETE FROM system_emails WHERE id = $1::uuid`, [pendingId]);
+      }
+
+      // 3b. Queue real email with secret token in both text and html
+      const secretToken = 'SUPER_SECRET_LETTER_TOKEN_998877';
+      const sendRes = await request(server.app)
+        .post('/system/email/send')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          to: 'vip@example.com',
+          subject: 'Sensitive Magic Link',
+          text: `Plain text link: ${secretToken}`,
+          html: `<p>HTML link: <strong>${secretToken}</strong></p>`,
+        });
+      expect(sendRes.status).toBe(202);
+      const emailId = readBody<ApiItemResponse<QueuedEmailSummary>>(sendRes).data.id;
+
+      // Wait for delivery via 'log' provider
+      const deliveredDbRow = await pollUntil(
+        () => getRawDbEmail(emailId),
+        (row) => row?.status === 'sent',
+      );
+      expect(deliveredDbRow).toBeDefined();
+
+      // Verify provider received the full text & html prior to database wipe
+      const recordedMsg = server.mailer.sentMessages.find(
+        (m) => m.to === 'vip@example.com' && m.subject === 'Sensitive Magic Link',
+      );
+      expect(recordedMsg).toEqual({
+        to: 'vip@example.com',
+        subject: 'Sensitive Magic Link',
+        text: `Plain text link: ${secretToken}`,
+        html: `<p>HTML link: <strong>${secretToken}</strong></p>`,
+      });
+
+      // Verify raw PostgreSQL wiped BOTH text_body and html_body to NULL!
+      const rawBodyCheck = await pg.pool.query<{
+        text_body: string | null;
+        html_body: string | null;
+        status: string;
+        attempts: number;
+        sent_at: Date | string | null;
+      }>(
+        `SELECT text_body, html_body, status, attempts, sent_at
+         FROM system_emails
+         WHERE id = $1::uuid`,
+        [emailId],
+      );
+      expect(rawBodyCheck.rows[0]).toMatchObject({
+        text_body: null,
+        html_body: null,
+        status: 'sent',
+        attempts: 1,
+      });
+      expect(rawBodyCheck.rows[0]?.sent_at).not.toBeNull();
+
+      // Verify GET /system/emails and GET /system/emails/:id return envelope metadata and NEVER include text_body or html_body
+      const byIdRes = await request(server.app)
+        .get(`/system/emails/${emailId}`)
+        .set('Authorization', `Bearer ${adminAccessToken}`);
+      expect(byIdRes.status).toBe(200);
+      const byIdData = readBody<ApiItemResponse>(byIdRes).data;
+      expect(byIdData).toMatchObject({
+        id: emailId,
+        status: 'sent',
+        to_address: 'vip@example.com',
+        subject: 'Sensitive Magic Link',
+        sent_by_user_id: adminUserId,
+        attempts: 1,
+        locked_at: null,
+        last_error: null,
+      });
+      expect(typeof byIdData.sent_at).toBe('string');
+      expect(typeof byIdData.next_run_at).toBe('string');
+      expect(typeof byIdData.created_at).toBe('string');
+      expect('text_body' in byIdData).toBe(false);
+      expect('html_body' in byIdData).toBe(false);
+      expect(JSON.stringify(byIdRes.body)).not.toContain(secretToken);
+
+      const listRes = await request(server.app)
+        .get(
+          `/system/emails?filter=${encodeURIComponent(
+            JSON.stringify({ id: { _equals: emailId } }),
+          )}`,
+        )
+        .set('Authorization', `Bearer ${adminAccessToken}`);
+      expect(listRes.status).toBe(200);
+      const listData = readBody<ApiListResponse>(listRes).data;
+      expect(listData).toHaveLength(1);
+      expect('text_body' in (listData[0] ?? {})).toBe(false);
+      expect('html_body' in (listData[0] ?? {})).toBe(false);
+
+      // Verify ?fields=, ?filter=, and ?sort= referencing text_body or html_body all return 400 UNKNOWN_FIELD
+      const badQueries = [
+        '/system/emails?fields=text_body',
+        '/system/emails?fields=id,html_body',
+        `/system/emails?filter=${encodeURIComponent(JSON.stringify({ text_body: { _isNull: false } }))}`,
+        `/system/emails?filter=${encodeURIComponent(JSON.stringify({ html_body: { _contains: 'link' } }))}`,
+        '/system/emails?sort=html_body',
+        '/system/emails?sort=-text_body',
+      ];
+
+      for (const url of badQueries) {
+        const res = await request(server.app)
+          .get(url)
+          .set('Authorization', `Bearer ${adminAccessToken}`);
+        expect(res.status).toBe(400);
+        expect(readBody<ApiErrorResponse>(res).error.code).toBe('UNKNOWN_FIELD');
+      }
+
+      // 3c. Deleting a user preserves their historical envelope log with sent_by_user_id = null (ON DELETE SET NULL)
+      const tempUserRes = await request(server.app)
+        .post('/system/users')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          email: 'ephemeral-sender@example.com',
+          password: 'TempPassword123!',
+          kind: 'human',
+          is_admin: false,
+          status: 'active',
+        });
+      expect(tempUserRes.status).toBe(201);
+      const tempUserId = readBody<ApiItemResponse<{ id: string }>>(tempUserRes).data.id;
+
+      const seededUserEmail = await pg.pool.query<{ id: string }>(
+        `INSERT INTO system_emails (status, to_address, subject, sent_by_user_id)
+         VALUES ('sent', 'audit@example.com', 'Audit Trail Retained', $1::uuid)
+         RETURNING id`,
+        [tempUserId],
+      );
+      const auditEmailId = seededUserEmail.rows[0]?.id ?? '';
+
+      const delUserRes = await request(server.app)
+        .delete(`/system/users/${tempUserId}`)
+        .set('Authorization', `Bearer ${adminAccessToken}`);
+      expect(delUserRes.status).toBe(200);
+
+      const retainedRes = await request(server.app)
+        .get(`/system/emails/${auditEmailId}`)
+        .set('Authorization', `Bearer ${adminAccessToken}`);
+      expect(retainedRes.status).toBe(200);
+      expect(
+        readBody<ApiItemResponse<SystemEmailEnvelopeRow>>(retainedRes).data,
+      ).toMatchObject({
+        id: auditEmailId,
+        status: 'sent',
+        sent_by_user_id: null,
+      });
+    });
+  });
+
+  describe('4. Built-in Auth Password Reset Queues into system_emails & Wipes Reset Token', () => {
+    it('queues password reset email into system_emails with sent_by_user_id = null, delivers it, and wipes text_body & html_body to NULL in Postgres', async () => {
+      const resetReqRes = await request(server.app)
+        .post('/system/password-reset/request')
+        .send({ email: 'unpriv@example.com' });
+      expect(resetReqRes.status).toBe(200);
+      expect(readBody<ApiItemResponse<{ success: boolean }>>(resetReqRes).data).toEqual({
+        success: true,
+      });
+
+      // Verify envelope row in GET /system/emails
+      const filter = encodeURIComponent(
+        JSON.stringify({
+          _and: [
+            { to_address: { _equals: 'unpriv@example.com' } },
+            { subject: { _equals: 'Reset your password' } },
+          ],
+        }),
+      );
+      const listRes = await request(server.app)
+        .get(`/system/emails?filter=${filter}`)
+        .set('Authorization', `Bearer ${adminAccessToken}`);
+      expect(listRes.status).toBe(200);
+      const rows = readBody<ApiListResponse<SystemEmailEnvelopeRow>>(listRes).data;
+      expect(rows).toHaveLength(1);
+      const resetEnvelope = rows[0];
+      if (!resetEnvelope) {
+        throw new Error('Expected password reset envelope row');
+      }
+
+      expect(resetEnvelope).toMatchObject({
+        status: 'sent',
+        sent_by_user_id: null,
+        to_address: 'unpriv@example.com',
+        subject: 'Reset your password',
+        attempts: 1,
+        locked_at: null,
+        last_error: null,
+      });
+      expect(typeof resetEnvelope.sent_at).toBe('string');
+
+      // Verify raw PostgreSQL has NULL for both text_body and html_body (zero leaked reset token in DB!)
+      const rawResetRow = await getRawDbEmail(resetEnvelope.id);
+      expect(rawResetRow).toBeDefined();
+      expect(rawResetRow?.text_body).toBeNull();
+      expect(rawResetRow?.html_body).toBeNull();
+      expect(rawResetRow?.sent_by_user_id).toBeNull();
+
+      // Sanity-check that the delivered email actually contained a working reset link
+      const deliveredReset = server.mailer.sentMessages.find(
+        (m) => m.to === 'unpriv@example.com' && m.subject === 'Reset your password',
+      );
+      expect(deliveredReset?.text).toContain(
+        'https://app.baas.example/reset-password?token=',
+      );
+    });
+  });
+
+  describe('5. Smart Retries vs Permanent Rejections, Stale Lock Crash Recovery & Resend / Webhook Providers', () => {
+    it('handles Resend & Webhook transient retries (503/429 -> 200 with secret redaction), permanent 4xx rejections on attempt 1, 5-attempt exhaustion, and stale lock crash recovery', async () => {
+      const resendTestApiKey = 're_secret_test_key_123';
+
+      interface CapturedHttpCall {
+        path: string;
+        authHeader: string | undefined;
+        body: Record<string, unknown>;
+      }
+
+      const capturedCalls: CapturedHttpCall[] = [];
+      const recipientBehavior = new Map<
+        string,
+        (callNumber: number) => { status: number; body: Record<string, unknown> }
+      >();
+
+      const mockHttpServer = createServer((req: IncomingMessage, res: ServerResponse) => {
+        const chunks: Buffer[] = [];
+        req.on('data', (chunk: Buffer) => {
+          chunks.push(chunk);
+        });
+        req.on('end', () => {
+          const rawBody = Buffer.concat(chunks).toString('utf8');
+          const parsedBody = JSON.parse(rawBody) as Record<string, unknown>;
+          const path = req.url ?? '/';
+          const authHeader =
+            typeof req.headers.authorization === 'string'
+              ? req.headers.authorization
+              : undefined;
+
+          capturedCalls.push({
+            path,
+            authHeader,
+            body: parsedBody,
+          });
+
+          const rawTo = parsedBody.to;
+          const recipient =
+            typeof rawTo === 'string'
+              ? rawTo
+              : Array.isArray(rawTo) && typeof rawTo[0] === 'string'
+                ? rawTo[0]
+                : '';
+
+          const recipientCallCount = capturedCalls.filter((c) => {
+            const cTo = c.body.to;
+            const cRecipient =
+              typeof cTo === 'string'
+                ? cTo
+                : Array.isArray(cTo) && typeof cTo[0] === 'string'
+                  ? cTo[0]
+                  : '';
+            return c.path === path && cRecipient === recipient;
+          }).length;
+
+          const handler = recipientBehavior.get(`${path}:${recipient}`);
+          const outcome = handler
+            ? handler(recipientCallCount)
+            : { status: 200, body: { id: 're_default_ok' } };
+
+          res.writeHead(outcome.status, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(outcome.body));
+        });
+      });
+
+      await new Promise<void>((resolve) => {
+        mockHttpServer.listen(0, '127.0.0.1', () => {
+          resolve();
+        });
+      });
+
+      const mockAddr = mockHttpServer.address();
+      const mockPort = mockAddr && typeof mockAddr === 'object' ? mockAddr.port : 0;
+      const mockBaseUrl = `http://127.0.0.1:${mockPort}`;
+
+      // Pause primary server's 'log' worker BEFORE spinning up Resend/Webhook servers on the shared DB
+      await server.emailService?.stop();
+
+      const resendServer = await createBaasServer({
+        dbClient: server.dbClient,
+        config: {
+          databaseUrl: pg.connectionString,
+          enableSystemTables: true,
+          bootstrapOpenAccess: false,
+          jwtSecret: server.config.jwtSecret,
+          cursorSecret: server.config.cursorSecret,
+          emailTransport: 'resend',
+          emailFrom: 'alerts@baas.example',
+          emailApiKey: resendTestApiKey,
+          logRequests: false,
+        },
+      });
+
+      resendServer.mailer.registry?.register(
+        createResendEmailProvider({
+          apiKey: resendTestApiKey,
+          baseUrl: `${mockBaseUrl}/resend`,
+        }),
+      );
+
+      const webhookServer = await createBaasServer({
+        dbClient: server.dbClient,
+        config: {
+          databaseUrl: pg.connectionString,
+          enableSystemTables: true,
+          bootstrapOpenAccess: false,
+          jwtSecret: server.config.jwtSecret,
+          cursorSecret: server.config.cursorSecret,
+          emailTransport: 'webhook',
+          emailFrom: 'hooks@baas.example',
+          emailWebhookUrl: `${mockBaseUrl}/webhook`,
+          logRequests: false,
+        },
+      });
+
+      await webhookServer.emailService?.stop();
+
+      try {
+        // ---------------------------------------------------------------------------
+        // 5a. Transient failure (503) -> keeps body in DB & redacts API key -> fast-forward -> 200 OK wipes body!
+        // ---------------------------------------------------------------------------
+        recipientBehavior.set('/resend/emails:transient@example.com', (attempt) => {
+          if (attempt === 1) {
+            return {
+              status: 503,
+              body: {
+                message: `Upstream gateway timeout using key ${resendTestApiKey}`,
+              },
+            };
+          }
+          return { status: 200, body: { id: 're_recovered_200' } };
+        });
+
+        const transientSendRes = await request(resendServer.app)
+          .post('/system/email/send')
+          .set('Authorization', `Bearer ${adminAccessToken}`)
+          .send({
+            to: 'transient@example.com',
+            subject: 'Retryable Alert',
+            text: 'TRANSIENT_SECRET_BODY_TEXT',
+            html: '<p>TRANSIENT_SECRET_BODY_HTML</p>',
+          });
+        expect(transientSendRes.status).toBe(202);
+        const transientId =
+          readBody<ApiItemResponse<QueuedEmailSummary>>(transientSendRes).data.id;
+
+        // Wait for attempt #1 to fail with 503 and transition back to 'pending' with backoff
+        const afterFirstFail = await pollUntil(
+          () => getRawDbEmail(transientId),
+          (row) => row !== undefined && row.attempts === 1 && row.status === 'pending',
+        );
+        expect(afterFirstFail).toBeDefined();
+        expect(afterFirstFail?.status).toBe('pending');
+        expect(afterFirstFail?.attempts).toBe(1);
+        expect(afterFirstFail?.locked_at).toBeNull();
+        expect(afterFirstFail?.last_error).toContain('503');
+        expect(afterFirstFail?.last_error).toContain('[REDACTED]');
+        expect(afterFirstFail?.last_error).not.toContain(resendTestApiKey);
+        // Body MUST still be preserved in raw Postgres while waiting for retry!
+        expect(afterFirstFail?.text_body).toBe('TRANSIENT_SECRET_BODY_TEXT');
+        expect(afterFirstFail?.html_body).toBe('<p>TRANSIENT_SECRET_BODY_HTML</p>');
+        expect(new Date(afterFirstFail?.next_run_at ?? 0).getTime()).toBeGreaterThan(
+          Date.now() - 500,
+        );
+
+        // Fast-forward next_run_at = now() in Postgres so we don't sleep 2+ seconds, then wake worker
+        await pg.pool.query(
+          `UPDATE system_emails SET next_run_at = now() - interval '1 second' WHERE id = $1::uuid`,
+          [transientId],
+        );
+        resendServer.emailService?.wake();
+
+        const afterRecovery = await pollUntil(
+          () => getRawDbEmail(transientId),
+          (row) => row?.status === 'sent',
+        );
+        expect(afterRecovery).toMatchObject({
+          status: 'sent',
+          attempts: 2,
+          locked_at: null,
+          last_error: null,
+          text_body: null,
+          html_body: null,
+        });
+        expect(afterRecovery?.sent_at).not.toBeNull();
+
+        // Verify Resend wire format (Authorization header + array `to`)
+        const resendTransientCalls = capturedCalls.filter(
+          (c) =>
+            c.path === '/resend/emails' &&
+            Array.isArray(c.body.to) &&
+            c.body.to[0] === 'transient@example.com',
+        );
+        expect(resendTransientCalls).toHaveLength(2);
+        expect(resendTransientCalls[1]).toEqual({
+          path: '/resend/emails',
+          authHeader: `Bearer ${resendTestApiKey}`,
+          body: {
+            from: 'alerts@baas.example',
+            to: ['transient@example.com'],
+            subject: 'Retryable Alert',
+            text: 'TRANSIENT_SECRET_BODY_TEXT',
+            html: '<p>TRANSIENT_SECRET_BODY_HTML</p>',
+          },
+        });
+
+        // Also verify 429 Too Many Requests is treated as transient and recovers cleanly on retry
+        recipientBehavior.set('/resend/emails:ratelimited@example.com', (attempt) =>
+          attempt === 1
+            ? { status: 429, body: { message: 'Rate limit exceeded' } }
+            : { status: 200, body: { id: 're_429_ok' } },
+        );
+        const rateLimitSendRes = await request(resendServer.app)
+          .post('/system/email/send')
+          .set('Authorization', `Bearer ${adminAccessToken}`)
+          .send({
+            to: 'ratelimited@example.com',
+            subject: 'Rate Limited Notice',
+            text: 'RATE_LIMIT_BODY',
+          });
+        const rateLimitId =
+          readBody<ApiItemResponse<QueuedEmailSummary>>(rateLimitSendRes).data.id;
+
+        await pollUntil(
+          () => getRawDbEmail(rateLimitId),
+          (row) => row !== undefined && row.attempts === 1 && row.status === 'pending',
+        );
+        await pg.pool.query(
+          `UPDATE system_emails SET next_run_at = now() - interval '1 second' WHERE id = $1::uuid`,
+          [rateLimitId],
+        );
+        await resendServer.emailService?.processDueEmailsOnce();
+
+        const after429Recovery = await pollUntil(
+          () => getRawDbEmail(rateLimitId),
+          (row) => row?.status === 'sent',
+        );
+        expect(after429Recovery).toMatchObject({
+          status: 'sent',
+          attempts: 2,
+          last_error: null,
+          text_body: null,
+          html_body: null,
+        });
+
+        // ---------------------------------------------------------------------------
+        // 5b. Permanent rejection (422 & 400) -> fails immediately on attempts = 1 and wipes body!
+        // ---------------------------------------------------------------------------
+        recipientBehavior.set('/resend/emails:rejected422@example.com', () => ({
+          status: 422,
+          body: {
+            message: `Invalid domain for token ${resendTestApiKey}`,
+          },
+        }));
+
+        const perm422Res = await request(resendServer.app)
+          .post('/system/email/send')
+          .set('Authorization', `Bearer ${adminAccessToken}`)
+          .send({
+            to: 'rejected422@example.com',
+            subject: 'Permanent Rejection 422',
+            text: 'PERMANENT_422_SECRET_TEXT',
+            html: '<p>PERMANENT_422_SECRET_HTML</p>',
+          });
+        expect(perm422Res.status).toBe(202);
+        const perm422Id =
+          readBody<ApiItemResponse<QueuedEmailSummary>>(perm422Res).data.id;
+
+        const failed422Row = await pollUntil(
+          () => getRawDbEmail(perm422Id),
+          (row) => row?.status === 'failed',
+        );
+        expect(failed422Row).toMatchObject({
+          status: 'failed',
+          attempts: 1,
+          locked_at: null,
+          sent_at: null,
+          text_body: null,
+          html_body: null,
+        });
+        expect(failed422Row?.last_error).toContain('422');
+        expect(failed422Row?.last_error).toContain('[REDACTED]');
+        expect(failed422Row?.last_error).not.toContain(resendTestApiKey);
+
+        // Even if worker runs another pass, a failed permanent rejection is NEVER retried
+        await resendServer.emailService?.processDueEmailsOnce();
+        const resend422Calls = capturedCalls.filter(
+          (c) =>
+            c.path === '/resend/emails' &&
+            Array.isArray(c.body.to) &&
+            c.body.to[0] === 'rejected422@example.com',
+        );
+        expect(resend422Calls).toHaveLength(1);
+
+        // ---------------------------------------------------------------------------
+        // 5c. Max attempts exhaustion (500 on attempt 5) -> status = 'failed', attempts = 5, wipes body!
+        // ---------------------------------------------------------------------------
+        recipientBehavior.set('/resend/emails:exhausted@example.com', () => ({
+          status: 500,
+          body: { message: 'Persistent upstream outage' },
+        }));
+
+        const seedAttempt4 = await pg.pool.query<{ id: string }>(
+          `INSERT INTO system_emails (
+             status,
+             to_address,
+             subject,
+             text_body,
+             html_body,
+             attempts,
+             next_run_at
+           )
+           VALUES (
+             'pending',
+             'exhausted@example.com',
+             'Final Attempt Test',
+             'EXHAUSTED_SECRET_TEXT',
+             '<p>EXHAUSTED_SECRET_HTML</p>',
+             4,
+             now() - interval '1 second'
+           )
+           RETURNING id`,
+        );
+        const exhaustedId = seedAttempt4.rows[0]?.id ?? '';
+
+        await resendServer.emailService?.processDueEmailsOnce();
+
+        const exhaustedRow = await pollUntil(
+          () => getRawDbEmail(exhaustedId),
+          (row) => row?.status === 'failed',
+        );
+        expect(exhaustedRow).toMatchObject({
+          status: 'failed',
+          attempts: 5,
+          locked_at: null,
+          sent_at: null,
+          text_body: null,
+          html_body: null,
+        });
+        expect(exhaustedRow?.last_error).toContain('500');
+
+        // ---------------------------------------------------------------------------
+        // 5d. Stale lock crash recovery: stuck 'sending' row with locked_at = now() - 5 minutes
+        // ---------------------------------------------------------------------------
+        recipientBehavior.set('/resend/emails:crashed-worker@example.com', () => ({
+          status: 200,
+          body: { id: 're_reclaimed_ok' },
+        }));
+
+        const staleInsert = await pg.pool.query<{ id: string }>(
+          `INSERT INTO system_emails (
+             status,
+             to_address,
+             subject,
+             text_body,
+             html_body,
+             attempts,
+             locked_at,
+             next_run_at
+           )
+           VALUES (
+             'sending',
+             'crashed-worker@example.com',
+             'Stuck In Sending',
+             'CRASHED_SECRET_TEXT',
+             '<p>CRASHED_SECRET_HTML</p>',
+             1,
+             now() - interval '5 minutes',
+             now() - interval '5 minutes'
+           )
+           RETURNING id`,
+        );
+        const staleId = staleInsert.rows[0]?.id ?? '';
+
+        resendServer.emailService?.wake();
+
+        const reclaimedRow = await pollUntil(
+          () => getRawDbEmail(staleId),
+          (row) => row?.status === 'sent',
+        );
+        expect(reclaimedRow).toMatchObject({
+          status: 'sent',
+          attempts: 2,
+          locked_at: null,
+          last_error: null,
+          text_body: null,
+          html_body: null,
+        });
+        expect(reclaimedRow?.sent_at).not.toBeNull();
+
+        // ---------------------------------------------------------------------------
+        // 5e. Webhook transport end-to-end (400 permanent failure vs 200 delivery)
+        // ---------------------------------------------------------------------------
+        await resendServer.emailService?.stop();
+
+        recipientBehavior.set('/webhook:webhook-400@example.com', () => ({
+          status: 400,
+          body: { message: 'Webhook rejected bad recipient' },
+        }));
+        recipientBehavior.set('/webhook:webhook-ok@example.com', () => ({
+          status: 200,
+          body: { delivered: true },
+        }));
+
+        const whFailSeed = await pg.pool.query<{ id: string }>(
+          `INSERT INTO system_emails (status, to_address, subject, text_body, html_body, next_run_at)
+           VALUES ('pending', 'webhook-400@example.com', 'Webhook Reject', 'WH_SECRET_400', '<p>WH_SECRET_400</p>', now() - interval '1 second')
+           RETURNING id`,
+        );
+        const whOkSeed = await pg.pool.query<{ id: string }>(
+          `INSERT INTO system_emails (status, to_address, subject, text_body, html_body, next_run_at)
+           VALUES ('pending', 'webhook-ok@example.com', 'Webhook Deliver', 'WH_SECRET_OK', '<p>WH_SECRET_OK</p>', now() - interval '1 second')
+           RETURNING id`,
+        );
+
+        await webhookServer.emailService?.processDueEmailsOnce();
+
+        const whFailRow = await getRawDbEmail(whFailSeed.rows[0]?.id ?? '');
+        expect(whFailRow).toMatchObject({
+          status: 'failed',
+          attempts: 1,
+          text_body: null,
+          html_body: null,
+        });
+        expect(whFailRow?.last_error).toContain('400');
+
+        const whOkRow = await getRawDbEmail(whOkSeed.rows[0]?.id ?? '');
+        expect(whOkRow).toMatchObject({
+          status: 'sent',
+          attempts: 1,
+          text_body: null,
+          html_body: null,
+        });
+
+        const whOkCall = capturedCalls.find(
+          (c) => c.path === '/webhook' && c.body.to === 'webhook-ok@example.com',
+        );
+        expect(whOkCall?.body).toEqual({
+          from: 'hooks@baas.example',
+          to: 'webhook-ok@example.com',
+          subject: 'Webhook Deliver',
+          text: 'WH_SECRET_OK',
+          html: '<p>WH_SECRET_OK</p>',
+        });
+      } finally {
+        await resendServer.stop();
+        await webhookServer.stop();
+        server.emailService?.start();
+        await new Promise<void>((resolve, reject) => {
+          mockHttpServer.close((err) => {
+            if (err) {
+              reject(err);
+            } else {
+              resolve();
+            }
+          });
+        });
+      }
+    });
+  });
+
+  describe('6. Queue Table Guardrails (/system/emails, /system/batch)', () => {
+    it('blocks direct POST/PATCH/batch writes to system_emails and enforces 409 CONFLICT on DELETE when status="sending" while allowing DELETE on finished rows', async () => {
+      // Seed one 'sent' row, one 'failed' row, and one active 'sending' row (fresh locked_at = now())
+      const seeded = await pg.pool.query<{ id: string; status: string }>(
+        `INSERT INTO system_emails (status, to_address, subject, locked_at)
+         VALUES
+           ('sent', 'done-sent@example.com', 'Finished Sent', NULL),
+           ('failed', 'done-failed@example.com', 'Finished Failed', NULL),
+           ('sending', 'active-sending@example.com', 'In Flight Now', now())
+         RETURNING id, status`,
+      );
+      const sentId = seeded.rows.find((r) => r.status === 'sent')?.id ?? '';
+      const failedId = seeded.rows.find((r) => r.status === 'failed')?.id ?? '';
+      const sendingId = seeded.rows.find((r) => r.status === 'sending')?.id ?? '';
+
+      try {
+        // 6a. Direct POST /system/emails -> 404 for unauthorized user, 400 BAD_REQUEST for admin
+        const unauthPostRes = await request(server.app)
+          .post('/system/emails')
+          .set('Authorization', `Bearer ${unprivilegedAccessToken}`)
+          .send({ to_address: 'x@example.com', subject: 'Direct insert' });
+        expect(unauthPostRes.status).toBe(404);
+        expect(readBody<ApiErrorResponse>(unauthPostRes).error.code).toBe('NOT_FOUND');
+
+        const adminPostRes = await request(server.app)
+          .post('/system/emails')
+          .set('Authorization', `Bearer ${adminAccessToken}`)
+          .send({ to_address: 'x@example.com', subject: 'Direct insert' });
+        expect(adminPostRes.status).toBe(400);
+        expect(readBody<ApiErrorResponse>(adminPostRes).error.code).toBe('BAD_REQUEST');
+
+        // 6b. Direct PATCH /system/emails/:id and PATCH /system/emails?filter=... -> 404 for unauthorized, 400 for admin
+        const unauthPatchIdRes = await request(server.app)
+          .patch(`/system/emails/${sentId}`)
+          .set('Authorization', `Bearer ${unprivilegedAccessToken}`)
+          .send({ status: 'pending' });
+        expect(unauthPatchIdRes.status).toBe(404);
+
+        const adminPatchIdRes = await request(server.app)
+          .patch(`/system/emails/${sentId}`)
+          .set('Authorization', `Bearer ${adminAccessToken}`)
+          .send({ status: 'pending' });
+        expect(adminPatchIdRes.status).toBe(400);
+        expect(readBody<ApiErrorResponse>(adminPatchIdRes).error.code).toBe(
+          'BAD_REQUEST',
+        );
+
+        const filterQuery = encodeURIComponent(
+          JSON.stringify({ id: { _equals: sentId } }),
+        );
+        const unauthPatchFilterRes = await request(server.app)
+          .patch(`/system/emails?filter=${filterQuery}`)
+          .set('Authorization', `Bearer ${unprivilegedAccessToken}`)
+          .send({ status: 'pending' });
+        expect(unauthPatchFilterRes.status).toBe(404);
+
+        const adminPatchFilterRes = await request(server.app)
+          .patch(`/system/emails?filter=${filterQuery}`)
+          .set('Authorization', `Bearer ${adminAccessToken}`)
+          .send({ status: 'pending' });
+        expect(adminPatchFilterRes.status).toBe(400);
+        expect(readBody<ApiErrorResponse>(adminPatchFilterRes).error.code).toBe(
+          'BAD_REQUEST',
+        );
+
+        // 6c. POST /system/batch attempting create or update on system_emails -> 400 BAD_REQUEST (and rolls back earlier ops!)
+        const batchCreateRes = await request(server.app)
+          .post('/system/batch')
+          .set('Authorization', `Bearer ${adminAccessToken}`)
+          .send({
+            operations: [
+              {
+                action: 'create',
+                table: 'notes',
+                data: { title: 'Should Rollback On Email Guardrail' },
+              },
+              {
+                action: 'create',
+                table: 'system_emails',
+                data: { to_address: 'batch@example.com', subject: 'Illegal' },
+              },
+            ],
+          });
+        expect(batchCreateRes.status).toBe(400);
+        expect(readBody<ApiErrorResponse>(batchCreateRes).error.code).toBe('BAD_REQUEST');
+
+        const rolledBackNoteCheck = await pg.pool.query<{ count: string }>(
+          `SELECT count(*)::text AS count FROM notes WHERE title = 'Should Rollback On Email Guardrail'`,
+        );
+        expect(rolledBackNoteCheck.rows[0]?.count).toBe('0');
+
+        const batchUpdateRes = await request(server.app)
+          .post('/system/batch')
+          .set('Authorization', `Bearer ${adminAccessToken}`)
+          .send({
+            operations: [
+              {
+                action: 'update',
+                table: 'system_emails',
+                id: sentId,
+                data: { status: 'pending' },
+              },
+            ],
+          });
+        expect(batchUpdateRes.status).toBe(400);
+        expect(readBody<ApiErrorResponse>(batchUpdateRes).error.code).toBe('BAD_REQUEST');
+
+        // 6d. DELETE /system/emails/:id and DELETE /system/emails?filter=...
+        // Unauthorized caller -> 404 NOT_FOUND
+        const unauthDeleteRes = await request(server.app)
+          .delete(`/system/emails/${sentId}`)
+          .set('Authorization', `Bearer ${unprivilegedAccessToken}`);
+        expect(unauthDeleteRes.status).toBe(404);
+
+        // Deleting a 'sending' row by ID -> 409 CONFLICT
+        const deleteSendingByIdRes = await request(server.app)
+          .delete(`/system/emails/${sendingId}`)
+          .set('Authorization', `Bearer ${adminAccessToken}`);
+        expect(deleteSendingByIdRes.status).toBe(409);
+        expect(readBody<ApiErrorResponse>(deleteSendingByIdRes).error).toMatchObject({
+          code: 'CONFLICT',
+          message: 'Cannot delete an email that is currently sending',
+        });
+
+        // Deleting via filter when matching set includes a 'sending' row -> 409 CONFLICT (all-or-nothing!)
+        const mixedFilter = encodeURIComponent(
+          JSON.stringify({ id: { _in: [sentId, sendingId] } }),
+        );
+        const deleteSendingByFilterRes = await request(server.app)
+          .delete(`/system/emails?filter=${mixedFilter}`)
+          .set('Authorization', `Bearer ${adminAccessToken}`);
+        expect(deleteSendingByFilterRes.status).toBe(409);
+        expect(readBody<ApiErrorResponse>(deleteSendingByFilterRes).error).toMatchObject({
+          code: 'CONFLICT',
+          message: 'Cannot delete an email that is currently sending',
+        });
+
+        // Verify sentId was NOT deleted when the mixed filter failed with 409
+        expect(await getRawDbEmail(sentId)).toBeDefined();
+        expect(await getRawDbEmail(sendingId)).toBeDefined();
+
+        // Deleting a 'sent' row by ID -> 200 OK
+        const deleteSentRes = await request(server.app)
+          .delete(`/system/emails/${sentId}`)
+          .set('Authorization', `Bearer ${adminAccessToken}`);
+        expect(deleteSentRes.status).toBe(200);
+        const deletedRecord = readBody<ApiItemResponse>(deleteSentRes).data;
+        expect(deletedRecord.id).toBe(sentId);
+        expect('text_body' in deletedRecord).toBe(false);
+        expect('html_body' in deletedRecord).toBe(false);
+        expect(await getRawDbEmail(sentId)).toBeUndefined();
+
+        // Deleting a 'failed' row by filter -> 200 OK
+        const failedFilter = encodeURIComponent(
+          JSON.stringify({ id: { _equals: failedId } }),
+        );
+        const deleteFailedRes = await request(server.app)
+          .delete(`/system/emails?filter=${failedFilter}`)
+          .set('Authorization', `Bearer ${adminAccessToken}`);
+        expect(deleteFailedRes.status).toBe(200);
+        expect(await getRawDbEmail(failedId)).toBeUndefined();
+      } finally {
+        await pg.pool.query(`DELETE FROM system_emails WHERE id = ANY($1::uuid[])`, [
+          [sentId, failedId, sendingId].filter((id) => id.length > 0),
+        ]);
+      }
+    });
+  });
+
+  describe('7. MCP send_email Tool & Concealment (/system/mcp)', () => {
+    it('conceals send_email from unauthorized AI bots, exposes ONLY send_email (without create_record/update_record) to email-only AI bots, sets sent_by_user_id = aiBot.id, and blocks direct table writes', async () => {
+      // 7a. Create AI bot WITHOUT create permission on system_emails
+      const noEmailBotRes = await request(server.app)
+        .post('/system/users')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          kind: 'ai',
+          is_admin: false,
+          status: 'active',
+        });
+      expect(noEmailBotRes.status).toBe(201);
+      const noEmailBotId =
+        readBody<ApiItemResponse<{ id: string }>>(noEmailBotRes).data.id;
+
+      const noEmailTokenRes = await request(server.app)
+        .post('/system/api-tokens')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({ user_id: noEmailBotId, name: 'no-email-bot-token' });
+      expect(noEmailTokenRes.status).toBe(201);
+      const noEmailBotToken =
+        readBody<ApiItemResponse<MintedTokenPayload>>(noEmailTokenRes).data.token;
+
+      // tools/list for AI bot WITHOUT create on system_emails omits send_email
+      const noEmailListRes = await request(server.app)
+        .post('/system/mcp')
+        .set('Authorization', `Bearer ${noEmailBotToken}`)
+        .send({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+      expect(noEmailListRes.status).toBe(200);
+      const noEmailToolNames = readBody<JsonRpcSuccessEnvelope<McpToolListingResult>>(
+        noEmailListRes,
+      ).result.tools.map((t) => t.name);
+      expect(noEmailToolNames).not.toContain('send_email');
+
+      // Calling send_email as AI bot WITHOUT create on system_emails -> isError: true, NOT_FOUND (even with empty args {})
+      const noEmailCallRes = await request(server.app)
+        .post('/system/mcp')
+        .set('Authorization', `Bearer ${noEmailBotToken}`)
+        .send({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: {
+            name: 'send_email',
+            arguments: {},
+          },
+        });
+      expect(noEmailCallRes.status).toBe(200);
+      const noEmailCallParsed = parseToolText<ApiErrorResponse>(
+        readBody<JsonRpcEnvelope<McpToolCallEnvelopeResult>>(noEmailCallRes),
+      );
+      expect(noEmailCallParsed.isError).toBe(true);
+      expect(noEmailCallParsed.data.error.code).toBe('NOT_FOUND');
+
+      // 7b. Create AI bot WITH ONLY create on system_emails (scoped to @example.com)
+      const emailBotRes = await request(server.app)
+        .post('/system/users')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          kind: 'ai',
+          is_admin: false,
+          status: 'active',
+        });
+      expect(emailBotRes.status).toBe(201);
+      const emailBotId = readBody<ApiItemResponse<{ id: string }>>(emailBotRes).data.id;
+
+      const emailBotPolicyRes = await request(server.app)
+        .post('/system/policies')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          name: 'ai-send-email-only',
+          rules: [
+            {
+              table: 'system_emails',
+              action: 'create',
+              fields: '*',
+              checkFilter: {
+                to_address: { _endsWith: '@example.com' },
+              },
+            },
+          ],
+        });
+      expect(emailBotPolicyRes.status).toBe(201);
+      const emailBotPolicyId =
+        readBody<ApiItemResponse<{ id: string }>>(emailBotPolicyRes).data.id;
+
+      const attachBotPolicyRes = await request(server.app)
+        .post('/system/user_policies')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({ user_id: emailBotId, policy_id: emailBotPolicyId });
+      expect(attachBotPolicyRes.status).toBe(201);
+
+      const emailBotTokenRes = await request(server.app)
+        .post('/system/api-tokens')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({ user_id: emailBotId, name: 'email-bot-token' });
+      expect(emailBotTokenRes.status).toBe(201);
+      const emailBotToken =
+        readBody<ApiItemResponse<MintedTokenPayload>>(emailBotTokenRes).data.token;
+
+      // tools/list includes send_email, and does NOT include create_record or update_record!
+      const emailBotListRes = await request(server.app)
+        .post('/system/mcp')
+        .set('Authorization', `Bearer ${emailBotToken}`)
+        .send({ jsonrpc: '2.0', id: 3, method: 'tools/list' });
+      expect(emailBotListRes.status).toBe(200);
+      const emailBotTools =
+        readBody<JsonRpcSuccessEnvelope<McpToolListingResult>>(emailBotListRes).result
+          .tools;
+      const emailBotToolNames = emailBotTools.map((t) => t.name);
+      expect(emailBotToolNames).toContain('send_email');
+      expect(emailBotToolNames).not.toContain('create_record');
+      expect(emailBotToolNames).not.toContain('update_record');
+      expect(emailBotToolNames).not.toContain('delete_record');
+      expect(emailBotToolNames).not.toContain('query_records');
+      expect(emailBotToolNames).not.toContain('get_record');
+
+      const sendEmailToolDef = emailBotTools.find((t) => t.name === 'send_email');
+      expect(sendEmailToolDef?.inputSchema).toMatchObject({
+        type: 'object',
+        required: ['to', 'subject'],
+      });
+
+      // Calling send_email queues and delivers the email with sent_by_user_id = emailBotId
+      const sendToolRes = await request(server.app)
+        .post('/system/mcp')
+        .set('Authorization', `Bearer ${emailBotToken}`)
+        .send({
+          jsonrpc: '2.0',
+          id: 4,
+          method: 'tools/call',
+          params: {
+            name: 'send_email',
+            arguments: {
+              to: 'customer@example.com',
+              subject: 'Hello from AI',
+              text: 'Hi there! AI_MCP_SECRET_TOKEN',
+            },
+          },
+        });
+      expect(sendToolRes.status).toBe(200);
+      const sendToolParsed = parseToolText<ApiItemResponse<QueuedEmailSummary>>(
+        readBody<JsonRpcEnvelope<McpToolCallEnvelopeResult>>(sendToolRes),
+      );
+      expect(sendToolParsed.isError).toBe(false);
+      expect(sendToolParsed.data.data).toMatchObject({
+        status: 'pending',
+        to_address: 'customer@example.com',
+        subject: 'Hello from AI',
+      });
+
+      const aiEmailId = sendToolParsed.data.data.id;
+      const deliveredAiRow = await pollUntil(
+        () => getRawDbEmail(aiEmailId),
+        (row) => row?.status === 'sent',
+      );
+      expect(deliveredAiRow).toMatchObject({
+        status: 'sent',
+        sent_by_user_id: emailBotId,
+        to_address: 'customer@example.com',
+        subject: 'Hello from AI',
+        text_body: null,
+        html_body: null,
+      });
+
+      // Policy checkFilter also applies on MCP send_email -> FORBIDDEN + rollback
+      const blockedToolRes = await request(server.app)
+        .post('/system/mcp')
+        .set('Authorization', `Bearer ${emailBotToken}`)
+        .send({
+          jsonrpc: '2.0',
+          id: 5,
+          method: 'tools/call',
+          params: {
+            name: 'send_email',
+            arguments: {
+              to: 'attacker@evil.org',
+              subject: 'Blocked',
+              text: 'Blocked body',
+            },
+          },
+        });
+      expect(blockedToolRes.status).toBe(200);
+      const blockedParsed = parseToolText<ApiErrorResponse>(
+        readBody<JsonRpcEnvelope<McpToolCallEnvelopeResult>>(blockedToolRes),
+      );
+      expect(blockedParsed.isError).toBe(true);
+      expect(blockedParsed.data.error.code).toBe('FORBIDDEN');
+
+      // Calling create_record, update_record, or run_batch (create) on system_emails fails for both restricted AI and admin AI
+      const adminAiRes = await request(server.app)
+        .post('/system/users')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          kind: 'ai',
+          is_admin: true,
+          status: 'active',
+        });
+      expect(adminAiRes.status).toBe(201);
+      const adminAiId = readBody<ApiItemResponse<{ id: string }>>(adminAiRes).data.id;
+
+      const adminAiTokenRes = await request(server.app)
+        .post('/system/api-tokens')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({ user_id: adminAiId, name: 'admin-ai-token' });
+      expect(adminAiTokenRes.status).toBe(201);
+      const adminAiToken =
+        readBody<ApiItemResponse<MintedTokenPayload>>(adminAiTokenRes).data.token;
+
+      for (const { token, expectedUpdateCode } of [
+        { token: emailBotToken, expectedUpdateCode: 'NOT_FOUND' },
+        { token: adminAiToken, expectedUpdateCode: 'BAD_REQUEST' },
+      ]) {
+        const directCreateMcp = await request(server.app)
+          .post('/system/mcp')
+          .set('Authorization', `Bearer ${token}`)
+          .send({
+            jsonrpc: '2.0',
+            id: 10,
+            method: 'tools/call',
+            params: {
+              name: 'create_record',
+              arguments: {
+                table: 'system_emails',
+                data: { to_address: 'direct@example.com', subject: 'Nope' },
+              },
+            },
+          });
+        const createParsed = parseToolText<ApiErrorResponse>(
+          readBody<JsonRpcEnvelope<McpToolCallEnvelopeResult>>(directCreateMcp),
+        );
+        expect(createParsed.isError).toBe(true);
+        expect(createParsed.data.error.code).toBe('BAD_REQUEST');
+
+        const directUpdateMcp = await request(server.app)
+          .post('/system/mcp')
+          .set('Authorization', `Bearer ${token}`)
+          .send({
+            jsonrpc: '2.0',
+            id: 11,
+            method: 'tools/call',
+            params: {
+              name: 'update_record',
+              arguments: {
+                table: 'system_emails',
+                id: aiEmailId,
+                data: { status: 'pending' },
+              },
+            },
+          });
+        const updateParsed = parseToolText<ApiErrorResponse>(
+          readBody<JsonRpcEnvelope<McpToolCallEnvelopeResult>>(directUpdateMcp),
+        );
+        expect(updateParsed.isError).toBe(true);
+        expect(updateParsed.data.error.code).toBe(expectedUpdateCode);
+
+        const batchCreateMcp = await request(server.app)
+          .post('/system/mcp')
+          .set('Authorization', `Bearer ${token}`)
+          .send({
+            jsonrpc: '2.0',
+            id: 12,
+            method: 'tools/call',
+            params: {
+              name: 'run_batch',
+              arguments: {
+                operations: [
+                  {
+                    action: 'create',
+                    table: 'system_emails',
+                    data: { to_address: 'batch@example.com', subject: 'Nope' },
+                  },
+                ],
+              },
+            },
+          });
+        const batchParsed = parseToolText<ApiErrorResponse>(
+          readBody<JsonRpcEnvelope<McpToolCallEnvelopeResult>>(batchCreateMcp),
+        );
+        expect(batchParsed.isError).toBe(true);
+        expect(batchParsed.data.error.code).toBe('BAD_REQUEST');
+      }
+
+      // Unprivileged AI bot (without create on system_emails) gets NOT_FOUND on create_record / run_batch
+      const noPermBatchMcp = await request(server.app)
+        .post('/system/mcp')
+        .set('Authorization', `Bearer ${noEmailBotToken}`)
+        .send({
+          jsonrpc: '2.0',
+          id: 13,
+          method: 'tools/call',
+          params: {
+            name: 'run_batch',
+            arguments: {
+              operations: [
+                {
+                  action: 'create',
+                  table: 'system_emails',
+                  data: { to_address: 'batch@example.com', subject: 'Nope' },
+                },
+              ],
+            },
+          },
+        });
+      const noPermBatchParsed = parseToolText<ApiErrorResponse>(
+        readBody<JsonRpcEnvelope<McpToolCallEnvelopeResult>>(noPermBatchMcp),
+      );
+      expect(noPermBatchParsed.isError).toBe(true);
+      expect(noPermBatchParsed.data.error.code).toBe('NOT_FOUND');
+
+      // Admin AI bot calling list_tables & query_records on system_emails never sees text_body or html_body
+      const listTablesRes = await request(server.app)
+        .post('/system/mcp')
+        .set('Authorization', `Bearer ${adminAiToken}`)
+        .send({
+          jsonrpc: '2.0',
+          id: 14,
+          method: 'tools/call',
+          params: {
+            name: 'list_tables',
+            arguments: { includeSystemTables: true },
+          },
+        });
+      const listTablesParsed = parseToolText<{
+        tables: Array<{
+          name: string;
+          readableColumns: Array<{ name: string }>;
+          writableColumns: string[];
+        }>;
+      }>(readBody<JsonRpcEnvelope<McpToolCallEnvelopeResult>>(listTablesRes));
+      expect(listTablesParsed.isError).toBe(false);
+      const mcpEmailsTable = listTablesParsed.data.tables.find(
+        (t) => t.name === 'system_emails',
+      );
+      expect(mcpEmailsTable).toBeDefined();
+      const mcpColNames = mcpEmailsTable?.readableColumns.map((c) => c.name) ?? [];
+      expect(mcpColNames).not.toContain('text_body');
+      expect(mcpColNames).not.toContain('html_body');
+      expect(mcpEmailsTable?.writableColumns).toEqual([]);
+
+      const queryMcpRes = await request(server.app)
+        .post('/system/mcp')
+        .set('Authorization', `Bearer ${adminAiToken}`)
+        .send({
+          jsonrpc: '2.0',
+          id: 15,
+          method: 'tools/call',
+          params: {
+            name: 'query_records',
+            arguments: {
+              table: 'system_emails',
+              filter: { id: { _equals: aiEmailId } },
+            },
+          },
+        });
+      const queryMcpParsed = parseToolText<ApiListResponse>(
+        readBody<JsonRpcEnvelope<McpToolCallEnvelopeResult>>(queryMcpRes),
+      );
+      expect(queryMcpParsed.isError).toBe(false);
+      expect(queryMcpParsed.data.data).toHaveLength(1);
+      expect('text_body' in (queryMcpParsed.data.data[0] ?? {})).toBe(false);
+      expect('html_body' in (queryMcpParsed.data.data[0] ?? {})).toBe(false);
+    });
+  });
+
+  describe('8. Security & Concurrency Audit Edge Cases (Auth, Field Policies, Nested O2M, Triggers & 50-Email Burst)', () => {
+    it('rejects expired tokens and suspended users with 401 UNAUTHORIZED on POST /system/email/send', async () => {
+      // Create active user with create policy on system_emails, mint short-TTL token, then suspend user
+      const tempUserRes = await request(server.app)
+        .post('/system/users')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          email: 'suspended-sender@example.com',
+          password: 'SuspendedPassword123!',
+          kind: 'human',
+          is_admin: false,
+          status: 'active',
+        });
+      expect(tempUserRes.status).toBe(201);
+      const tempUserId = readBody<ApiItemResponse<{ id: string }>>(tempUserRes).data.id;
+
+      const loginRes = await request(server.app).post('/system/login').send({
+        email: 'suspended-sender@example.com',
+        password: 'SuspendedPassword123!',
+      });
+      expect(loginRes.status).toBe(200);
+      const activeJwt =
+        readBody<ApiItemResponse<LoginPayload>>(loginRes).data.access_token;
+
+      // Seed an already-expired API token in Postgres
+      const expiredRawToken = 'baas_expired_email_audit_token_1234567890abcdef';
+      const { createHash } = await import('node:crypto');
+      const expiredHash = createHash('sha256')
+        .update(expiredRawToken, 'utf8')
+        .digest('hex');
+      await pg.pool.query(
+        `INSERT INTO system_api_tokens (user_id, name, token_prefix, token_hash, expires_at)
+         VALUES ($1::uuid, 'expired-audit-token', 'baas_expired', $2, now() - interval '5 minutes')`,
+        [tempUserId, expiredHash],
+      );
+
+      const expiredCall = await request(server.app)
+        .post('/system/email/send')
+        .set('Authorization', `Bearer ${expiredRawToken}`)
+        .send({
+          to: 'alex@allowed.example',
+          subject: 'Expired Token Attempt',
+          text: 'Should be 401',
+        });
+      expect(expiredCall.status).toBe(401);
+      expect(readBody<ApiErrorResponse>(expiredCall).error.code).toBe('UNAUTHORIZED');
+
+      // Suspend the user -> their previously minted valid JWT immediately gets 401 UNAUTHORIZED
+      const suspendRes = await request(server.app)
+        .patch(`/system/users/${tempUserId}`)
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({ status: 'suspended' });
+      expect(suspendRes.status).toBe(200);
+
+      const suspendedCall = await request(server.app)
+        .post('/system/email/send')
+        .set('Authorization', `Bearer ${activeJwt}`)
+        .send({
+          to: 'alex@allowed.example',
+          subject: 'Suspended User Attempt',
+          text: 'Should be 401',
+        });
+      expect(suspendedCall.status).toBe(401);
+      expect(readBody<ApiErrorResponse>(suspendedCall).error.code).toBe('UNAUTHORIZED');
+    });
+
+    it('enforces field-scoped create policies (plain-text only vs partial fields) on POST /system/email/send', async () => {
+      const textOnlyUserRes = await request(server.app)
+        .post('/system/users')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          email: 'text-only-sender@example.com',
+          password: 'TextOnlyPassword123!',
+          kind: 'human',
+          is_admin: false,
+          status: 'active',
+        });
+      expect(textOnlyUserRes.status).toBe(201);
+      const textOnlyUserId =
+        readBody<ApiItemResponse<{ id: string }>>(textOnlyUserRes).data.id;
+
+      const textOnlyPolRes = await request(server.app)
+        .post('/system/policies')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({
+          name: 'plain-text-email-only-policy',
+          rules: [
+            {
+              table: 'system_emails',
+              action: 'create',
+              fields: ['to_address', 'subject', 'text_body'],
+            },
+          ],
+        });
+      expect(textOnlyPolRes.status).toBe(201);
+      const textOnlyPolId =
+        readBody<ApiItemResponse<{ id: string }>>(textOnlyPolRes).data.id;
+
+      await request(server.app)
+        .post('/system/user_policies')
+        .set('Authorization', `Bearer ${adminAccessToken}`)
+        .send({ user_id: textOnlyUserId, policy_id: textOnlyPolId });
+
+      const loginRes = await request(server.app).post('/system/login').send({
+        email: 'text-only-sender@example.com',
+        password: 'TextOnlyPassword123!',
+      });
+      const textOnlyToken =
+        readBody<ApiItemResponse<LoginPayload>>(loginRes).data.access_token;
+
+      // HTML payload rejected with 422 VALIDATION_ERROR because html_body is not in fields
+      const htmlAttempt = await request(server.app)
+        .post('/system/email/send')
+        .set('Authorization', `Bearer ${textOnlyToken}`)
+        .send({
+          to: 'reader@example.com',
+          subject: 'Sneaky HTML',
+          html: '<b>Disallowed HTML</b>',
+        });
+      expect(htmlAttempt.status).toBe(422);
+      expect(readBody<ApiErrorResponse>(htmlAttempt).error).toMatchObject({
+        code: 'VALIDATION_ERROR',
+        details: { table: 'system_emails', field: 'html_body' },
+      });
+
+      // Plain-text payload succeeds with 202 Accepted
+      const textAttempt = await request(server.app)
+        .post('/system/email/send')
+        .set('Authorization', `Bearer ${textOnlyToken}`)
+        .send({
+          to: 'reader@example.com',
+          subject: 'Allowed Plain Text',
+          text: 'Plain text body only',
+        });
+      expect(textAttempt.status).toBe(202);
+      const queuedId = readBody<ApiItemResponse<QueuedEmailSummary>>(textAttempt).data.id;
+      await pollUntil(
+        () => getRawDbEmail(queuedId),
+        (row) => row?.status === 'sent',
+      );
+    });
+
+    it('enforces guardrails on nested O2M writes via system_users.system_emails and never leaks bodies in data triggers', async () => {
+      // Seed one 'sent' row and one 'sending' row owned by senderUserId, plus a 'pending' row with secret bodies
+      const seeded = await pg.pool.query<{ id: string; status: string }>(
+        `INSERT INTO system_emails (status, to_address, subject, text_body, html_body, sent_by_user_id, locked_at, next_run_at)
+         VALUES
+           ('sent', 'o2m-sent@example.com', 'O2M Sent', NULL, NULL, $1::uuid, NULL, now()),
+           ('sending', 'o2m-sending@example.com', 'O2M Sending', 'IN_FLIGHT_SECRET', '<p>IN_FLIGHT_SECRET</p>', $1::uuid, now(), now()),
+           ('pending', 'trg-pending@example.com', 'Trigger Delete Test', 'TRIGGER_SECRET_TEXT_777', '<p>TRIGGER_SECRET_HTML_777</p>', $1::uuid, NULL, now() + interval '1 hour')
+         RETURNING id, status`,
+        [senderUserId],
+      );
+      const o2mSentId = seeded.rows.find((r) => r.status === 'sent')?.id ?? '';
+      const o2mSendingId = seeded.rows.find((r) => r.status === 'sending')?.id ?? '';
+      const trgPendingId = seeded.rows.find((r) => r.status === 'pending')?.id ?? '';
+
+      let leakTriggerId = '';
+      let envelopeTriggerId = '';
+
+      try {
+        // 1. Nested O2M create on PATCH /system/users/:id -> 400 BAD_REQUEST and rolls back!
+        const o2mCreateRes = await request(server.app)
+          .patch(`/system/users/${senderUserId}`)
+          .set('Authorization', `Bearer ${adminAccessToken}`)
+          .send({
+            system_emails: {
+              create: [{ to_address: 'illegal@example.com', subject: 'Nested Create' }],
+            },
+          });
+        expect(o2mCreateRes.status).toBe(400);
+        expect(readBody<ApiErrorResponse>(o2mCreateRes).error.code).toBe('BAD_REQUEST');
+
+        // 2. Nested O2M update on PATCH /system/users/:id -> 400 BAD_REQUEST!
+        const o2mUpdateRes = await request(server.app)
+          .patch(`/system/users/${senderUserId}`)
+          .set('Authorization', `Bearer ${adminAccessToken}`)
+          .send({
+            system_emails: {
+              update: [{ id: o2mSentId, subject: 'Mutated Subject' }],
+            },
+          });
+        expect(o2mUpdateRes.status).toBe(400);
+        expect(readBody<ApiErrorResponse>(o2mUpdateRes).error.code).toBe('BAD_REQUEST');
+
+        // 3. Nested O2M delete on 'sending' row -> 409 CONFLICT!
+        const o2mDeleteSendingRes = await request(server.app)
+          .patch(`/system/users/${senderUserId}`)
+          .set('Authorization', `Bearer ${adminAccessToken}`)
+          .send({
+            system_emails: {
+              delete: [o2mSendingId],
+            },
+          });
+        expect(o2mDeleteSendingRes.status).toBe(409);
+        expect(readBody<ApiErrorResponse>(o2mDeleteSendingRes).error.code).toBe(
+          'CONFLICT',
+        );
+
+        // 4. Nested O2M delete on 'sent' row -> 200 OK!
+        const o2mDeleteSentRes = await request(server.app)
+          .patch(`/system/users/${senderUserId}`)
+          .set('Authorization', `Bearer ${adminAccessToken}`)
+          .send({
+            system_emails: {
+              delete: [o2mSentId],
+            },
+          });
+        expect(o2mDeleteSentRes.status).toBe(200);
+        expect(await getRawDbEmail(o2mSentId)).toBeUndefined();
+
+        // 5. Data triggers on system_emails delete:
+        //    - A trigger filtering on concealed text_body NEVER matches (even with _not/_isNull)
+        //    - An unfiltered trigger receives envelope metadata ONLY, never text_body or html_body!
+        await server.triggerService?.stop();
+
+        const leakTrgInsert = await pg.pool.query<{ id: string }>(
+          `INSERT INTO system_triggers (name, enabled, kind, table_name, actions, filter, run_as, target_url, signing_secret)
+           VALUES ('probe-email-body', true, 'data', 'system_emails', ARRAY['delete'], $1::jsonb, 'actor', 'http://127.0.0.1:9/noop', 'secret_signing_key_123456')
+           RETURNING id`,
+          [JSON.stringify({ _not: { text_body: { _isNull: true } } })],
+        );
+        leakTriggerId = leakTrgInsert.rows[0]?.id ?? '';
+
+        const envTrgInsert = await pg.pool.query<{ id: string }>(
+          `INSERT INTO system_triggers (name, enabled, kind, table_name, actions, run_as, target_url, signing_secret)
+           VALUES ('audit-email-delete', true, 'data', 'system_emails', ARRAY['delete'], 'none', 'http://127.0.0.1:9/noop', 'secret_signing_key_123456')
+           RETURNING id`,
+        );
+        envelopeTriggerId = envTrgInsert.rows[0]?.id ?? '';
+
+        await server.refreshSchema();
+
+        const deletePendingRes = await request(server.app)
+          .delete(`/system/emails/${trgPendingId}`)
+          .set('Authorization', `Bearer ${adminAccessToken}`);
+        expect(deletePendingRes.status).toBe(200);
+        expect(JSON.stringify(deletePendingRes.body)).not.toContain('TRIGGER_SECRET_');
+
+        const leakJobsRes = await pg.pool.query<{ count: string }>(
+          `SELECT count(*)::text AS count FROM system_jobs WHERE trigger_id = $1::uuid`,
+          [leakTriggerId],
+        );
+        expect(leakJobsRes.rows[0]?.count).toBe('0');
+
+        const envJobsRes = await pg.pool.query<{ payload: Record<string, unknown> }>(
+          `SELECT payload FROM system_jobs WHERE trigger_id = $1::uuid`,
+          [envelopeTriggerId],
+        );
+        expect(envJobsRes.rows).toHaveLength(1);
+        const rawJobPayloadJson = JSON.stringify(envJobsRes.rows[0]?.payload ?? {});
+        expect(rawJobPayloadJson).toContain('trg-pending@example.com');
+        expect(rawJobPayloadJson).not.toContain('TRIGGER_SECRET_');
+        expect(rawJobPayloadJson).not.toContain('text_body');
+        expect(rawJobPayloadJson).not.toContain('html_body');
+      } finally {
+        if (leakTriggerId || envelopeTriggerId) {
+          await pg.pool.query(`DELETE FROM system_triggers WHERE id = ANY($1::uuid[])`, [
+            [leakTriggerId, envelopeTriggerId].filter((id) => id.length > 0),
+          ]);
+        }
+        await pg.pool.query(`DELETE FROM system_emails WHERE id = ANY($1::uuid[])`, [
+          [o2mSentId, o2mSendingId, trgPendingId].filter((id) => id.length > 0),
+        ]);
+        if (server.config.triggersWorkerEnabled) {
+          server.triggerService?.start();
+        }
+      }
+    });
+
+    it('drains 50 concurrent POST /system/email/send requests rapidly via coalesced wake() without losing messages', async () => {
+      const burstResponses = await Promise.all(
+        Array.from({ length: 50 }, (_, idx) =>
+          request(server.app)
+            .post('/system/email/send')
+            .set('Authorization', `Bearer ${adminAccessToken}`)
+            .send({
+              to: `concurrent-${idx}@example.com`,
+              subject: `Concurrent Burst #${idx}`,
+              text: `Burst body #${idx}`,
+            }),
+        ),
+      );
+
+      const burstIds = burstResponses.map((res) => {
+        expect(res.status).toBe(202);
+        return readBody<ApiItemResponse<QueuedEmailSummary>>(res).data.id;
+      });
+      expect(new Set(burstIds).size).toBe(50);
+
+      await pollUntil(
+        async () => {
+          const res = await pg.pool.query<{ sent_count: string }>(
+            `SELECT count(*)::text AS sent_count
+             FROM system_emails
+             WHERE id = ANY($1::uuid[])
+               AND status = 'sent'
+               AND text_body IS NULL
+               AND html_body IS NULL`,
+            [burstIds],
+          );
+          return Number(res.rows[0]?.sent_count ?? '0');
+        },
+        (count) => count === 50,
+      );
+    });
+  });
+});

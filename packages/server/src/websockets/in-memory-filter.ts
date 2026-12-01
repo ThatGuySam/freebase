@@ -4,7 +4,11 @@ import {
   type FieldComparisonNode,
   type FilterNode,
 } from '@baas/filters';
-import type { AccessDecision, NormalizedPolicyRule } from '../access/access-gate.js';
+import {
+  isWriteOnlyColumn,
+  type AccessDecision,
+  type NormalizedPolicyRule,
+} from '../access/access-gate.js';
 import type { RequestActor } from '../auth/request-actor.js';
 import type { ColumnSchema, TableSchema } from '../schema/schema-types.js';
 
@@ -293,7 +297,7 @@ function evaluateComparisonNode(
   now: Date,
 ): boolean {
   const col = table.columns.get(node.field);
-  if (!col) {
+  if (!col || isWriteOnlyColumn(table.name, col.name)) {
     return false;
   }
 

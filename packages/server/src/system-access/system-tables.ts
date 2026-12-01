@@ -20,6 +20,7 @@ export const SYSTEM_TABLE_NAMES = [
   'system_tables',
   'system_triggers',
   'system_jobs',
+  'system_emails',
 ] as const;
 
 export type SystemTableName = (typeof SYSTEM_TABLE_NAMES)[number];
@@ -28,6 +29,7 @@ const NON_SYNCED_SYSTEM_TABLE_NAMES: ReadonlySet<string> = new Set([
   'system_settings',
   'system_tables',
   'system_jobs',
+  'system_emails',
 ]);
 
 export function isSystemTablesSyncedTableName(tableName: string): boolean {
@@ -104,6 +106,20 @@ export interface SystemTableRow {
   id: string;
   name: string;
   websockets_enabled: boolean;
+}
+
+export interface SystemEmailRow {
+  id: string;
+  status: 'pending' | 'sending' | 'sent' | 'failed';
+  to_address: string;
+  subject: string;
+  sent_by_user_id: string | null;
+  attempts: number;
+  next_run_at: string;
+  locked_at: string | null;
+  last_error: string | null;
+  sent_at: string | null;
+  created_at: string;
 }
 
 export interface WebsocketsSystemState {
@@ -410,6 +426,34 @@ export async function bootstrapSystemTables(
     await sql`
       CREATE INDEX IF NOT EXISTS ${sql.id('idx_system_jobs_poll')}
       ON ${sql.id(schema, 'system_jobs')} (status, next_run_at)
+    `.execute(trx);
+
+    await sql`
+      CREATE TABLE IF NOT EXISTS ${sql.id(schema, 'system_emails')} (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'sending', 'sent', 'failed')),
+        to_address text NOT NULL,
+        subject text NOT NULL,
+        text_body text,
+        html_body text,
+        sent_by_user_id uuid REFERENCES ${sql.id(schema, 'system_users')}(id) ON DELETE SET NULL,
+        attempts integer NOT NULL DEFAULT 0,
+        next_run_at timestamptz NOT NULL DEFAULT now(),
+        locked_at timestamptz,
+        last_error text,
+        sent_at timestamptz,
+        created_at timestamptz NOT NULL DEFAULT now()
+      )
+    `.execute(trx);
+
+    await sql`
+      CREATE INDEX IF NOT EXISTS ${sql.id('idx_system_emails_sent_by_user_id')}
+      ON ${sql.id(schema, 'system_emails')} (sent_by_user_id)
+    `.execute(trx);
+
+    await sql`
+      CREATE INDEX IF NOT EXISTS ${sql.id('idx_system_emails_poll')}
+      ON ${sql.id(schema, 'system_emails')} (status, next_run_at)
     `.execute(trx);
   });
 

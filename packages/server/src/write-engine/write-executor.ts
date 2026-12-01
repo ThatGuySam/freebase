@@ -317,6 +317,17 @@ async function executeWriteStepCore(
     );
   }
 
+  if (
+    tableSchema.name === 'system_emails' &&
+    (op.action === 'create' || op.action === 'update')
+  ) {
+    throw new AppError(
+      'BAD_REQUEST',
+      'Use POST /system/email/send to send emails; system_emails rows cannot be created or updated directly',
+      { table: 'system_emails' },
+    );
+  }
+
   const tableIdent = sql.id(tableSchema.schemaName, tableSchema.name);
 
   if (op.action === 'delete') {
@@ -1470,6 +1481,14 @@ export async function executeFilterUpdateInTransaction(
     );
   }
 
+  if (tableSchema.name === 'system_emails') {
+    throw new AppError(
+      'BAD_REQUEST',
+      'Use POST /system/email/send to send emails; system_emails rows cannot be created or updated directly',
+      { table: 'system_emails' },
+    );
+  }
+
   if (
     params.filter === undefined ||
     params.filter === null ||
@@ -1886,6 +1905,20 @@ async function executeWhereDeleteInTransaction(
 
     if (lockedJobs.rows.some((row) => row.status === 'running')) {
       throw new AppError('CONFLICT', 'Cannot delete a running job');
+    }
+  }
+
+  if (tableSchema.name === 'system_emails') {
+    const lockedEmails = await sql<{ status: unknown }>`
+      SELECT ${sql.id('t', 'status')} AS ${sql.id('status')}
+      FROM ${tableIdent} AS ${sql.id('t')}
+      WHERE ${sql.join(wherePredicates, sql` AND `)}
+      ORDER BY ${sql.id('t', 'id')} ASC
+      FOR UPDATE
+    `.execute(trx);
+
+    if (lockedEmails.rows.some((row) => row.status === 'sending')) {
+      throw new AppError('CONFLICT', 'Cannot delete an email that is currently sending');
     }
   }
 

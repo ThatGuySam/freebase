@@ -82,6 +82,7 @@ interface CallerCapabilitiesSnapshot {
   canManageSchema: boolean;
   canInvokeAutomations: boolean;
   canRetryJob: boolean;
+  canSendEmail: boolean;
 }
 
 interface RawTableAccessInfo {
@@ -155,6 +156,7 @@ export function createMcpServer(deps: McpServerDependencies): McpServer {
       let canUpdateAny = false;
       let canDeleteAny = false;
       let canRetryJob = false;
+      let canSendEmail = false;
 
       for (const table of candidateTables) {
         const readDecision = await deps.accessGate.authorizeTableAction(
@@ -170,9 +172,11 @@ export function createMcpServer(deps: McpServerDependencies): McpServer {
           table.name === 'system_api_tokens' ||
           table.name === 'system_settings' ||
           table.name === 'system_tables' ||
-          table.name === 'system_jobs';
+          table.name === 'system_jobs' ||
+          table.name === 'system_emails';
 
-        const disallowDirectUpdate = table.isView || table.name === 'system_jobs';
+        const disallowDirectUpdate =
+          table.isView || table.name === 'system_jobs' || table.name === 'system_emails';
 
         const disallowDirectDelete =
           table.isView ||
@@ -206,6 +210,26 @@ export function createMcpServer(deps: McpServerDependencies): McpServer {
           );
           if (jobsUpdateDecision.allowed) {
             canRetryJob = true;
+          }
+        }
+
+        if (
+          allowSystemTables &&
+          Boolean(deps.emailService) &&
+          table.name === 'system_emails'
+        ) {
+          if (
+            actor.isAdmin ||
+            (
+              await deps.accessGate.authorizeTableAction(
+                actor,
+                'system_emails',
+                'create',
+                executor,
+              )
+            ).allowed
+          ) {
+            canSendEmail = true;
           }
         }
 
@@ -456,6 +480,7 @@ export function createMcpServer(deps: McpServerDependencies): McpServer {
         canManageSchema,
         canInvokeAutomations,
         canRetryJob: allowSystemTables && canRetryJob,
+        canSendEmail: allowSystemTables && Boolean(deps.emailService) && canSendEmail,
       };
     });
   };
@@ -677,6 +702,13 @@ export function createMcpServer(deps: McpServerDependencies): McpServer {
               { table: 'system_jobs' },
             );
           }
+          if (table.name === 'system_emails') {
+            throw new AppError(
+              'BAD_REQUEST',
+              'Use POST /system/email/send to send emails; system_emails rows cannot be created or updated directly',
+              { table: 'system_emails' },
+            );
+          }
           throw new AppError(
             'BAD_REQUEST',
             'Nested delete operations via MCP require confirmDelete: true',
@@ -731,6 +763,13 @@ export function createMcpServer(deps: McpServerDependencies): McpServer {
               'BAD_REQUEST',
               'system_jobs rows are managed by the trigger engine and cannot be created or updated directly',
               { table: 'system_jobs' },
+            );
+          }
+          if (table.name === 'system_emails') {
+            throw new AppError(
+              'BAD_REQUEST',
+              'Use POST /system/email/send to send emails; system_emails rows cannot be created or updated directly',
+              { table: 'system_emails' },
             );
           }
           throw new AppError(
@@ -954,6 +993,16 @@ export function createMcpServer(deps: McpServerDependencies): McpServer {
               { stepIndex: i, table: 'system_jobs', action: stepAction },
             );
           }
+          if (
+            target.name === 'system_emails' &&
+            (stepAction === 'create' || stepAction === 'update')
+          ) {
+            throw new AppError(
+              'BAD_REQUEST',
+              'Use POST /system/email/send to send emails; system_emails rows cannot be created or updated directly',
+              { stepIndex: i, table: 'system_emails', action: stepAction },
+            );
+          }
         }
 
         if (
@@ -1103,6 +1152,24 @@ export function createMcpServer(deps: McpServerDependencies): McpServer {
         const id = requireNonEmptyStringArg(args, 'id');
         const retried = await deps.triggerService.retryJob(actor, id);
         return { data: retried };
+      }
+
+      case 'send_email': {
+        if (!deps.config.enableSystemTables || !deps.emailService) {
+          throw new AppError('NOT_FOUND');
+        }
+        if (!actor.isAdmin) {
+          const emailDecision = await deps.accessGate.authorizeTableAction(
+            actor,
+            'system_emails',
+            'create',
+          );
+          if (!emailDecision.allowed) {
+            throw new AppError('NOT_FOUND');
+          }
+        }
+        const queued = await deps.emailService.sendEmail(actor, args);
+        return { data: queued };
       }
 
       default:
@@ -1697,6 +1764,41 @@ function buildPermittedToolDefinitions(
           id: {
             type: 'string',
             description: 'UUID of the failed system_jobs record to retry.',
+          },
+        },
+        additionalProperties: false,
+      },
+    });
+  }
+
+  if (capabilities.canSendEmail) {
+    tools.push({
+      name: 'send_email',
+      description:
+        'Queue an email for background delivery (requires create permission on system_emails).',
+      annotations: {
+        title: 'Send Email',
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
+      inputSchema: {
+        type: 'object',
+        required: ['to', 'subject'],
+        properties: {
+          to: { type: 'string', description: 'Recipient email address.' },
+          subject: {
+            type: 'string',
+            description: 'Single-line email subject (newlines rejected).',
+          },
+          text: {
+            type: 'string',
+            description: 'Plain-text email body (provide text, html, or both).',
+          },
+          html: {
+            type: 'string',
+            description: 'HTML email body (provide text, html, or both).',
           },
         },
         additionalProperties: false,

@@ -9,7 +9,13 @@ import {
 import { createAuthMiddleware, type AuthResolver } from './auth/request-actor.js';
 import { loadServerConfig, type ServerConfig } from './config/server-config.js';
 import { createDatabaseClient, type DatabaseClient } from './db/index.js';
-import { createMailer, type Mailer } from './email/index.js';
+import {
+  createDefaultEmailProviderRegistry,
+  createEmailService,
+  createMailer,
+  type EmailService,
+  type Mailer,
+} from './email/index.js';
 import { createMcpServer, type McpServer } from './mcp/index.js';
 import { errorHandler, notFoundHandler } from './middleware/error-handler.js';
 import {
@@ -76,7 +82,9 @@ export async function createBaasServer(
 ): Promise<BaasServerInstance> {
   const config = loadServerConfig(options.env ?? process.env, options.config);
   const dbClient = options.dbClient ?? (await createDatabaseClient(config));
+  const hasCustomMailer = options.mailer !== undefined;
   const mailer = options.mailer ?? createMailer(config);
+  const providerRegistry = mailer.registry ?? createDefaultEmailProviderRegistry(config);
   const storageAdapter = options.storageAdapter ?? createStorageAdapter(config);
   const userPlugins = options.plugins ?? [];
 
@@ -137,6 +145,17 @@ export async function createBaasServer(
       })
     : undefined;
 
+  const emailService: EmailService | undefined = config.enableSystemTables
+    ? createEmailService({
+        dbClient,
+        config,
+        accessGate,
+        getSchemaRegistry: () => currentSchema,
+        providerRegistry,
+        ...(hasCustomMailer ? { customMailer: mailer } : {}),
+      })
+    : undefined;
+
   const plugins: ServerPlugin[] = [
     websocketHub.plugin,
     ...(triggerService ? [triggerService.plugin] : []),
@@ -150,6 +169,7 @@ export async function createBaasServer(
           dbClient,
           config,
           mailer,
+          emailService,
           plugins,
           onAuthEventInTransaction: triggerService
             ? (trx, ev) => triggerService.handleAuthEventInTransaction(trx, ev)
@@ -216,6 +236,7 @@ export async function createBaasServer(
         plugins,
         polymorphicRelations: runtimePolymorphicRelations,
         triggerService,
+        emailService,
       })
     : undefined;
 
@@ -259,6 +280,7 @@ export async function createBaasServer(
       fileService,
       mcpServer,
       triggerService,
+      emailService,
       storageAdapter,
       getSchemaRegistry: () => currentSchema,
       getOpenApiDocument: (actor) =>
@@ -297,6 +319,7 @@ export async function createBaasServer(
   if (triggerService && config.triggersWorkerEnabled) {
     triggerService.start();
   }
+  emailService?.start();
 
   let httpServer: Server | null = null;
   const ownsDbClient = !options.dbClient;
@@ -310,6 +333,7 @@ export async function createBaasServer(
     authService,
     mcpServer,
     triggerService,
+    emailService,
     websocketHub,
     accessGate,
     getSchemaRegistry: () => currentSchema,
@@ -349,6 +373,7 @@ export async function createBaasServer(
       }
 
       await triggerService?.stop();
+      await emailService?.stop();
 
       for (const plugin of plugins) {
         await plugin.onServerStop?.();
@@ -397,6 +422,7 @@ export interface BaasServerInstance {
   authService?: AuthService;
   mcpServer?: McpServer;
   triggerService?: TriggerService;
+  emailService?: EmailService;
   websocketHub: WebSocketHub;
   accessGate: AccessGate;
   getSchemaRegistry: () => SchemaRegistry;

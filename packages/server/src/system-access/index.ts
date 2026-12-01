@@ -6,6 +6,7 @@ export {
   SYSTEM_TABLE_NAMES,
   type PolicyRuleDefinition,
   type SystemApiTokenRow,
+  type SystemEmailRow,
   type SystemFileRow,
   type SystemPolicyRow,
   type SystemRoleRow,

@@ -3,6 +3,7 @@ import type { AccessGate } from '../access/access-gate.js';
 import type { RequestActor } from '../auth/request-actor.js';
 import type { ServerConfig } from '../config/server-config.js';
 import type { DatabaseClient } from '../db/database-types.js';
+import type { EmailService } from '../email/index.js';
 import { AppError } from '../errors/app-error.js';
 import { createMcpServer, type McpServer } from '../mcp/index.js';
 import {
@@ -50,6 +51,7 @@ const RESERVED_SYSTEM_SLUGS: ReadonlySet<string> = new Set([
   'settings',
   'websockets',
   'automations',
+  'email',
 ]);
 
 export function createSystemRouter(deps: SystemRouteDependencies): Router {
@@ -74,6 +76,7 @@ export function createSystemRouter(deps: SystemRouteDependencies): Router {
           plugins: deps.plugins,
           polymorphicRelations: deps.polymorphicRelations,
           triggerService: deps.triggerService,
+          emailService: deps.emailService,
         })
       : undefined);
 
@@ -664,6 +667,37 @@ export function createSystemRouter(deps: SystemRouteDependencies): Router {
     );
   });
 
+  router.post('/email/send', async (req, res) => {
+    if (!deps.config.enableSystemTables || !deps.emailService) {
+      throw new AppError('NOT_FOUND');
+    }
+    const queued = await deps.emailService.sendEmail(req.actor, req.body);
+    res.status(202).json({ data: queued });
+  });
+
+  router.patch('/emails', async (req, _res) => {
+    if (!deps.config.enableSystemTables) {
+      throw new AppError('NOT_FOUND');
+    }
+    const emailsSchema = deps.getSchemaRegistry().tables.get('system_emails');
+    if (!emailsSchema || emailsSchema.isInternal) {
+      throw new AppError('NOT_FOUND');
+    }
+    const decision = await deps.accessGate.authorizeTableAction(
+      req.actor,
+      emailsSchema.name,
+      'update',
+    );
+    if (!decision.allowed) {
+      throw new AppError('NOT_FOUND');
+    }
+    throw new AppError(
+      'BAD_REQUEST',
+      'Use POST /system/email/send to send emails; system_emails rows cannot be created or updated directly',
+      { table: 'system_emails' },
+    );
+  });
+
   const resolveSystemTable = (slug: string): TableSchema => {
     if (RESERVED_SYSTEM_SLUGS.has(slug.toLowerCase())) {
       throw new AppError('NOT_FOUND');
@@ -784,6 +818,7 @@ export interface SystemRouteDependencies {
   fileService?: FileService;
   mcpServer?: McpServer;
   triggerService?: TriggerService;
+  emailService?: EmailService;
   storageAdapter?: StorageAdapter;
   getSchemaRegistry: () => SchemaRegistry;
   getOpenApiDocument: (
