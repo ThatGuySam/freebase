@@ -17,6 +17,7 @@ import {
   isConcealedTriggerColumn,
   isValidCronExpression,
   matchesCronUtc,
+  MAX_UPSTREAM_RESPONSE_BYTES,
   parseCronExpression,
   projectRowForTrigger,
   verifySignedWebhookSignature,
@@ -443,5 +444,56 @@ describe('row-policy-projector & trigger helpers', () => {
     expect(computeRetryBackoffSeconds(3)).toBe(8);
     expect(computeRetryBackoffSeconds(4)).toBe(16);
     expect(computeRetryBackoffSeconds(10)).toBe(300);
+    expect(MAX_UPSTREAM_RESPONSE_BYTES).toBe(262_144);
+  });
+
+  it('preserves 64-bit bigint values (> Number.MAX_SAFE_INTEGER) as exact strings and Date values as ISO-8601 strings', async () => {
+    const table: TableSchema = {
+      name: 'ledger_entries',
+      schemaName: 'public',
+      routePath: '/ledger_entries',
+      routeSlug: 'ledger_entries',
+      isSystem: false,
+      isView: false,
+      isInternal: false,
+      primaryKey: ['id'],
+      columns: new Map<string, ColumnSchema>([
+        ['id', makeColumn('id', 'int8', 'string', { isNullable: false })],
+        ['created_at', makeColumn('created_at', 'timestamptz', 'string')],
+      ]),
+      foreignKeys: [],
+      relations: new Map(),
+    };
+
+    const schemaRegistry: SchemaRegistry = {
+      schemaName: 'public',
+      tables: new Map([[table.name, table]]),
+      userRouteMap: new Map([[table.routeSlug, table]]),
+      systemRouteMap: new Map(),
+      warnings: [],
+      refreshedAt: new Date().toISOString(),
+    };
+
+    const accessGate = createAccessGate({ bootstrapOpenAccess: true });
+    const exactSnowflake = 9007199254740993n; // 2^53 + 1
+
+    const projected = await projectRowForTrigger({
+      tableSchema: table,
+      row: {
+        id: exactSnowflake,
+        created_at: new Date('2026-11-30T15:30:00.000Z'),
+      },
+      runAs: 'none',
+      targetActor: { userId: null, isAdmin: false, roleIds: [] },
+      triggerFilter: parseFilterInput({ id: { _equals: '9007199254740993' } }),
+      useSnapshot: true,
+      accessGate,
+      schemaRegistry,
+    });
+
+    expect(projected).toEqual({
+      id: '9007199254740993',
+      created_at: '2026-11-30T15:30:00.000Z',
+    });
   });
 });

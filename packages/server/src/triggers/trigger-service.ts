@@ -1,4 +1,9 @@
-import { FilterParseError, parseFilterInput } from '@baas/filters';
+import {
+  combineFiltersWithOr,
+  FilterParseError,
+  parseFilterInput,
+  type FilterNode,
+} from '@baas/filters';
 import { sql, type Expression, type RawBuilder, type SqlBool } from 'kysely';
 import type { NormalizedPolicyRule } from '../access/access-gate.js';
 import { createAnonymousActor, type RequestActor } from '../auth/request-actor.js';
@@ -56,6 +61,9 @@ const DEFAULT_TIMEOUT_MS = 10_000;
 const MAX_SYNC_TIMEOUT_MS = 10_000;
 const MAX_BACKOFF_SECONDS = 300;
 const DEFAULT_MAX_NESTING_DEPTH = 5;
+export const MAX_UPSTREAM_RESPONSE_BYTES = 262_144;
+const MAX_TRUNCATED_PREVIEW_BYTES = 4_096;
+const MAX_LAST_ERROR_LENGTH = 2_048;
 
 const VALID_TRIGGER_KINDS: ReadonlySet<string> = new Set<TriggerKind>([
   'data',
@@ -416,96 +424,115 @@ export function createTriggerService(deps: TriggerServiceDependencies): TriggerS
         );
       }
 
-      const schemaRegistry = deps.getSchemaRegistry();
-      const targetTable = schemaRegistry.tables.get(rawTableName);
-      if (
-        !targetTable ||
-        targetTable.isView ||
-        targetTable.isInternal ||
-        targetTable.name === 'system_jobs'
-      ) {
-        throw new AppError(
-          'VALIDATION_ERROR',
-          `Trigger "table_name" "${rawTableName}" must reference an exposed writable table (views, internal tables, and system_jobs are not allowed)`,
-          { field: 'table_name', table: rawTableName },
-        );
-      }
-
       const rawActions =
         payload.actions !== undefined ? payload.actions : (prev?.actions ?? null);
       assertValidActionsArray(rawActions, VALID_DATA_ACTIONS, 'data');
 
       const rawFilter =
         payload.filter !== undefined ? payload.filter : (prev?.filter ?? null);
-      if (rawFilter !== null) {
-        if (typeof rawFilter !== 'object' || Array.isArray(rawFilter)) {
-          throw new AppError(
-            'VALIDATION_ERROR',
-            'Trigger "filter" must be a JSON filter object or null',
-            { field: 'filter' },
-          );
-        }
-
-        let parsedFilter;
-        try {
-          parsedFilter = parseFilterInput(rawFilter);
-        } catch (err) {
-          const reason =
-            err instanceof FilterParseError ? err.message : 'Malformed filter object';
-          throw new AppError('VALIDATION_ERROR', `Invalid trigger "filter": ${reason}`, {
-            field: 'filter',
-          });
-        }
-
-        if (parsedFilter !== null) {
-          try {
-            await compileFilterToSql(parsedFilter, targetTable, {
-              schemaRegistry,
-              accessGate: deps.accessGate,
-              actor: VALIDATION_ADMIN_ACTOR,
-              executor: trx,
-              alias: '__root',
-              depth: 0,
-              maxDepth: maxNestingDepth,
-              enforceFieldVisibility: true,
-              now: getNow(),
-            });
-          } catch (err) {
-            const detail =
-              err instanceof Error ? err.message : 'Filter failed table validation';
-            throw new AppError(
-              'VALIDATION_ERROR',
-              `Invalid trigger "filter" for table "${targetTable.name}": ${detail}`,
-              { field: 'filter', table: targetTable.name },
-            );
-          }
-        }
-      }
-
       const rawWatchColumns =
         payload.watch_columns !== undefined
           ? payload.watch_columns
           : (prev?.watch_columns ?? null);
-      if (rawWatchColumns !== null) {
-        if (!Array.isArray(rawWatchColumns) || rawWatchColumns.length === 0) {
+
+      const isDisablingUnchangedDataTarget =
+        mode === 'update' &&
+        !rawEnabled &&
+        prev !== null &&
+        prev.kind === 'data' &&
+        prev.table_name === rawTableName &&
+        areJsonValuesEqual(prev.filter ?? null, rawFilter) &&
+        areJsonValuesEqual(prev.watch_columns ?? null, rawWatchColumns);
+
+      const schemaRegistry = deps.getSchemaRegistry();
+      const targetTable = schemaRegistry.tables.get(rawTableName);
+      const isValidWritableTarget =
+        targetTable !== undefined &&
+        !targetTable.isView &&
+        !targetTable.isInternal &&
+        targetTable.name !== 'system_jobs';
+
+      if (!isValidWritableTarget) {
+        if (!isDisablingUnchangedDataTarget) {
           throw new AppError(
             'VALIDATION_ERROR',
-            'Trigger "watch_columns" must be a non-empty array of column names when provided',
-            { field: 'watch_columns' },
+            `Trigger "table_name" "${rawTableName}" must reference an exposed writable table (views, internal tables, and system_jobs are not allowed)`,
+            { field: 'table_name', table: rawTableName },
           );
         }
-        for (const colName of rawWatchColumns) {
-          if (
-            typeof colName !== 'string' ||
-            colName.length === 0 ||
-            !targetTable.columns.has(colName) ||
-            isConcealedTriggerColumn(targetTable.name, colName)
-          ) {
+      } else {
+        if (rawFilter !== null) {
+          if (typeof rawFilter !== 'object' || Array.isArray(rawFilter)) {
             throw new AppError(
               'VALIDATION_ERROR',
-              `Invalid column "${String(colName)}" in "watch_columns" for table "${targetTable.name}"`,
-              { field: 'watch_columns', column: String(colName) },
+              'Trigger "filter" must be a JSON filter object or null',
+              { field: 'filter' },
             );
+          }
+
+          let parsedFilter;
+          try {
+            parsedFilter = parseFilterInput(rawFilter);
+          } catch (err) {
+            const reason =
+              err instanceof FilterParseError ? err.message : 'Malformed filter object';
+            throw new AppError(
+              'VALIDATION_ERROR',
+              `Invalid trigger "filter": ${reason}`,
+              {
+                field: 'filter',
+              },
+            );
+          }
+
+          if (parsedFilter !== null && !isDisablingUnchangedDataTarget) {
+            try {
+              await compileFilterToSql(parsedFilter, targetTable, {
+                schemaRegistry,
+                accessGate: deps.accessGate,
+                actor: VALIDATION_ADMIN_ACTOR,
+                executor: trx,
+                alias: '__root',
+                depth: 0,
+                maxDepth: maxNestingDepth,
+                enforceFieldVisibility: true,
+                now: getNow(),
+              });
+            } catch (err) {
+              const detail =
+                err instanceof Error ? err.message : 'Filter failed table validation';
+              throw new AppError(
+                'VALIDATION_ERROR',
+                `Invalid trigger "filter" for table "${targetTable.name}": ${detail}`,
+                { field: 'filter', table: targetTable.name },
+              );
+            }
+          }
+        }
+
+        if (rawWatchColumns !== null) {
+          if (!Array.isArray(rawWatchColumns) || rawWatchColumns.length === 0) {
+            throw new AppError(
+              'VALIDATION_ERROR',
+              'Trigger "watch_columns" must be a non-empty array of column names when provided',
+              { field: 'watch_columns' },
+            );
+          }
+          if (!isDisablingUnchangedDataTarget) {
+            for (const colName of rawWatchColumns) {
+              if (
+                typeof colName !== 'string' ||
+                colName.length === 0 ||
+                !targetTable.columns.has(colName) ||
+                isConcealedTriggerColumn(targetTable.name, colName)
+              ) {
+                throw new AppError(
+                  'VALIDATION_ERROR',
+                  `Invalid column "${String(colName)}" in "watch_columns" for table "${targetTable.name}"`,
+                  { field: 'watch_columns', column: String(colName) },
+                );
+              }
+            }
           }
         }
       }
@@ -1200,7 +1227,7 @@ export function createTriggerService(deps: TriggerServiceDependencies): TriggerS
     const effectiveTimeoutMs = Math.min(triggerLookup.timeout_ms, MAX_SYNC_TIMEOUT_MS);
 
     let response: Response;
-    let rawResponseText: string;
+    let boundedResponse: BoundedResponseReadResult;
     try {
       response = await fetchFn(triggerLookup.target_url, {
         method: 'POST',
@@ -1208,7 +1235,10 @@ export function createTriggerService(deps: TriggerServiceDependencies): TriggerS
         body: rawBody,
         signal: AbortSignal.timeout(effectiveTimeoutMs),
       });
-      rawResponseText = await response.text();
+      boundedResponse = await readBoundedResponseText(
+        response,
+        MAX_UPSTREAM_RESPONSE_BYTES,
+      );
     } catch (err) {
       const completedIso = getNow().toISOString();
       if (isAbortOrTimeoutError(err)) {
@@ -1226,10 +1256,11 @@ export function createTriggerService(deps: TriggerServiceDependencies): TriggerS
         });
       }
 
-      const networkMsg =
+      const networkMsg = truncateErrorMessage(
         err instanceof Error && err.message.length > 0
           ? err.message
-          : 'Upstream automation request failed';
+          : 'Upstream automation request failed',
+      );
       await finalizeSyncJobOutcome(deps, schema, {
         jobId: syncInit.jobId,
         status: 'failed',
@@ -1245,8 +1276,29 @@ export function createTriggerService(deps: TriggerServiceDependencies): TriggerS
       );
     }
 
-    const parsedResult = parseWebhookResponseBody(rawResponseText);
     const completedIso = getNow().toISOString();
+
+    if (boundedResponse.exceededLimit) {
+      const sizeMsg = `Upstream automation response exceeded maximum size of ${MAX_UPSTREAM_RESPONSE_BYTES} bytes`;
+      await finalizeSyncJobOutcome(deps, schema, {
+        jobId: syncInit.jobId,
+        status: 'failed',
+        statusCode: response.status,
+        lastError: sizeMsg,
+        responseBody: {
+          truncated: true,
+          max_bytes: MAX_UPSTREAM_RESPONSE_BYTES,
+          preview: boundedResponse.text,
+        },
+        completedIso,
+      });
+      throw new AppError('UPSTREAM_ERROR', sizeMsg, {
+        job_id: syncInit.jobId,
+        max_bytes: MAX_UPSTREAM_RESPONSE_BYTES,
+      });
+    }
+
+    const parsedResult = parseWebhookResponseBody(boundedResponse.text);
 
     if (!response.ok) {
       const statusMsg = `Upstream automation endpoint returned HTTP ${response.status}`;
@@ -1293,28 +1345,30 @@ export function createTriggerService(deps: TriggerServiceDependencies): TriggerS
       throw new AppError('NOT_FOUND');
     }
 
-    const decision = await deps.accessGate.authorizeTableAction(
-      actor,
-      'system_jobs',
-      'update',
-    );
-    if (!decision.allowed) {
+    const schemaRegistry = deps.getSchemaRegistry();
+    const jobsTable = schemaRegistry.tables.get('system_jobs');
+    if (!jobsTable || jobsTable.isInternal) {
       throw new AppError('NOT_FOUND');
     }
 
-    const schemaRegistry = deps.getSchemaRegistry();
-    const jobsTable = schemaRegistry.tables.get('system_jobs');
     const now = getNow();
 
     const updatedJob = await deps.dbClient.withTimeout(async (trx) => {
+      const decision = await deps.accessGate.authorizeTableAction(
+        actor,
+        'system_jobs',
+        'update',
+        trx,
+      );
+      if (!decision.allowed) {
+        throw new AppError('NOT_FOUND');
+      }
+
       const predicates: Expression<SqlBool>[] = [
         sql<SqlBool>`${sql.id('__root', 'id')} = ${trimmedId}::uuid`,
       ];
 
       if (decision.rowFilter !== null) {
-        if (!jobsTable) {
-          throw new AppError('NOT_FOUND');
-        }
         const rowFilterSql = await compileFilterToSql(decision.rowFilter, jobsTable, {
           schemaRegistry,
           accessGate: deps.accessGate,
@@ -1329,8 +1383,35 @@ export function createTriggerService(deps: TriggerServiceDependencies): TriggerS
         predicates.push(rowFilterSql);
       }
 
-      const existingRes = await sql<RawJobDbRow>`
-        SELECT *
+      const rules = !actor.isAdmin && decision.rules ? decision.rules : null;
+      const selectCols: RawBuilder<unknown>[] = [sql`${sql.id('__root')}.*`];
+
+      if (rules && rules.length > 0) {
+        for (let i = 0; i < rules.length; i += 1) {
+          const rule = rules[i];
+          if (!rule || rule.rowFilter === null) {
+            selectCols.push(sql`true AS ${sql.id(`__r${i}`)}`);
+          } else {
+            const ruleRowSql = await compileFilterToSql(rule.rowFilter, jobsTable, {
+              schemaRegistry,
+              accessGate: deps.accessGate,
+              actor,
+              executor: trx,
+              alias: '__root',
+              depth: 0,
+              maxDepth: maxNestingDepth,
+              enforceFieldVisibility: false,
+              now,
+            });
+            selectCols.push(
+              sql`(CASE WHEN (${ruleRowSql}) THEN true ELSE false END) AS ${sql.id(`__r${i}`)}`,
+            );
+          }
+        }
+      }
+
+      const existingRes = await sql<RawJobDbRow & Record<string, unknown>>`
+        SELECT ${sql.join(selectCols, sql`, `)}
         FROM ${sql.id(schema, 'system_jobs')} AS ${sql.id('__root')}
         WHERE ${sql.join(predicates, sql` AND `)}
         FOR UPDATE
@@ -1339,6 +1420,19 @@ export function createTriggerService(deps: TriggerServiceDependencies): TriggerS
       const existingRow = existingRes.rows[0];
       if (!existingRow) {
         throw new AppError('NOT_FOUND');
+      }
+
+      let effectiveCheckFilter: FilterNode | null = decision.checkFilter;
+      if (rules && rules.length > 0) {
+        const matchedRules = rules.filter(
+          (rule, idx) => rule.rowFilter === null || existingRow[`__r${idx}`] === true,
+        );
+        if (matchedRules.length === 0) {
+          throw new AppError('NOT_FOUND');
+        }
+        effectiveCheckFilter = matchedRules.some((r) => r.checkFilter === null)
+          ? null
+          : combineFiltersWithOr(matchedRules.map((r) => r.checkFilter));
       }
 
       if (existingRow.status !== 'failed') {
@@ -1369,8 +1463,8 @@ export function createTriggerService(deps: TriggerServiceDependencies): TriggerS
         throw new AppError('NOT_FOUND');
       }
 
-      if (decision.checkFilter !== null && jobsTable) {
-        const checkSql = await compileFilterToSql(decision.checkFilter, jobsTable, {
+      if (effectiveCheckFilter !== null) {
+        const checkSql = await compileFilterToSql(effectiveCheckFilter, jobsTable, {
           schemaRegistry,
           accessGate: deps.accessGate,
           actor,
@@ -1385,7 +1479,7 @@ export function createTriggerService(deps: TriggerServiceDependencies): TriggerS
           SELECT 1 AS ok
           FROM ${sql.id(schema, 'system_jobs')} AS ${sql.id('__root')}
           WHERE ${sql.id('__root', 'id')} = ${trimmedId}::uuid
-            AND ${checkSql}
+            AND (${checkSql})
           LIMIT 1
         `.execute(trx);
 
@@ -1397,7 +1491,41 @@ export function createTriggerService(deps: TriggerServiceDependencies): TriggerS
         }
       }
 
-      return normalizeJobRow(resetRow, now);
+      const normalizedJob = normalizeJobRow(resetRow, now);
+      if (actor.isAdmin) {
+        return normalizedJob;
+      }
+
+      const projected = await projectRowForTrigger({
+        tableSchema: jobsTable,
+        row: normalizedJob as unknown as Record<string, unknown>,
+        runAs: 'actor',
+        targetActor: actor,
+        triggerFilter: null,
+        useSnapshot: false,
+        accessGate: deps.accessGate,
+        schemaRegistry,
+        dbClient: deps.dbClient,
+        executor: trx,
+        maxNestingDepth,
+        now,
+      });
+
+      if (projected === null) {
+        return {} as unknown as SystemJobRow;
+      }
+
+      const typedOutput: Record<string, unknown> = {};
+      const normalizedRecord = normalizedJob as unknown as Record<string, unknown>;
+      for (const [key, val] of Object.entries(projected)) {
+        typedOutput[key] =
+          val === null
+            ? null
+            : normalizedRecord[key] !== undefined
+              ? normalizedRecord[key]
+              : val;
+      }
+      return typedOutput as unknown as SystemJobRow;
     });
 
     wake();
@@ -1631,8 +1759,17 @@ export function createTriggerService(deps: TriggerServiceDependencies): TriggerS
         signal: AbortSignal.timeout(trigger.timeout_ms),
       });
       statusCode = response.status;
-      const responseText = await response.text();
-      parsedResponseBody = parseWebhookResponseBody(responseText);
+      const boundedResponse = await readBoundedResponseText(
+        response,
+        MAX_UPSTREAM_RESPONSE_BYTES,
+      );
+      parsedResponseBody = boundedResponse.exceededLimit
+        ? {
+            truncated: true,
+            max_bytes: MAX_UPSTREAM_RESPONSE_BYTES,
+            preview: boundedResponse.text,
+          }
+        : parseWebhookResponseBody(boundedResponse.text);
 
       if (!response.ok) {
         failureReason = `Upstream endpoint returned HTTP ${response.status}`;
@@ -1641,10 +1778,11 @@ export function createTriggerService(deps: TriggerServiceDependencies): TriggerS
       if (isAbortOrTimeoutError(err)) {
         failureReason = 'Upstream webhook delivery timed out';
       } else {
-        failureReason =
+        failureReason = truncateErrorMessage(
           err instanceof Error && err.message.length > 0
             ? err.message
-            : 'Upstream webhook delivery failed';
+            : 'Upstream webhook delivery failed',
+        );
       }
     }
 
@@ -2157,13 +2295,13 @@ async function authorizeEndpointTriggerCall(
 ): Promise<void> {
   switch (trigger.endpoint_auth) {
     case 'public':
-      return;
+      break;
 
     case 'authenticated':
       if (!input.actor.userId) {
         throw new AppError('NOT_FOUND');
       }
-      return;
+      break;
 
     case 'secret': {
       const providedSecret = extractAutomationSecretFromHeaders(input.headers);
@@ -2174,69 +2312,81 @@ async function authorizeEndpointTriggerCall(
       ) {
         throw new AppError('NOT_FOUND');
       }
-      return;
+      break;
     }
 
-    case 'policy': {
-      if (input.actor.isAdmin) {
-        return;
-      }
-
-      const decision = await deps.accessGate.authorizeTableAction(
-        input.actor,
-        'system_automations',
-        'create',
-      );
-      if (!decision.allowed) {
-        throw new AppError('NOT_FOUND');
-      }
-
-      const candidateRow: Record<string, unknown> = {
-        id: trigger.id,
-        slug: trigger.slug,
-        name: trigger.name,
-      };
-
-      const rules = decision.rules;
-      if (rules && rules.length > 0) {
-        const anyMatched = rules.some((rule) =>
-          matchesAutomationPolicyRule(rule, candidateRow, input.actor, now),
-        );
-        if (!anyMatched) {
-          throw new AppError('NOT_FOUND');
-        }
-        return;
-      }
-
-      if (
-        decision.rowFilter !== null &&
-        !evaluateScalarFilterNode(
-          decision.rowFilter,
-          SYSTEM_AUTOMATIONS_VIRTUAL_TABLE,
-          (field) => candidateRow[field],
-          () => false,
-          input.actor,
-          now,
-        )
-      ) {
-        throw new AppError('NOT_FOUND');
-      }
-
-      if (
-        decision.checkFilter !== null &&
-        !evaluateScalarFilterNode(
-          decision.checkFilter,
-          SYSTEM_AUTOMATIONS_VIRTUAL_TABLE,
-          (field) => candidateRow[field],
-          () => false,
-          input.actor,
-          now,
-        )
-      ) {
-        throw new AppError('NOT_FOUND');
-      }
+    case 'policy':
+      await verifySystemAutomationsPolicy(trigger, input.actor, deps, now);
       return;
+  }
+
+  if (input.enforceAutomationPolicy === true && !input.actor.isAdmin) {
+    await verifySystemAutomationsPolicy(trigger, input.actor, deps, now);
+  }
+}
+
+async function verifySystemAutomationsPolicy(
+  trigger: SystemTriggerRow,
+  actor: RequestActor,
+  deps: TriggerServiceDependencies,
+  now: Date,
+): Promise<void> {
+  if (actor.isAdmin) {
+    return;
+  }
+
+  const decision = await deps.accessGate.authorizeTableAction(
+    actor,
+    'system_automations',
+    'create',
+  );
+  if (!decision.allowed) {
+    throw new AppError('NOT_FOUND');
+  }
+
+  const candidateRow: Record<string, unknown> = {
+    id: trigger.id,
+    slug: trigger.slug,
+    name: trigger.name,
+  };
+
+  const rules = decision.rules;
+  if (rules && rules.length > 0) {
+    const anyMatched = rules.some((rule) =>
+      matchesAutomationPolicyRule(rule, candidateRow, actor, now),
+    );
+    if (!anyMatched) {
+      throw new AppError('NOT_FOUND');
     }
+    return;
+  }
+
+  if (
+    decision.rowFilter !== null &&
+    !evaluateScalarFilterNode(
+      decision.rowFilter,
+      SYSTEM_AUTOMATIONS_VIRTUAL_TABLE,
+      (field) => candidateRow[field],
+      () => false,
+      actor,
+      now,
+    )
+  ) {
+    throw new AppError('NOT_FOUND');
+  }
+
+  if (
+    decision.checkFilter !== null &&
+    !evaluateScalarFilterNode(
+      decision.checkFilter,
+      SYSTEM_AUTOMATIONS_VIRTUAL_TABLE,
+      (field) => candidateRow[field],
+      () => false,
+      actor,
+      now,
+    )
+  ) {
+    throw new AppError('NOT_FOUND');
   }
 }
 
@@ -2515,17 +2665,168 @@ function serializeNullableJsonb(value: unknown): RawBuilder<unknown> {
   if (value === null || value === undefined) {
     return sql`NULL`;
   }
-  return sql`${JSON.stringify(value)}::jsonb`;
+  const sanitized = sanitizeJsonbValue(value);
+  return sql`${JSON.stringify(sanitized)}::jsonb`;
+}
+
+interface BoundedResponseReadResult {
+  text: string;
+  exceededLimit: boolean;
+}
+
+async function readBoundedResponseText(
+  response: Response,
+  maxBytes: number,
+): Promise<BoundedResponseReadResult> {
+  const bodyStream = response.body as ReadableStream<Uint8Array> | null;
+  const rawContentLength = response.headers.get('content-length');
+  if (rawContentLength) {
+    const advertisedBytes = Number.parseInt(rawContentLength.trim(), 10);
+    if (Number.isSafeInteger(advertisedBytes) && advertisedBytes > maxBytes) {
+      if (!bodyStream) {
+        return { text: '', exceededLimit: true };
+      }
+      const previewReader = bodyStream.getReader();
+      const previewChunks: Buffer[] = [];
+      let previewBytes = 0;
+      try {
+        while (previewBytes < MAX_TRUNCATED_PREVIEW_BYTES) {
+          const { done, value } = await previewReader.read();
+          if (done || value.byteLength === 0) {
+            break;
+          }
+          const take = Math.min(
+            value.byteLength,
+            MAX_TRUNCATED_PREVIEW_BYTES - previewBytes,
+          );
+          previewChunks.push(Buffer.from(value.subarray(0, take)));
+          previewBytes += take;
+        }
+        await previewReader.cancel().catch(() => undefined);
+      } finally {
+        previewReader.releaseLock();
+      }
+      return {
+        text: decodeSafeUtf8(Buffer.concat(previewChunks)),
+        exceededLimit: true,
+      };
+    }
+  }
+
+  if (!bodyStream) {
+    const fallbackText = await response.text();
+    const buf = Buffer.from(fallbackText, 'utf8');
+    if (buf.byteLength > maxBytes) {
+      return {
+        text: decodeSafeUtf8(buf.subarray(0, MAX_TRUNCATED_PREVIEW_BYTES)),
+        exceededLimit: true,
+      };
+    }
+    return {
+      text: stripNullCharacters(fallbackText),
+      exceededLimit: false,
+    };
+  }
+
+  const reader = bodyStream.getReader();
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  let exceededLimit = false;
+
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (value.byteLength === 0) {
+        continue;
+      }
+      const nextTotal = totalBytes + value.byteLength;
+      if (nextTotal > maxBytes) {
+        exceededLimit = true;
+        const remainingPreview = MAX_TRUNCATED_PREVIEW_BYTES - totalBytes;
+        if (remainingPreview > 0) {
+          chunks.push(Buffer.from(value.subarray(0, remainingPreview)));
+        }
+        await reader.cancel().catch(() => undefined);
+        break;
+      }
+      chunks.push(Buffer.from(value));
+      totalBytes = nextTotal;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  if (exceededLimit) {
+    const previewBuffer = Buffer.concat(chunks).subarray(0, MAX_TRUNCATED_PREVIEW_BYTES);
+    return {
+      text: decodeSafeUtf8(previewBuffer),
+      exceededLimit: true,
+    };
+  }
+
+  return {
+    text: decodeSafeUtf8(Buffer.concat(chunks)),
+    exceededLimit: false,
+  };
+}
+
+function decodeSafeUtf8(buffer: Buffer): string {
+  const decoded = new TextDecoder('utf-8', { fatal: false }).decode(buffer);
+  return stripNullCharacters(decoded);
+}
+
+function stripNullCharacters(input: string): string {
+  return input.includes('\0') ? input.replace(/\0/g, '') : input;
+}
+
+function sanitizeJsonbValue(value: unknown): unknown {
+  if (typeof value === 'string') {
+    return stripNullCharacters(value);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeJsonbValue(item));
+  }
+  if (typeof value === 'object' && value !== null) {
+    const cleaned: Record<string, unknown> = {};
+    for (const [rawKey, rawVal] of Object.entries(value)) {
+      const cleanKey = stripNullCharacters(rawKey);
+      const cleanVal = sanitizeJsonbValue(rawVal);
+      if (cleanKey === '__proto__') {
+        Object.defineProperty(cleaned, cleanKey, {
+          value: cleanVal,
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        });
+      } else {
+        cleaned[cleanKey] = cleanVal;
+      }
+    }
+    return cleaned;
+  }
+  return value;
+}
+
+function truncateErrorMessage(message: string): string {
+  const clean = stripNullCharacters(message);
+  if (clean.length <= MAX_LAST_ERROR_LENGTH) {
+    return clean;
+  }
+  return `${clean.slice(0, MAX_LAST_ERROR_LENGTH)}...`;
 }
 
 function parseWebhookResponseBody(rawText: string): unknown {
-  if (rawText.trim().length === 0) {
+  const cleanText = stripNullCharacters(rawText);
+  if (cleanText.trim().length === 0) {
     return null;
   }
   try {
-    return JSON.parse(rawText) as unknown;
+    return sanitizeJsonbValue(JSON.parse(cleanText));
   } catch {
-    return { text: rawText };
+    return { text: cleanText };
   }
 }
 

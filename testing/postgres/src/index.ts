@@ -114,7 +114,7 @@ async function waitForPostgres(
 
 function stopContainerQuietly(containerName: string): void {
   try {
-    execFileSync('docker', ['rm', '-f', containerName], { stdio: 'ignore' });
+    execFileSync('docker', ['rm', '-f', '-v', containerName], { stdio: 'ignore' });
   } catch {
     // Container may already be removed
   }

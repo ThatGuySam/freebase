@@ -30,6 +30,7 @@ export {
   isConcealedTriggerColumn,
   isValidCronExpression,
   matchesCronUtc,
+  MAX_UPSTREAM_RESPONSE_BYTES,
   parseCronExpression,
   projectRowForTrigger,
   verifySignedWebhookSignature,

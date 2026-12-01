@@ -364,6 +364,12 @@ export async function bootstrapSystemTables(
     `.execute(trx);
 
     await sql`
+      CREATE INDEX IF NOT EXISTS ${sql.id('idx_system_triggers_data_table')}
+      ON ${sql.id(schema, 'system_triggers')} (table_name)
+      WHERE kind = 'data' AND enabled = true
+    `.execute(trx);
+
+    await sql`
       CREATE TABLE IF NOT EXISTS ${sql.id(schema, 'system_jobs')} (
         id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
         trigger_id uuid NOT NULL REFERENCES ${sql.id(schema, 'system_triggers')}(id) ON DELETE CASCADE,

@@ -108,6 +108,7 @@ export interface InvokeAutomationInput {
   body?: unknown;
   query?: Record<string, unknown>;
   headers?: IncomingHttpHeaders | Record<string, string | string[] | undefined>;
+  enforceAutomationPolicy?: boolean;
 }
 
 export interface InvokeAutomationAsyncData {

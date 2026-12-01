@@ -849,6 +849,92 @@ async function syncSystemTablesForTableDelete(
   `.execute(trx);
 }
 
+function canUseSystemTriggersTable(liveRegistry: SchemaRegistry): boolean {
+  const tbl = liveRegistry.tables.get('system_triggers');
+  return Boolean(
+    tbl &&
+    !tbl.isView &&
+    tbl.columns.has('kind') &&
+    tbl.columns.has('table_name') &&
+    tbl.columns.has('enabled') &&
+    tbl.columns.has('updated_at'),
+  );
+}
+
+async function syncSystemTriggersForTableRename(
+  trx: Transaction<DynamicDatabase>,
+  schemaName: string,
+  liveRegistry: SchemaRegistry,
+  enableSystemTables: boolean,
+  oldName: string,
+  newName: string,
+): Promise<void> {
+  if (!enableSystemTables || !canUseSystemTriggersTable(liveRegistry)) {
+    return;
+  }
+
+  await sql`
+    UPDATE ${sql.id(schemaName, 'system_triggers')}
+    SET
+      table_name = ${newName},
+      updated_at = now()
+    WHERE kind = 'data'
+      AND table_name = ${oldName}
+  `.execute(trx);
+}
+
+async function syncSystemTriggersForTableDelete(
+  trx: Transaction<DynamicDatabase>,
+  schemaName: string,
+  liveRegistry: SchemaRegistry,
+  enableSystemTables: boolean,
+  deletedTableName: string,
+): Promise<void> {
+  if (!enableSystemTables || !canUseSystemTriggersTable(liveRegistry)) {
+    return;
+  }
+
+  await sql`
+    UPDATE ${sql.id(schemaName, 'system_triggers')}
+    SET
+      enabled = false,
+      updated_at = now()
+    WHERE kind = 'data'
+      AND table_name = ${deletedTableName}
+      AND enabled = true
+  `.execute(trx);
+}
+
+async function syncSystemTriggersForColumnRename(
+  trx: Transaction<DynamicDatabase>,
+  schemaName: string,
+  liveRegistry: SchemaRegistry,
+  enableSystemTables: boolean,
+  tableName: string,
+  oldColumnName: string,
+  newColumnName: string,
+): Promise<void> {
+  const tbl = liveRegistry.tables.get('system_triggers');
+  if (
+    !enableSystemTables ||
+    !canUseSystemTriggersTable(liveRegistry) ||
+    !tbl?.columns.has('watch_columns')
+  ) {
+    return;
+  }
+
+  await sql`
+    UPDATE ${sql.id(schemaName, 'system_triggers')}
+    SET
+      watch_columns = array_replace(watch_columns, ${oldColumnName}, ${newColumnName}),
+      updated_at = now()
+    WHERE kind = 'data'
+      AND table_name = ${tableName}
+      AND watch_columns IS NOT NULL
+      AND ${oldColumnName} = ANY(watch_columns)
+  `.execute(trx);
+}
+
 interface StoredSystemRelationRow {
   name: string;
   source_table: string;
@@ -2191,6 +2277,15 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
           existingTable.name,
           newName,
         );
+
+        await syncSystemTriggersForTableRename(
+          trx,
+          schemaName,
+          liveRegistry,
+          enableSystemTables,
+          existingTable.name,
+          newName,
+        );
       });
 
       const refreshed = await deps.refreshSchema();
@@ -2262,6 +2357,14 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
         );
 
         await syncSystemTablesForTableDelete(
+          trx,
+          schemaName,
+          liveRegistry,
+          enableSystemTables,
+          tableName,
+        );
+
+        await syncSystemTriggersForTableDelete(
           trx,
           schemaName,
           liveRegistry,
@@ -2577,6 +2680,16 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
             schemaName,
             liveRegistry,
             deps.polymorphicRelations,
+            table.name,
+            fieldName,
+            finalFieldName,
+          );
+
+          await syncSystemTriggersForColumnRename(
+            trx,
+            schemaName,
+            liveRegistry,
+            enableSystemTables,
             table.name,
             fieldName,
             finalFieldName,

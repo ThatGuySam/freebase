@@ -16,6 +16,7 @@ export {
   areJsonValuesEqual,
   computeRetryBackoffSeconds,
   createTriggerService,
+  MAX_UPSTREAM_RESPONSE_BYTES,
 } from './trigger-service.js';
 
 export type {

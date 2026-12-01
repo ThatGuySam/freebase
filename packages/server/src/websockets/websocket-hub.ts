@@ -1394,6 +1394,9 @@ function isConcealedTableColumn(tableName: string, colName: string): boolean {
   if (tableName === 'system_settings' && colName === 'id') {
     return true;
   }
+  if (tableName === 'system_triggers' && colName === 'webhook_secret') {
+    return true;
+  }
   return tableName === 'system_users' && colName === 'password';
 }
 

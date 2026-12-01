@@ -1062,6 +1062,16 @@ export function createMcpServer(deps: McpServerDependencies): McpServer {
         if (!deps.config.enableSystemTables || !deps.triggerService) {
           throw new AppError('NOT_FOUND');
         }
+        if (!actor.isAdmin) {
+          const autoDecision = await deps.accessGate.authorizeTableAction(
+            actor,
+            'system_automations',
+            'create',
+          );
+          if (!autoDecision.allowed) {
+            throw new AppError('NOT_FOUND');
+          }
+        }
         const idOrSlug = requireNonEmptyStringArg(args, 'idOrSlug');
         const payload =
           args.payload === undefined || args.payload === null
@@ -1071,6 +1081,7 @@ export function createMcpServer(deps: McpServerDependencies): McpServer {
           idOrSlug,
           actor,
           body: payload,
+          enforceAutomationPolicy: true,
         });
         return { data: result.data };
       }
@@ -1078,6 +1089,16 @@ export function createMcpServer(deps: McpServerDependencies): McpServer {
       case 'retry_job': {
         if (!deps.config.enableSystemTables || !deps.triggerService) {
           throw new AppError('NOT_FOUND');
+        }
+        if (!actor.isAdmin) {
+          const jobsDecision = await deps.accessGate.authorizeTableAction(
+            actor,
+            'system_jobs',
+            'update',
+          );
+          if (!jobsDecision.allowed) {
+            throw new AppError('NOT_FOUND');
+          }
         }
         const id = requireNonEmptyStringArg(args, 'id');
         const retried = await deps.triggerService.retryJob(actor, id);

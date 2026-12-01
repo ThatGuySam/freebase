@@ -195,9 +195,55 @@ function sanitizeInputRow(
     if (isConcealedTriggerColumn(tableSchema.name, key)) {
       continue;
     }
-    setSafeObjectProperty(result, key, value);
+    const col = tableSchema.columns.get(key);
+    setSafeObjectProperty(result, key, normalizeTriggerScalarValue(value, col));
   }
   return result;
+}
+
+function normalizeTriggerScalarValue(
+  value: unknown,
+  col: ColumnSchema | undefined,
+): unknown {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (value === null) {
+    return null;
+  }
+  if (value instanceof Date) {
+    return Number.isFinite(value.getTime()) ? value.toISOString() : null;
+  }
+  if (typeof value === 'bigint') {
+    return value.toString();
+  }
+  if (col?.isLargeInteger) {
+    if (Array.isArray(value)) {
+      return (value as unknown[]).map((item) => {
+        if (item === null || item === undefined) {
+          return null;
+        }
+        if (
+          typeof item === 'string' ||
+          typeof item === 'number' ||
+          typeof item === 'bigint' ||
+          typeof item === 'boolean'
+        ) {
+          return String(item);
+        }
+        return JSON.stringify(item);
+      });
+    }
+    if (typeof value === 'number' || typeof value === 'boolean') {
+      return String(value);
+    }
+  }
+  if (Array.isArray(value)) {
+    return (value as unknown[]).map((item) =>
+      normalizeTriggerScalarValue(item, undefined),
+    );
+  }
+  return value;
 }
 
 function buildUnmaskedScalarProjection(
@@ -382,9 +428,8 @@ interface EvaluateRowViaSqlParams {
 async function evaluateRowViaSql(
   params: EvaluateRowViaSqlParams,
 ): Promise<Record<string, unknown> | null> {
-  const runInExecutor = async (
+  const buildAndExecuteProjection = async (
     exec: KyselyExecutor,
-    useSavepoint: boolean,
   ): Promise<Record<string, unknown> | null> => {
     const rootAlias = '__root';
     const wherePredicates: Expression<SqlBool>[] = [];
@@ -468,56 +513,59 @@ async function evaluateRowViaSql(
         (pk) => params.sanitizedRow[pk] !== undefined && params.sanitizedRow[pk] !== null,
       );
 
-    const executeProjectionSelect = async (): Promise<Record<string, unknown> | null> => {
-      if (canQueryPhysicalRowByPk) {
-        const pkPredicates = params.tableSchema.primaryKey.map(
-          (pk) => sql<SqlBool>`${sql.id(rootAlias, pk)} = ${params.sanitizedRow[pk]}`,
-        );
-        const allPreds = [...pkPredicates, ...wherePredicates];
-        const res = await sql<{ __row: Record<string, unknown> | string }>`
-          SELECT ${rowJsonSql} AS ${sql.id('__row')}
-          FROM ${sql.id(params.tableSchema.schemaName, params.tableSchema.name)} AS ${sql.id(rootAlias)}
-          WHERE ${sql.join(allPreds, sql` AND `)}
-          LIMIT 1
-        `.execute(exec);
-
-        const first = res.rows[0];
-        return first ? extractJsonObject(first.__row) : null;
-      }
-
-      const recordJson = JSON.stringify(params.sanitizedRow);
-      const whereClause =
-        wherePredicates.length > 0
-          ? sql` WHERE ${sql.join(wherePredicates, sql` AND `)}`
-          : sql``;
-
+    if (canQueryPhysicalRowByPk) {
+      const pkPredicates = params.tableSchema.primaryKey.map(
+        (pk) => sql<SqlBool>`${sql.id(rootAlias, pk)} = ${params.sanitizedRow[pk]}`,
+      );
+      const allPreds = [...pkPredicates, ...wherePredicates];
       const res = await sql<{ __row: Record<string, unknown> | string }>`
         SELECT ${rowJsonSql} AS ${sql.id('__row')}
-        FROM jsonb_populate_record(
-          NULL::${sql.id(params.tableSchema.schemaName, params.tableSchema.name)},
-          ${recordJson}::jsonb
-        ) AS ${sql.id(rootAlias)}${whereClause}
+        FROM ${sql.id(params.tableSchema.schemaName, params.tableSchema.name)} AS ${sql.id(rootAlias)}
+        WHERE ${sql.join(allPreds, sql` AND `)}
         LIMIT 1
       `.execute(exec);
 
       const first = res.rows[0];
       return first ? extractJsonObject(first.__row) : null;
-    };
+    }
 
+    const recordJson = JSON.stringify(params.sanitizedRow);
+    const whereClause =
+      wherePredicates.length > 0
+        ? sql` WHERE ${sql.join(wherePredicates, sql` AND `)}`
+        : sql``;
+
+    const res = await sql<{ __row: Record<string, unknown> | string }>`
+      SELECT ${rowJsonSql} AS ${sql.id('__row')}
+      FROM jsonb_populate_record(
+        NULL::${sql.id(params.tableSchema.schemaName, params.tableSchema.name)},
+        ${recordJson}::jsonb
+      ) AS ${sql.id(rootAlias)}${whereClause}
+      LIMIT 1
+    `.execute(exec);
+
+    const first = res.rows[0];
+    return first ? extractJsonObject(first.__row) : null;
+  };
+
+  const runInExecutor = async (
+    exec: KyselyExecutor,
+    useSavepoint: boolean,
+  ): Promise<Record<string, unknown> | null> => {
     if (!useSavepoint) {
-      return executeProjectionSelect();
+      return buildAndExecuteProjection(exec);
     }
 
     nextSavepointSeq = (nextSavepointSeq + 1) % 1_000_000;
-    const spName = `__baas_trg_sp_${nextSavepointSeq}`;
-    await sql`SAVEPOINT ${sql.raw(spName)}`.execute(exec);
+    const spIdent = sql.id(`__baas_trg_sp_${nextSavepointSeq}`);
+    await sql`SAVEPOINT ${spIdent}`.execute(exec);
     try {
-      const projected = await executeProjectionSelect();
-      await sql`RELEASE SAVEPOINT ${sql.raw(spName)}`.execute(exec);
+      const projected = await buildAndExecuteProjection(exec);
+      await sql`RELEASE SAVEPOINT ${spIdent}`.execute(exec);
       return projected;
     } catch (err) {
-      await sql`ROLLBACK TO SAVEPOINT ${sql.raw(spName)}`.execute(exec);
-      await sql`RELEASE SAVEPOINT ${sql.raw(spName)}`.execute(exec);
+      await sql`ROLLBACK TO SAVEPOINT ${spIdent}`.execute(exec);
+      await sql`RELEASE SAVEPOINT ${spIdent}`.execute(exec);
       throw err;
     }
   };

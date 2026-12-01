@@ -1792,9 +1792,11 @@ function buildSystemAutomationsInvokePathItem(): Record<string, unknown> {
             },
           },
         },
-        '401': errorResponseRef('Authentication or valid automation secret required'),
         '404': errorResponseRef(
           'Automation endpoint not found, disabled, or access denied',
+        ),
+        '409': errorResponseRef(
+          'Trigger chain depth exceeded or automation already in active chain',
         ),
         '502': errorResponseRef('Upstream target URL returned a non-2xx response'),
         '504': errorResponseRef('Upstream target URL timed out'),
