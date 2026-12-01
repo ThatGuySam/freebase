@@ -9,8 +9,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 
 - Instant REST API (`GET`, `POST`, `PATCH`, `DELETE`, `POST /system/batch`) for any Postgres 14+ table or view, with zero database setup.
-- Live admin schema builder (`/system/schema/*`) to create, rename, edit, and drop tables, fields, and relationships (`many-to-one`, `many-to-many`, `many-to-any`) with automatic foreign-key indexes and non-empty delete safety checks.
-- Single-query relational reads across parent, child, join-table, and polymorphic (`many-to-any`) links, plus all-or-nothing transactional nested writes.
+- Live admin schema builder (`/system/schema/*` and MCP schema tools) to inspect (`GET /system/schema`, `GET /system/schema/tables/:table`), create, rename, edit in place, and drop user tables, fields, and relationships (`many-to-one`, `many-to-many`, `polymorphic`) — plus custom columns and custom links on core `system_*` tables (`system_users`, `system_files`, `system_roles`) with built-in columns/links locked (`403 RESERVED_COLUMN`), `isSystem` column flags, automatic foreign-key indexes, and non-empty delete safety checks.
+- Single-query relational reads across parent, child, join-table, and `polymorphic` links, plus all-or-nothing transactional nested writes.
 - Plain JSON filter language (`_and`, `_or`, `_not`, `_equals`, `_contains`, `_in`, and dynamic `$CURRENT_USER` / `$NOW` values), sorting, offset and signed cursor paging, and grouped summaries.
 - Email/password sign-in, short-lived access tokens, revocable refresh sessions, password reset emails, and revocable `baas_...` API tokens (`POST /system/api-tokens`).
 - Default-deny, allow-only roles and policies stored in Postgres — supporting row filters, field allowlists, multi-rule column masking, and strict `404` responses to prevent existence leaks.

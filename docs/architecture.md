@@ -52,7 +52,7 @@ REST queries, row-level permission rules, filtered deletes, and future admin gri
 
 ### 6. Single-query nested and polymorphic joins
 
-Parent (`many-to-one`), child (`one-to-many`), join-table (`many-to-many`), and polymorphic (`many-to-any`) reads compile into correlated JSON subqueries inside a single SQL statement, chunking wide 60+ column tables automatically.
+Parent (`many-to-one`), child (`one-to-many`), join-table (`many-to-many`), and `polymorphic` reads compile into correlated JSON subqueries inside a single SQL statement, chunking wide 60+ column tables automatically.
 
 - **Real-world impact:** Fetching 50 projects with their authors, tags, and top 3 comments takes **1 database round-trip** instead of 151 queries, with exact per-link sorting, limits, and row/column permissions enforced at every hop.
 
@@ -120,10 +120,10 @@ Per-request SQL timeouts (`QUERY_TIMEOUT_MS`) stay scoped inside transactions ra
 
 ### Built and Verified Today (V1)
 
-Tested across Postgres 14, 16, and 17 with 302 automated unit and real-Postgres integration tests:
+Tested across Postgres 14, 16, and 17 with 305 automated unit and real-Postgres integration tests:
 
 - **Database & schema discovery:** Live table/view/key/enum/link introspection, missing FK index warnings, SSL + custom CA support, boot retries, pooler-safe timeouts, and zero-restart `POST /system/schema/refresh`.
-- **Schema Builder API (`/system/schema/*`):** Admin-only HTTP creation, renaming, editing, and deletion of tables, fields, and `many-to-one`, `many-to-many`, and `many-to-any` relationships — with automatic FK indexes and row-count delete brakes.
+- **Schema Builder API (`/system/schema/*`):** Admin-only HTTP & MCP creation, inspection (`GET /system/schema` & `GET /system/schema/tables/:table`), renaming, in-place editing, and deletion of user tables, columns, and `many-to-one`, `many-to-many`, and `polymorphic` relationships — plus custom columns and custom links on core `system_*` tables (`system_users`, `system_files`, `system_roles`) with built-in columns/links locked (`403 RESERVED_COLUMN`), `isSystem` column flags for the Admin UI, automatic FK indexes, and row-count delete brakes.
 - **Instant REST API:** Full CRUD, filter-based deletes (including two-key join tables), single-query nested & polymorphic reads, full-word camelCase filtering, multi-column sorting, signed `after` bookmarks, grouped math summaries, transactional nested writes with exact error paths, and `$ref` batch writes.
 - **Auth, permissions & deploy:** `system_*` users (`human` and `ai`), roles, and allow-only policies with per-rule column masking and after-save `checkFilter` rollback; first-boot admin; email + password login, single-use magic links, Google & GitHub redirect sign-in, and external Clerk & OIDC / JWKS company SSO token verification (`AUTH_EXTERNAL_ISSUERS`, `AUTH_EXTERNAL_AUDIENCE`) across REST and live WebSockets (with `system_identities` verified-email auto-linking and configurable `invite_only` vs `open` sign-up); rotating refresh sessions, password reset emails, and revocable `baas_...` API tokens (`system_api_tokens`); caller-scoped OpenAPI + `/system/docs`; production Alpine `Dockerfile`.
 - **AI / MCP Server (`/system/mcp` & `@baas/mcp`):** Built-in Streamable HTTP MCP endpoint plus standalone zero-dependency stdio runner (`packages/mcp`) authenticating strictly as `"ai"` users via `baas_...` API tokens, scoping listed tools and schema visibility to that AI user's live policies, and enforcing `confirmDelete: true` brakes on destructive actions.
@@ -136,8 +136,7 @@ Tested across Postgres 14, 16, and 17 with 302 automated unit and real-Postgres 
 
 These plug into the existing access gate and post-write hooks without changing how tables or policies work:
 
-- **Schema Metadata Tables (`system_columns` & `system_relations`):** Auto-synced column and relationship metadata rows storing formatting, validation, and Admin UI display settings while keeping Postgres as the source of truth.
-- **Admin UI & Docs Site:** Spreadsheet data grid, visual schema editor, browser policy management, and hosted docs site.
+- **Admin UI & Docs Site:** Spreadsheet data grid, visual ERD schema editor, browser policy management, and hosted docs site.
 
 ## Next Steps
 

@@ -1,5 +1,5 @@
 import { sql } from 'kysely';
-import { INTERNAL_SYSTEM_TABLES } from '../access/access-gate.js';
+import { INTERNAL_SYSTEM_TABLES, isWriteOnlyColumn } from '../access/access-gate.js';
 import type { ServerConfig } from '../config/server-config.js';
 import type { DatabaseClient } from '../db/database-types.js';
 import { hashPassword } from './password-hash.js';
@@ -37,6 +37,138 @@ const NON_SYNCED_SYSTEM_TABLE_NAMES: ReadonlySet<string> = new Set([
 export function isSystemTablesSyncedTableName(tableName: string): boolean {
   const lower = tableName.toLowerCase();
   return !INTERNAL_SYSTEM_TABLES.has(lower) && !NON_SYNCED_SYSTEM_TABLE_NAMES.has(lower);
+}
+
+export const EXTENSIBLE_SYSTEM_TABLES: ReadonlySet<string> = new Set([
+  'system_users',
+  'system_files',
+  'system_roles',
+]);
+
+export const BUILTIN_SYSTEM_TABLE_COLUMNS: ReadonlyMap<
+  string,
+  ReadonlySet<string>
+> = new Map([
+  [
+    'system_users',
+    new Set([
+      'id',
+      'email',
+      'password_hash',
+      'kind',
+      'is_admin',
+      'status',
+      'created_at',
+      'updated_at',
+    ]),
+  ],
+  ['system_roles', new Set(['id', 'name', 'description', 'created_at'])],
+  [
+    'system_files',
+    new Set([
+      'id',
+      'storage',
+      'storage_key',
+      'filename_download',
+      'title',
+      'mime_type',
+      'size_bytes',
+      'checksum_sha256',
+      'uploaded_by',
+      'metadata',
+      'created_at',
+      'updated_at',
+    ]),
+  ],
+]);
+
+export const VIRTUAL_SYSTEM_TABLE_FIELDS: ReadonlyMap<
+  string,
+  ReadonlySet<string>
+> = new Map([
+  ['system_users', new Set(['password'])],
+  ['system_triggers', new Set(['webhook_secret'])],
+]);
+
+export const BUILTIN_SYSTEM_TABLE_RELATIONS: ReadonlyMap<
+  string,
+  ReadonlySet<string>
+> = new Map([
+  [
+    'system_users',
+    new Set([
+      'system_roles',
+      'system_policies',
+      'system_files',
+      'system_user_roles',
+      'system_user_policies',
+      'system_api_tokens',
+      'system_triggers',
+      'system_emails',
+      'system_jobs_by_actor_user_id',
+      'system_jobs_by_target_user_id',
+    ]),
+  ],
+  ['system_files', new Set(['system_users_uploaded_by'])],
+  [
+    'system_roles',
+    new Set([
+      'system_users',
+      'system_policies',
+      'system_user_roles',
+      'system_role_policies',
+    ]),
+  ],
+]);
+
+/**
+ * Checks whether `tableName` is an extensible system table using an exact canonical lowercase match.
+ */
+export function isExtensibleSystemTable(tableName: string): boolean {
+  return EXTENSIBLE_SYSTEM_TABLES.has(tableName);
+}
+
+export function isVirtualSystemField(tableName: string, fieldName: string): boolean {
+  return (
+    VIRTUAL_SYSTEM_TABLE_FIELDS.get(tableName.toLowerCase())?.has(
+      fieldName.toLowerCase(),
+    ) === true
+  );
+}
+
+export function isBuiltInSystemRelation(
+  tableName: string,
+  relationName: string,
+): boolean {
+  return (
+    BUILTIN_SYSTEM_TABLE_RELATIONS.get(tableName.toLowerCase())?.has(
+      relationName.toLowerCase(),
+    ) === true
+  );
+}
+
+export function isBuiltInSystemColumn(tableName: string, columnName: string): boolean {
+  const lowerTable = tableName.toLowerCase();
+  if (!lowerTable.startsWith('system_')) {
+    return false;
+  }
+  const builtInSet = BUILTIN_SYSTEM_TABLE_COLUMNS.get(lowerTable);
+  if (builtInSet) {
+    return builtInSet.has(columnName.toLowerCase());
+  }
+  return true;
+}
+
+export function isReservedSystemColumnOrVirtualField(
+  tableName: string,
+  fieldName: string,
+): boolean {
+  return (
+    isBuiltInSystemColumn(tableName, fieldName) ||
+    isWriteOnlyColumn(tableName, fieldName) ||
+    isVirtualSystemField(tableName, fieldName) ||
+    isBuiltInSystemRelation(tableName, fieldName)
+  );
 }
 
 export interface SystemUserRow {

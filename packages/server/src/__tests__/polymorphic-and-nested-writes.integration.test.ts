@@ -73,7 +73,7 @@ function defined<T>(
   return value;
 }
 
-describe('Polymorphic Relations (many-to-any) & Transactional Nested Writes Integration Suite', () => {
+describe('Polymorphic Relations (polymorphic) & Transactional Nested Writes Integration Suite', () => {
   let pg: TestPostgresInstance;
   let server: BaasServerInstance;
   let adminToken = '';
@@ -198,7 +198,7 @@ describe('Polymorphic Relations (many-to-any) & Transactional Nested Writes Inte
     writeEventBatches.length = 0;
   });
 
-  describe('Part 1: Many-to-Any (Polymorphic) Relations', () => {
+  describe('Part 1: Polymorphic Relations', () => {
     it('protects system_relations as an internal system table and creates activity_logs.subject via POST /system/schema/relationships', async () => {
       // system_relations must be concealed from all direct REST routes and OpenAPI
       const getSysRel = await request(server.app)
@@ -228,7 +228,7 @@ describe('Polymorphic Relations (many-to-any) & Transactional Nested Writes Inte
         .post('/system/schema/relationships')
         .set('Authorization', `Bearer ${adminToken}`)
         .send({
-          kind: 'many-to-any',
+          kind: 'polymorphic',
           name: 'bad_ref',
           sourceTable: 'activity_logs',
           allowedTables: ['system_sessions'],
@@ -241,7 +241,7 @@ describe('Polymorphic Relations (many-to-any) & Transactional Nested Writes Inte
         .post('/system/schema/relationships')
         .set('Authorization', `Bearer ${adminToken}`)
         .send({
-          kind: 'many-to-any',
+          kind: 'polymorphic',
           name: 'bad_composite',
           sourceTable: 'activity_logs',
           allowedTables: ['post_tags'],
@@ -253,7 +253,7 @@ describe('Polymorphic Relations (many-to-any) & Transactional Nested Writes Inte
         .post('/system/schema/relationships')
         .set('Authorization', `Bearer ${adminToken}`)
         .send({
-          kind: 'many-to-any',
+          kind: 'polymorphic',
           name: 'subject',
           sourceTable: 'activity_logs',
           allowedTables: [
@@ -271,7 +271,7 @@ describe('Polymorphic Relations (many-to-any) & Transactional Nested Writes Inte
       const createdRel = (createRelRes.body as SingleResponse<CreateRelationshipResult>)
         .data;
       expect(createdRel).toMatchObject({
-        kind: 'many-to-any',
+        kind: 'polymorphic',
         name: 'subject',
         sourceTable: 'activity_logs',
         typeColumn: 'subject_table',
@@ -284,7 +284,7 @@ describe('Polymorphic Relations (many-to-any) & Transactional Nested Writes Inte
           'invoices',
           'enum_tickets',
         ],
-        constraintName: 'activity_logs_subject_m2a_check',
+        constraintName: 'activity_logs_subject_poly_check',
       });
 
       // Verify composite index (subject_table, subject_id) was created
@@ -297,7 +297,7 @@ describe('Polymorphic Relations (many-to-any) & Transactional Nested Writes Inte
       `);
       expect(idxCheck.rows.length).toBeGreaterThanOrEqual(1);
 
-      // Verify /system/schema exposes the many-to-any relation while hiding system_relations
+      // Verify /system/schema exposes the polymorphic relation while hiding system_relations
       const schemaSnapRes = await request(server.app)
         .get('/system/schema')
         .set('Authorization', `Bearer ${adminToken}`);
@@ -307,7 +307,7 @@ describe('Polymorphic Relations (many-to-any) & Transactional Nested Writes Inte
 
       const activityMeta = defined(snap.tables.find((t) => t.name === 'activity_logs'));
       expect(activityMeta.relations).toContainEqual({
-        kind: 'many-to-any',
+        kind: 'polymorphic',
         name: 'subject',
         sourceTable: 'activity_logs',
         typeColumn: 'subject_table',
@@ -399,7 +399,7 @@ describe('Polymorphic Relations (many-to-any) & Transactional Nested Writes Inte
       // Inject dirty/malformed rows directly into activity_logs via raw SQL
       // (temporarily dropping the check constraint, inserting malformed IDs, and testing reads & filters!)
       await pg.pool.query(`
-        ALTER TABLE activity_logs DROP CONSTRAINT activity_logs_subject_m2a_check;
+        ALTER TABLE activity_logs DROP CONSTRAINT activity_logs_subject_poly_check;
 
         INSERT INTO activity_logs (action, subject_table, subject_id) VALUES
           ('dirty_uuid', 'customers', 'not-a-uuid'),
@@ -579,7 +579,7 @@ describe('Polymorphic Relations (many-to-any) & Transactional Nested Writes Inte
       await pg.pool.query(`
         DELETE FROM activity_logs WHERE action LIKE 'dirty_%';
         ALTER TABLE activity_logs
-          ADD CONSTRAINT activity_logs_subject_m2a_check
+          ADD CONSTRAINT activity_logs_subject_poly_check
           CHECK (
             (subject_table IS NULL AND subject_id IS NULL)
             OR (
@@ -1120,7 +1120,7 @@ describe('Polymorphic Relations (many-to-any) & Transactional Nested Writes Inte
         .post('/system/schema/relationships')
         .set('Authorization', `Bearer ${adminToken}`)
         .send({
-          kind: 'many-to-any',
+          kind: 'polymorphic',
           name: 'target',
           sourceTable: 'temp_pins',
           allowedTables: ['temp_notes'],
@@ -1158,7 +1158,7 @@ describe('Polymorphic Relations (many-to-any) & Transactional Nested Writes Inte
       });
 
       // Rename `typeColumn` (`target_table` -> `ref_kind`) and `keyColumn` (`target_id` -> `ref_key`) via PATCH /fields/:field
-      // Verify `system_relations` and `_m2a_check` constraint stay synced and block non-text type changes & colliding column names!
+      // Verify `system_relations` and `_poly_check` constraint stay synced and block non-text type changes & colliding column names!
       const badTypeChange = await request(server.app)
         .patch('/system/schema/tables/temp_pins/fields/target_id')
         .set('Authorization', `Bearer ${adminToken}`)
@@ -1195,7 +1195,7 @@ describe('Polymorphic Relations (many-to-any) & Transactional Nested Writes Inte
         target: { _table: 'renamed_notes', id: noteId, body: 'Pinned note' },
       });
 
-      // Rebuilt `_m2a_check` constraint still rejects invalid target table on renamed columns
+      // Rebuilt `_poly_check` constraint still rejects invalid target table on renamed columns
       await expect(
         pg.pool.query(
           `INSERT INTO temp_pins (label, ref_kind, ref_key) VALUES ('Bad', 'not_allowed', '1')`,

@@ -21,7 +21,7 @@ import type {
 import { AppError } from '../errors/app-error.js';
 import type {
   ColumnSchema,
-  ManyToAnyRelation,
+  PolymorphicRelation,
   TableSchema,
 } from '../schema/schema-types.js';
 
@@ -40,13 +40,13 @@ export interface ExtendedCompileFilterContext extends CompileFilterContext {
    */
   now?: Date;
   /**
-   * Set when compiling the immediate inner filter of a `many-to-any` relation
+   * Set when compiling the immediate inner filter of a `polymorphic` relation
    * against one specific target table so `_table` pseudo-field comparisons work.
    */
   polymorphicTargetTableName?: string;
   /**
    * When true, fields/relations that belong to sibling target tables in a
-   * `many-to-any` relation evaluate to `false` on targets that lack them
+   * `polymorphic` relation evaluate to `false` on targets that lack them
    * (after cross-target validation has already verified at least one readable target exposes them).
    */
   lenientPolymorphicFieldCheck?: boolean;
@@ -728,8 +728,8 @@ async function compileRelationNode(
     return toSafeExpression(sql<SqlBool>`false`);
   }
 
-  if (relation.kind === 'many-to-any') {
-    return compileManyToAnyRelationNode(
+  if (relation.kind === 'polymorphic') {
+    return compilePolymorphicRelationNode(
       node,
       relation,
       table,
@@ -888,7 +888,7 @@ interface PermittedPolymorphicTarget {
 function canReadPolymorphicSourceColumns(
   sourceTable: TableSchema,
   sourceDecision: AccessDecision,
-  relation: ManyToAnyRelation,
+  relation: PolymorphicRelation,
 ): boolean {
   if (!sourceDecision.allowed) {
     return false;
@@ -906,9 +906,9 @@ function canReadPolymorphicSourceColumns(
   );
 }
 
-async function compileManyToAnyRelationNode(
+async function compilePolymorphicRelationNode(
   node: RelationFilterNode,
-  relation: ManyToAnyRelation,
+  relation: PolymorphicRelation,
   sourceTable: TableSchema,
   nextDepth: number,
   maxDepth: number,
@@ -1166,7 +1166,7 @@ async function validatePolymorphicFilterFields(
           continue;
         }
 
-        if (subRel.kind === 'many-to-any') {
+        if (subRel.kind === 'polymorphic') {
           if (!canReadPolymorphicSourceColumns(table, decision, subRel)) {
             continue;
           }

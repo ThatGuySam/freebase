@@ -1,20 +1,12 @@
+---
+AI Instructions: Always use the same short, punchy - plain Enlgish writing style you see in the doc.
+---
+
 # TODO
 
 > Session rules: `.cursor/rules/TODO.md` · Vision & specs: `docs/architecture.md` · Done: `TODO-DONE.md`
 
 # V1: Public Release Checklist
-
-### Schema Metadata Tables (`system_columns` & `system_relations`)
-
-> goal: Keep Postgres as the source of truth for structure, while platform and Admin UI settings live as synced `system_*` rows.
-
-- [ ] Add auto-synced `system_columns` table
-  - [ ] mirrors Postgres columns
-  - [ ] stores formatting, validation, and column-level settings
-- [ ] Expand `system_relations` beyond polymorphic links
-  - [ ] mirrors every discovered foreign key and join table
-  - [ ] stores display and Admin UI settings per link
-        Definition of Done: Boot, Schema Builder edits, and `/system/schema/refresh` keep `system_tables`, `system_columns`, and `system_relations` in lockstep with Postgres, and `GET /system/schema` surfaces their settings.
 
 ### Admin UI & Docs Site
 
@@ -70,7 +62,7 @@
 > goal: Clean up awkward names so the API reads like plain English and matches Postgres 1-to-1.
 
 - [ ] Rename "fields" to "columns" everywhere to match Postgres
-- [ ] Swap jargon (`filename_download` -> `original_filename`, `many-to-any` -> `polymorphic`, etc.)
+- [ ] Swap jargon (`filename_download` -> `original_filename`, etc.)
 - [ ] Pick one style for system routes (no more mixing `api-tokens` and `api_tokens`)
 - [ ] Simplify nested queries (swap `deep` + underscores for a clean `include` style)
 - [ ] Tidy up polymorphic selection and pagination flags (`count` / `cursor`)
@@ -82,6 +74,9 @@
 
 > goal: Gut-check the big ideas before building — decide what gets a spec, what gets parked, and what gets cut.
 
+- [ ] **Column validation & cell rules**
+  - rules for what a column can hold (formats, ranges, choices)
+  - conditional rules based on other columns or row state
 - [ ] **Rate Limiting**
 - [ ] **Temporary access & approval flows**
   - expiring role and policy grants (`expires_at`) with automatic live WebSocket cutoff
@@ -101,8 +96,6 @@
   - figure out what else in the API needs rebranding
 - [ ] **Platform extensibility**
   - keep adding new services, system tables, and UIs dead simple
-  - let users add custom columns to `system_` tables
-  - lock built-in columns so nobody (even admins) can delete them
 - [ ] **Dev-to-prod workflow**
   - smooth schema migrations across environments
   - git-tracked `system_` config export/import (CLI, API, or MCP)

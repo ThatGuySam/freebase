@@ -1,3 +1,6 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { startTestPostgres, type TestPostgresInstance } from '@baas/test-harness';
@@ -11,6 +14,7 @@ import {
   type ManagedColumnMetadata,
   type ManagedSchemaSnapshot,
   type ManagedTableMetadata,
+  type UpdateRelationshipResult,
 } from '../index.js';
 
 interface ApiItemResponse<T = Record<string, unknown>> {
@@ -125,6 +129,53 @@ interface ConcurrentMetricRow {
   } | null;
 }
 
+interface ExtendedUserRow {
+  id: string;
+  email: string | null;
+  bio?: string | null;
+  plan_tier?: string;
+  primary_role_id?: string | null;
+  password_id?: string | null;
+  primary_role?: {
+    name: string;
+    badge_color: string | null;
+  } | null;
+}
+
+interface ExtendedFileRow {
+  id: string;
+  filename_download: string;
+  alt_text?: string | null;
+  folder?: string;
+  attached_to_table?: string | null;
+  attached_to_id?: string | null;
+}
+
+interface ExtendedRoleRow {
+  id: string;
+  name: string;
+  description: string | null;
+  badge_color?: string | null;
+}
+
+interface RelAuthorRow {
+  id: string;
+  name: string;
+}
+
+interface RelBookRow {
+  id: string;
+  title: string;
+  author_id?: string | null;
+}
+
+interface RelAuditRow {
+  id: string;
+  action: string;
+  item_table: string | null;
+  item_id: string | null;
+}
+
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function readBody<T>(res: { body: T }): T {
@@ -134,6 +185,7 @@ function readBody<T>(res: { body: T }): T {
 describe('Schema Builder API (/system/schema/*) Real-Postgres Integration', () => {
   let pg: TestPostgresInstance;
   let server: BaasServerInstance;
+  let storageDir = '';
 
   let adminToken = '';
   let adminUserId = '';
@@ -145,6 +197,7 @@ describe('Schema Builder API (/system/schema/*) Real-Postgres Integration', () =
   let customerFkConstraintName = '';
 
   beforeAll(async () => {
+    storageDir = await mkdtemp(path.join(os.tmpdir(), 'baas-schema-storage-'));
     pg = await startTestPostgres();
 
     server = await createBaasServer({
@@ -155,6 +208,7 @@ describe('Schema Builder API (/system/schema/*) Real-Postgres Integration', () =
         adminEmail: 'schema-admin@example.com',
         adminPassword: 'admin-strong-password-123',
         emailTransport: 'log',
+        storageLocalDir: storageDir,
         logRequests: false,
       },
     });
@@ -192,7 +246,13 @@ describe('Schema Builder API (/system/schema/*) Real-Postgres Integration', () =
     try {
       await (server as BaasServerInstance | undefined)?.stop();
     } finally {
-      await (pg as TestPostgresInstance | undefined)?.stop();
+      try {
+        await (pg as TestPostgresInstance | undefined)?.stop();
+      } finally {
+        if (storageDir.length > 0) {
+          await rm(storageDir, { recursive: true, force: true });
+        }
+      }
     }
   });
 
@@ -206,6 +266,9 @@ describe('Schema Builder API (/system/schema/*) Real-Postgres Integration', () =
       for (const headers of authHeaders) {
         const responses = await Promise.all([
           request(server.app).get('/system/schema').set(headers),
+          request(server.app)
+            .get('/system/schema/tables/unauthorized_table')
+            .set(headers),
           request(server.app)
             .post('/system/schema/tables')
             .set(headers)
@@ -234,6 +297,10 @@ describe('Schema Builder API (/system/schema/*) Real-Postgres Integration', () =
             sourceColumn: 'b_id',
             targetTable: 'b',
           }),
+          request(server.app)
+            .patch('/system/schema/relationships/a/a_b_id_fkey')
+            .set(headers)
+            .send({ onDelete: 'cascade' }),
           request(server.app)
             .delete('/system/schema/relationships/a/a_b_id_fkey')
             .set(headers),
@@ -276,7 +343,8 @@ describe('Schema Builder API (/system/schema/*) Real-Postgres Integration', () =
       expect(triggerColumnNames).not.toContain('webhook_secret_hash');
     });
 
-    it('rejects creating, renaming, altering, or deleting system_* tables with 403 RESERVED_TABLE', async () => {
+    it('enforces 403 RESERVED_TABLE on non-extensible system_* tables and table DDL, and 403 RESERVED_COLUMN on built-in/virtual columns and built-in relationships', async () => {
+      // 1. 403 RESERVED_TABLE: creating system_audit_trail, renaming system_users, deleting system_users
       const createSysRes = await request(server.app)
         .post('/system/schema/tables')
         .set('Authorization', `Bearer ${adminToken}`)
@@ -291,38 +359,101 @@ describe('Schema Builder API (/system/schema/*) Real-Postgres Integration', () =
       expect(renameSysRes.status).toBe(403);
       expect(readBody<ApiErrorResponse>(renameSysRes).error.code).toBe('RESERVED_TABLE');
 
-      const addFieldSysRes = await request(server.app)
-        .post('/system/schema/tables/system_users/fields')
-        .set('Authorization', `Bearer ${adminToken}`)
-        .send({ name: 'nickname', type: 'text' });
-      expect(addFieldSysRes.status).toBe(403);
-      expect(readBody<ApiErrorResponse>(addFieldSysRes).error.code).toBe(
-        'RESERVED_TABLE',
-      );
-
-      const updateFieldSysRes = await request(server.app)
-        .patch('/system/schema/tables/system_users/fields/email')
-        .set('Authorization', `Bearer ${adminToken}`)
-        .send({ nullable: false });
-      expect(updateFieldSysRes.status).toBe(403);
-      expect(readBody<ApiErrorResponse>(updateFieldSysRes).error.code).toBe(
-        'RESERVED_TABLE',
-      );
-
-      const deleteFieldSysRes = await request(server.app)
-        .delete('/system/schema/tables/system_users/fields/email?confirmDelete=true')
-        .set('Authorization', `Bearer ${adminToken}`);
-      expect(deleteFieldSysRes.status).toBe(403);
-      expect(readBody<ApiErrorResponse>(deleteFieldSysRes).error.code).toBe(
-        'RESERVED_TABLE',
-      );
-
       const deleteSysRes = await request(server.app)
         .delete('/system/schema/tables/system_users')
         .set('Authorization', `Bearer ${adminToken}`)
         .send({ confirmDelete: true, cascade: true });
       expect(deleteSysRes.status).toBe(403);
       expect(readBody<ApiErrorResponse>(deleteSysRes).error.code).toBe('RESERVED_TABLE');
+
+      // 2. 403 RESERVED_TABLE: adding/updating/deleting fields or creating/updating/deleting relationships
+      //    on non-extensible system_* tables (system_policies, system_triggers, system_sessions)
+      const nonExtensibleTables = [
+        'system_policies',
+        'system_triggers',
+        'system_sessions',
+      ];
+      for (const sysTable of nonExtensibleTables) {
+        const reservedTableResList = await Promise.all([
+          request(server.app)
+            .post(`/system/schema/tables/${sysTable}/fields`)
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ name: 'custom_note', type: 'text' }),
+          request(server.app)
+            .patch(`/system/schema/tables/${sysTable}/fields/id`)
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ nullable: true }),
+          request(server.app)
+            .delete(`/system/schema/tables/${sysTable}/fields/id?confirmDelete=true`)
+            .set('Authorization', `Bearer ${adminToken}`),
+          request(server.app)
+            .post('/system/schema/relationships')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({
+              kind: 'many-to-one',
+              sourceTable: sysTable,
+              sourceColumn: 'owner_id',
+              targetTable: 'system_users',
+            }),
+          request(server.app)
+            .patch(`/system/schema/relationships/${sysTable}/${sysTable}_user_id_fkey`)
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ onDelete: 'cascade' }),
+          request(server.app)
+            .delete(`/system/schema/relationships/${sysTable}/${sysTable}_user_id_fkey`)
+            .set('Authorization', `Bearer ${adminToken}`),
+        ]);
+
+        for (const res of reservedTableResList) {
+          expect(res.status).toBe(403);
+          expect(readBody<ApiErrorResponse>(res).error.code).toBe('RESERVED_TABLE');
+        }
+      }
+
+      // 3. 403 RESERVED_COLUMN: built-in column (`email`, `id`), write-only (`password_hash`),
+      //    virtual field (`password`), and built-in FK (`system_files_uploaded_by_fkey`)
+      const postReservedColFields = ['email', 'password_hash', 'password'];
+      for (const col of postReservedColFields) {
+        const res = await request(server.app)
+          .post('/system/schema/tables/system_users/fields')
+          .set('Authorization', `Bearer ${adminToken}`)
+          .send({ name: col, type: 'text' });
+        expect(res.status).toBe(403);
+        expect(readBody<ApiErrorResponse>(res).error.code).toBe('RESERVED_COLUMN');
+      }
+
+      const patchAndDeleteReservedCols = ['email', 'id', 'password_hash', 'password'];
+      for (const col of patchAndDeleteReservedCols) {
+        const patchRes = await request(server.app)
+          .patch(`/system/schema/tables/system_users/fields/${col}`)
+          .set('Authorization', `Bearer ${adminToken}`)
+          .send({ nullable: true });
+        expect(patchRes.status).toBe(403);
+        expect(readBody<ApiErrorResponse>(patchRes).error.code).toBe('RESERVED_COLUMN');
+
+        const delRes = await request(server.app)
+          .delete(`/system/schema/tables/system_users/fields/${col}?confirmDelete=true`)
+          .set('Authorization', `Bearer ${adminToken}`);
+        expect(delRes.status).toBe(403);
+        expect(readBody<ApiErrorResponse>(delRes).error.code).toBe('RESERVED_COLUMN');
+      }
+
+      const patchBuiltinFkRes = await request(server.app)
+        .patch('/system/schema/relationships/system_files/system_files_uploaded_by_fkey')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ onDelete: 'cascade' });
+      expect(patchBuiltinFkRes.status).toBe(403);
+      expect(readBody<ApiErrorResponse>(patchBuiltinFkRes).error.code).toBe(
+        'RESERVED_COLUMN',
+      );
+
+      const deleteBuiltinFkRes = await request(server.app)
+        .delete('/system/schema/relationships/system_files/system_files_uploaded_by_fkey')
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(deleteBuiltinFkRes.status).toBe(403);
+      expect(readBody<ApiErrorResponse>(deleteBuiltinFkRes).error.code).toBe(
+        'RESERVED_COLUMN',
+      );
     });
   });
 
@@ -1536,6 +1667,1055 @@ describe('Schema Builder API (/system/schema/*) Real-Postgres Integration', () =
           owner: { email: 'schema-admin@example.com' },
         },
       ]);
+    });
+  });
+
+  describe('9. Single-Table Inspection, Extensible System Tables, and In-Place Relationship Editing', () => {
+    it('inspects single tables via GET /system/schema/tables/:table with accurate isSystem column flags and conceals internal/invalid tables', async () => {
+      // 1. Extensible system tables: system_users, system_files, system_roles -> isSystem: true on all built-in columns
+      const [usersMetaRes, filesMetaRes, rolesMetaRes] = await Promise.all([
+        request(server.app)
+          .get('/system/schema/tables/system_users')
+          .set('Authorization', `Bearer ${adminToken}`),
+        request(server.app)
+          .get('/system/schema/tables/system_files')
+          .set('Authorization', `Bearer ${adminToken}`),
+        request(server.app)
+          .get('/system/schema/tables/system_roles')
+          .set('Authorization', `Bearer ${adminToken}`),
+      ]);
+
+      expect(usersMetaRes.status).toBe(200);
+      const usersMeta =
+        readBody<ApiItemResponse<ManagedTableMetadata>>(usersMetaRes).data;
+      expect(usersMeta.name).toBe('system_users');
+      expect(usersMeta.isSystem).toBe(true);
+      expect(usersMeta.columns.length).toBeGreaterThan(0);
+      expect(usersMeta.columns.map((c) => c.name)).toContain('email');
+      expect(usersMeta.columns.map((c) => c.name)).not.toContain('password_hash');
+      for (const col of usersMeta.columns) {
+        expect(col.isSystem).toBe(true);
+      }
+
+      expect(filesMetaRes.status).toBe(200);
+      const filesMeta =
+        readBody<ApiItemResponse<ManagedTableMetadata>>(filesMetaRes).data;
+      expect(filesMeta.name).toBe('system_files');
+      expect(filesMeta.isSystem).toBe(true);
+      expect(filesMeta.columns.length).toBeGreaterThan(0);
+      expect(filesMeta.columns.map((c) => c.name)).toContain('filename_download');
+      for (const col of filesMeta.columns) {
+        expect(col.isSystem).toBe(true);
+      }
+
+      expect(rolesMetaRes.status).toBe(200);
+      const rolesMeta =
+        readBody<ApiItemResponse<ManagedTableMetadata>>(rolesMetaRes).data;
+      expect(rolesMeta.name).toBe('system_roles');
+      expect(rolesMeta.isSystem).toBe(true);
+      expect(rolesMeta.columns.length).toBeGreaterThan(0);
+      expect(rolesMeta.columns.map((c) => c.name)).toContain('name');
+      for (const col of rolesMeta.columns) {
+        expect(col.isSystem).toBe(true);
+      }
+
+      // 2. User table: customers -> isSystem: false on ALL columns (including id, created_at, updated_at)
+      const customersMetaRes = await request(server.app)
+        .get('/system/schema/tables/customers')
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(customersMetaRes.status).toBe(200);
+      const customersMeta =
+        readBody<ApiItemResponse<ManagedTableMetadata>>(customersMetaRes).data;
+      expect(customersMeta.name).toBe('customers');
+      expect(customersMeta.isSystem).toBe(false);
+      const customerColNames = customersMeta.columns.map((c) => c.name);
+      expect(customerColNames).toEqual(
+        expect.arrayContaining(['id', 'created_at', 'updated_at', 'name', 'tier']),
+      );
+      for (const col of customersMeta.columns) {
+        expect(col.isSystem).toBe(false);
+      }
+
+      // 3. Internal tables & non-existent tables -> 404 NOT_FOUND
+      for (const hiddenOrMissing of [
+        'system_sessions',
+        'system_relations',
+        'does_not_exist_table',
+      ]) {
+        const notFoundRes = await request(server.app)
+          .get(`/system/schema/tables/${hiddenOrMissing}`)
+          .set('Authorization', `Bearer ${adminToken}`);
+        expect(notFoundRes.status).toBe(404);
+        expect(readBody<ApiErrorResponse>(notFoundRes).error.code).toBe('NOT_FOUND');
+      }
+
+      // 4. Invalid identifier -> 400 BAD_REQUEST
+      const badIdentRes = await request(server.app)
+        .get('/system/schema/tables/123-invalid-ident!')
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(badIdentRes.status).toBe(400);
+      expect(readBody<ApiErrorResponse>(badIdentRes).error.code).toBe('BAD_REQUEST');
+    });
+
+    it('supports custom columns & links on system_users, system_files, and system_roles with nullability/default guardrails, REST/upload/login/OpenAPI sync, virtual-field collision protection, and confirmDelete brakes', async () => {
+      // 1. 400 BAD_REQUEST when adding a non-nullable custom column without defaultValue
+      for (const sysTable of ['system_users', 'system_files', 'system_roles']) {
+        const badColRes = await request(server.app)
+          .post(`/system/schema/tables/${sysTable}/fields`)
+          .set('Authorization', `Bearer ${adminToken}`)
+          .send({ name: 'required_without_default', type: 'text', nullable: false });
+        expect(badColRes.status).toBe(400);
+        expect(readBody<ApiErrorResponse>(badColRes).error.code).toBe('BAD_REQUEST');
+      }
+
+      // 2. 400 BAD_REQUEST when creating non-nullable M2O or polymorphic relationship auto-creating columns on system_users
+      const nonNullM2oSysRes = await request(server.app)
+        .post('/system/schema/relationships')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          kind: 'many-to-one',
+          sourceTable: 'system_users',
+          sourceColumn: 'strict_role_id',
+          targetTable: 'system_roles',
+          nullable: false,
+        });
+      expect(nonNullM2oSysRes.status).toBe(400);
+      expect(readBody<ApiErrorResponse>(nonNullM2oSysRes).error.code).toBe('BAD_REQUEST');
+
+      const nonNullPolySysRes = await request(server.app)
+        .post('/system/schema/relationships')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          kind: 'polymorphic',
+          name: 'strict_poly_ref',
+          sourceTable: 'system_users',
+          allowedTables: ['system_roles'],
+          nullable: false,
+        });
+      expect(nonNullPolySysRes.status).toBe(400);
+      expect(readBody<ApiErrorResponse>(nonNullPolySysRes).error.code).toBe(
+        'BAD_REQUEST',
+      );
+
+      // 3. Add custom columns on system_users, system_files, and system_roles
+      const addBioRes = await request(server.app)
+        .post('/system/schema/tables/system_users/fields')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ name: 'bio', type: 'text', nullable: true });
+      expect(addBioRes.status).toBe(201);
+      expect(
+        readBody<ApiItemResponse<ManagedColumnMetadata>>(addBioRes).data.isSystem,
+      ).toBe(false);
+
+      const addPlanTierRes = await request(server.app)
+        .post('/system/schema/tables/system_users/fields')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          name: 'plan_tier',
+          type: 'enum',
+          enumValues: ['free', 'pro', 'enterprise'],
+          nullable: false,
+          defaultValue: 'free',
+        });
+      expect(addPlanTierRes.status).toBe(201);
+      const planTierMeta =
+        readBody<ApiItemResponse<ManagedColumnMetadata>>(addPlanTierRes).data;
+      expect(planTierMeta.isSystem).toBe(false);
+      expect(planTierMeta.nullable).toBe(false);
+      expect(planTierMeta.hasDefault).toBe(true);
+      expect(planTierMeta.enumValues).toEqual(['free', 'pro', 'enterprise']);
+
+      const addAltTextRes = await request(server.app)
+        .post('/system/schema/tables/system_files/fields')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ name: 'alt_text', type: 'text', nullable: true });
+      expect(addAltTextRes.status).toBe(201);
+
+      const addFolderRes = await request(server.app)
+        .post('/system/schema/tables/system_files/fields')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          name: 'folder',
+          type: 'text',
+          nullable: false,
+          defaultValue: 'general',
+        });
+      expect(addFolderRes.status).toBe(201);
+
+      const addBadgeColorRes = await request(server.app)
+        .post('/system/schema/tables/system_roles/fields')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ name: 'badge_color', type: 'text', nullable: true });
+      expect(addBadgeColorRes.status).toBe(201);
+
+      // 4. Verify PATCH /fields guardrails on system_users and system_files
+      const setBioNotNullRes = await request(server.app)
+        .patch('/system/schema/tables/system_users/fields/bio')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ nullable: false });
+      expect(setBioNotNullRes.status).toBe(400);
+      expect(readBody<ApiErrorResponse>(setBioNotNullRes).error.code).toBe('BAD_REQUEST');
+
+      const dropPlanDefaultRes = await request(server.app)
+        .patch('/system/schema/tables/system_users/fields/plan_tier')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ defaultValue: null });
+      expect(dropPlanDefaultRes.status).toBe(400);
+      expect(readBody<ApiErrorResponse>(dropPlanDefaultRes).error.code).toBe(
+        'BAD_REQUEST',
+      );
+
+      const changeFolderTypeRes = await request(server.app)
+        .patch('/system/schema/tables/system_files/fields/folder')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ type: 'integer' });
+      expect(changeFolderTypeRes.status).toBe(400);
+      expect(readBody<ApiErrorResponse>(changeFolderTypeRes).error.code).toBe(
+        'BAD_REQUEST',
+      );
+
+      for (const reservedNewName of ['password', 'email']) {
+        const renameReservedRes = await request(server.app)
+          .patch('/system/schema/tables/system_users/fields/bio')
+          .set('Authorization', `Bearer ${adminToken}`)
+          .send({ newName: reservedNewName });
+        expect(renameReservedRes.status).toBe(403);
+        expect(readBody<ApiErrorResponse>(renameReservedRes).error.code).toBe(
+          'RESERVED_COLUMN',
+        );
+      }
+
+      // 5. Verify GET /system/schema/tables/system_users reports isSystem: false on bio & plan_tier
+      const inspectUsersRes = await request(server.app)
+        .get('/system/schema/tables/system_users')
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(inspectUsersRes.status).toBe(200);
+      const inspectedUsers =
+        readBody<ApiItemResponse<ManagedTableMetadata>>(inspectUsersRes).data;
+      expect(inspectedUsers.columns.find((c) => c.name === 'bio')?.isSystem).toBe(false);
+      expect(inspectedUsers.columns.find((c) => c.name === 'plan_tier')?.isSystem).toBe(
+        false,
+      );
+      expect(inspectedUsers.columns.find((c) => c.name === 'email')?.isSystem).toBe(true);
+
+      // 6. End-to-end across POST/PATCH /system/users, POST /system/login, POST /system/files/upload,
+      //    POST/PATCH /system/roles, and GET /system/openapi.json
+      const createUserDefaultRes = await request(server.app)
+        .post('/system/users')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          email: 'ext-signin@example.com',
+          password: 'signin-strong-password-123',
+        });
+      expect(createUserDefaultRes.status).toBe(201);
+      const createdDefaultUser =
+        readBody<ApiItemResponse<ExtendedUserRow>>(createUserDefaultRes).data;
+      expect(createdDefaultUser.bio).toBeNull();
+      expect(createdDefaultUser.plan_tier).toBe('free');
+      const customUserId = createdDefaultUser.id;
+
+      const customLoginRes = await request(server.app).post('/system/login').send({
+        email: 'ext-signin@example.com',
+        password: 'signin-strong-password-123',
+      });
+      expect(customLoginRes.status).toBe(200);
+      expect(readBody<ApiItemResponse<LoginPayload>>(customLoginRes).data.user.id).toBe(
+        customUserId,
+      );
+
+      const patchUserCustomRes = await request(server.app)
+        .patch(`/system/users/${customUserId}`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ bio: 'Distributed systems architect', plan_tier: 'enterprise' });
+      expect(patchUserCustomRes.status).toBe(200);
+      const patchedUser =
+        readBody<ApiItemResponse<ExtendedUserRow>>(patchUserCustomRes).data;
+      expect(patchedUser.bio).toBe('Distributed systems architect');
+      expect(patchedUser.plan_tier).toBe('enterprise');
+
+      const createExplicitUserRes = await request(server.app)
+        .post('/system/users')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          email: 'ext-pro@example.com',
+          password: 'pro-strong-password-123',
+          bio: 'Pro tier member',
+          plan_tier: 'pro',
+        });
+      expect(createExplicitUserRes.status).toBe(201);
+      expect(
+        readBody<ApiItemResponse<ExtendedUserRow>>(createExplicitUserRes).data,
+      ).toMatchObject({
+        email: 'ext-pro@example.com',
+        bio: 'Pro tier member',
+        plan_tier: 'pro',
+      });
+
+      const uploadRes = await request(server.app)
+        .post('/system/files/upload?filename=hero-banner.txt')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .set('Content-Type', 'text/plain')
+        .send('hero-banner-binary-body');
+      expect(uploadRes.status).toBe(201);
+      const uploadedFile = readBody<ApiItemResponse<ExtendedFileRow>>(uploadRes).data;
+      expect(uploadedFile.filename_download).toBe('hero-banner.txt');
+      expect(uploadedFile.alt_text).toBeNull();
+      expect(uploadedFile.folder).toBe('general');
+      const uploadedFileId = uploadedFile.id;
+
+      const patchFileRes = await request(server.app)
+        .patch(`/system/files/${uploadedFileId}`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ alt_text: 'Homepage hero illustration', folder: 'marketing' });
+      expect(patchFileRes.status).toBe(200);
+      const patchedFile = readBody<ApiItemResponse<ExtendedFileRow>>(patchFileRes).data;
+      expect(patchedFile.alt_text).toBe('Homepage hero illustration');
+      expect(patchedFile.folder).toBe('marketing');
+
+      const createRoleRes = await request(server.app)
+        .post('/system/roles')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          name: 'staff_reviewer',
+          description: 'Staff engineering reviewers',
+          badge_color: '#2563eb',
+        });
+      expect(createRoleRes.status).toBe(201);
+      const createdRole = readBody<ApiItemResponse<ExtendedRoleRow>>(createRoleRes).data;
+      expect(createdRole.badge_color).toBe('#2563eb');
+      const customRoleId = createdRole.id;
+
+      const patchRoleRes = await request(server.app)
+        .patch(`/system/roles/${customRoleId}`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ badge_color: '#16a34a' });
+      expect(patchRoleRes.status).toBe(200);
+      expect(
+        readBody<ApiItemResponse<ExtendedRoleRow>>(patchRoleRes).data.badge_color,
+      ).toBe('#16a34a');
+
+      const openApiRes = await request(server.app)
+        .get('/system/openapi.json')
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(openApiRes.status).toBe(200);
+      const openApiSchemas = readBody<OpenApiDocument>(openApiRes).components?.schemas;
+      expect(openApiSchemas?.SystemUsersRow?.properties?.bio).toBeDefined();
+      expect(openApiSchemas?.SystemUsersRow?.properties?.plan_tier?.enum).toEqual([
+        'free',
+        'pro',
+        'enterprise',
+      ]);
+      expect(openApiSchemas?.SystemUsersWriteInput?.properties?.bio).toBeDefined();
+      expect(openApiSchemas?.SystemUsersWriteInput?.properties?.plan_tier).toBeDefined();
+      expect(openApiSchemas?.SystemFilesRow?.properties?.alt_text).toBeDefined();
+      expect(openApiSchemas?.SystemFilesRow?.properties?.folder).toBeDefined();
+      expect(openApiSchemas?.SystemFilesWriteInput?.properties?.alt_text).toBeDefined();
+      expect(openApiSchemas?.SystemFilesWriteInput?.properties?.folder).toBeDefined();
+      expect(openApiSchemas?.SystemRolesRow?.properties?.badge_color).toBeDefined();
+      expect(
+        openApiSchemas?.SystemRolesWriteInput?.properties?.badge_color,
+      ).toBeDefined();
+
+      // 7. Custom Relationships on & targeting system_users, system_files, system_roles
+      // 7a. M2O on system_users (primary_role_id -> system_roles, nullable: true) + nested M2O read
+      const primaryRoleRelRes = await request(server.app)
+        .post('/system/schema/relationships')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          kind: 'many-to-one',
+          sourceTable: 'system_users',
+          sourceColumn: 'primary_role_id',
+          targetTable: 'system_roles',
+          nullable: true,
+        });
+      expect(primaryRoleRelRes.status).toBe(201);
+      const primaryRoleRel =
+        readBody<ApiItemResponse<CreateRelationshipResult>>(primaryRoleRelRes).data;
+      if (primaryRoleRel.kind !== 'many-to-one') {
+        throw new Error('Expected many-to-one relationship');
+      }
+      const primaryRoleConName = primaryRoleRel.constraintName;
+
+      const assignPrimaryRoleRes = await request(server.app)
+        .patch(`/system/users/${customUserId}`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ primary_role_id: customRoleId });
+      expect(assignPrimaryRoleRes.status).toBe(200);
+
+      const nestedUserReadRes = await request(server.app)
+        .get(
+          `/system/users/${customUserId}?fields=id,email,primary_role.name,primary_role.badge_color`,
+        )
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(nestedUserReadRes.status).toBe(200);
+      expect(readBody<ApiItemResponse<ExtendedUserRow>>(nestedUserReadRes).data).toEqual({
+        id: customUserId,
+        email: 'ext-signin@example.com',
+        primary_role: {
+          name: 'staff_reviewer',
+          badge_color: '#16a34a',
+        },
+      });
+
+      // 7b. Virtual-field collision protection: M2O password_id on system_users -> system_roles
+      //     allocates relation name `system_roles_password_id` instead of colliding with `password`
+      const passwordIdRelRes = await request(server.app)
+        .post('/system/schema/relationships')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          kind: 'many-to-one',
+          sourceTable: 'system_users',
+          sourceColumn: 'password_id',
+          targetTable: 'system_roles',
+          nullable: true,
+        });
+      expect(passwordIdRelRes.status).toBe(201);
+      const passwordIdRel =
+        readBody<ApiItemResponse<CreateRelationshipResult>>(passwordIdRelRes).data;
+      if (passwordIdRel.kind !== 'many-to-one') {
+        throw new Error('Expected many-to-one relationship');
+      }
+      const passwordIdConName = passwordIdRel.constraintName;
+      expect(passwordIdRel.relations.map((r) => r.name)).toContain(
+        'system_roles_password_id',
+      );
+      expect(passwordIdRel.relations.map((r) => r.name)).not.toContain('password');
+
+      const usersRelCheckRes = await request(server.app)
+        .get('/system/schema/tables/system_users')
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(usersRelCheckRes.status).toBe(200);
+      const usersRelNames = readBody<ApiItemResponse<ManagedTableMetadata>>(
+        usersRelCheckRes,
+      ).data.relations.map((r) => r.name);
+      expect(usersRelNames).toContain('system_roles_password_id');
+      expect(usersRelNames).not.toContain('password');
+
+      // 7c. M2M on system_users <-> system_roles with omitted junctionTable creates `users_roles`
+      const sysM2mRes = await request(server.app)
+        .post('/system/schema/relationships')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          kind: 'many-to-many',
+          sourceTable: 'system_users',
+          targetTable: 'system_roles',
+        });
+      expect(sysM2mRes.status).toBe(201);
+      const sysM2m = readBody<ApiItemResponse<CreateRelationshipResult>>(sysM2mRes).data;
+      if (sysM2m.kind !== 'many-to-many') {
+        throw new Error('Expected many-to-many relationship');
+      }
+      expect(sysM2m.junctionTable).toBe('users_roles');
+
+      const junctionInspectRes = await request(server.app)
+        .get('/system/schema/tables/users_roles')
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(junctionInspectRes.status).toBe(200);
+      expect(
+        readBody<ApiItemResponse<ManagedTableMetadata>>(junctionInspectRes).data.isSystem,
+      ).toBe(false);
+
+      // 7d. Polymorphic link on system_files (`attached_to`, allowedTables: ['system_users', 'system_roles'])
+      const filesPolyRes = await request(server.app)
+        .post('/system/schema/relationships')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          kind: 'polymorphic',
+          name: 'attached_to',
+          sourceTable: 'system_files',
+          allowedTables: ['system_users', 'system_roles'],
+          nullable: true,
+        });
+      expect(filesPolyRes.status).toBe(201);
+      const filesPoly =
+        readBody<ApiItemResponse<CreateRelationshipResult>>(filesPolyRes).data;
+      if (filesPoly.kind !== 'polymorphic') {
+        throw new Error('Expected polymorphic relationship');
+      }
+      expect(filesPoly.typeColumn).toBe('attached_to_table');
+      expect(filesPoly.keyColumn).toBe('attached_to_id');
+      expect(filesPoly.allowedTables).toEqual(['system_users', 'system_roles']);
+
+      const linkFilePolyRes = await request(server.app)
+        .patch(`/system/files/${uploadedFileId}`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ attached_to_table: 'system_roles', attached_to_id: customRoleId });
+      expect(linkFilePolyRes.status).toBe(200);
+      expect(
+        readBody<ApiItemResponse<ExtendedFileRow>>(linkFilePolyRes).data,
+      ).toMatchObject({
+        attached_to_table: 'system_roles',
+        attached_to_id: customRoleId,
+      });
+
+      // 8. Row-count delete brake (409 CONFLICT without confirmDelete: true) & clean deletion
+      //    of custom relationships and columns on system_users, system_files, and system_roles
+      const blockedDropM2oRes = await request(server.app)
+        .delete(
+          `/system/schema/relationships/system_users/${primaryRoleConName}?dropColumn=true`,
+        )
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(blockedDropM2oRes.status).toBe(409);
+      expect(readBody<ApiErrorResponse>(blockedDropM2oRes).error.code).toBe('CONFLICT');
+
+      const confirmedDropM2oRes = await request(server.app)
+        .delete(
+          `/system/schema/relationships/system_users/${primaryRoleConName}?dropColumn=true&confirmDelete=true`,
+        )
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(confirmedDropM2oRes.status).toBe(200);
+      expect(
+        readBody<ApiItemResponse<DeleteRelationshipResult>>(confirmedDropM2oRes).data
+          .droppedColumn,
+      ).toBe('primary_role_id');
+
+      const confirmedDropPasswordIdRes = await request(server.app)
+        .delete(
+          `/system/schema/relationships/system_users/${passwordIdConName}?dropColumn=true&confirmDelete=true`,
+        )
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(confirmedDropPasswordIdRes.status).toBe(200);
+      expect(
+        readBody<ApiItemResponse<DeleteRelationshipResult>>(confirmedDropPasswordIdRes)
+          .data.droppedColumn,
+      ).toBe('password_id');
+
+      const blockedDropPolyRes = await request(server.app)
+        .delete('/system/schema/relationships/system_files/attached_to?dropColumn=true')
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(blockedDropPolyRes.status).toBe(409);
+      expect(readBody<ApiErrorResponse>(blockedDropPolyRes).error.code).toBe('CONFLICT');
+
+      const confirmedDropPolyRes = await request(server.app)
+        .delete(
+          '/system/schema/relationships/system_files/attached_to?dropColumn=true&confirmDelete=true',
+        )
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(confirmedDropPolyRes.status).toBe(200);
+      expect(
+        readBody<ApiItemResponse<DeleteRelationshipResult>>(confirmedDropPolyRes).data
+          .droppedColumns,
+      ).toEqual(['attached_to_table', 'attached_to_id']);
+
+      const dropJunctionRes = await request(server.app)
+        .delete('/system/schema/tables/users_roles?confirmDelete=true')
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(dropJunctionRes.status).toBe(200);
+
+      const customFieldDrops: Array<{
+        table: string;
+        field: string;
+        checkBrake: boolean;
+      }> = [
+        { table: 'system_users', field: 'bio', checkBrake: true },
+        { table: 'system_users', field: 'plan_tier', checkBrake: false },
+        { table: 'system_files', field: 'alt_text', checkBrake: true },
+        { table: 'system_files', field: 'folder', checkBrake: false },
+        { table: 'system_roles', field: 'badge_color', checkBrake: true },
+      ];
+
+      for (const item of customFieldDrops) {
+        if (item.checkBrake) {
+          const brakeRes = await request(server.app)
+            .delete(`/system/schema/tables/${item.table}/fields/${item.field}`)
+            .set('Authorization', `Bearer ${adminToken}`);
+          expect(brakeRes.status).toBe(409);
+          const errBody = readBody<ApiErrorResponse>(brakeRes).error;
+          expect(errBody.code).toBe('CONFLICT');
+          expect(Number(errBody.details?.rowCount)).toBeGreaterThanOrEqual(1);
+        }
+
+        const delRes = await request(server.app)
+          .delete(
+            `/system/schema/tables/${item.table}/fields/${item.field}?confirmDelete=true`,
+          )
+          .set('Authorization', `Bearer ${adminToken}`);
+        expect(delRes.status).toBe(200);
+        expect(readBody<ApiItemResponse<DeleteFieldResult>>(delRes).data).toEqual({
+          deleted: true,
+          table: item.table,
+          field: item.field,
+        });
+      }
+
+      // Verify built-in relation names on system_users (e.g. `system_roles`) cannot be hijacked by custom columns,
+      // and custom FK `system_roles_id` safely falls back without displacing built-in `system_roles`
+      const hijackSysRolesColRes = await request(server.app)
+        .post('/system/schema/tables/system_users/fields')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ name: 'system_roles', type: 'text', nullable: true });
+      expect(hijackSysRolesColRes.status).toBe(403);
+      expect(readBody<ApiErrorResponse>(hijackSysRolesColRes).error.code).toBe(
+        'RESERVED_COLUMN',
+      );
+
+      const sysRolesIdRelRes = await request(server.app)
+        .post('/system/schema/relationships')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          kind: 'many-to-one',
+          sourceTable: 'system_users',
+          sourceColumn: 'system_roles_id',
+          targetTable: 'system_roles',
+          nullable: true,
+        });
+      expect(sysRolesIdRelRes.status).toBe(201);
+      const sysRolesIdRel =
+        readBody<ApiItemResponse<CreateRelationshipResult>>(sysRolesIdRelRes).data;
+      if (sysRolesIdRel.kind !== 'many-to-one') {
+        throw new Error('Expected many-to-one system_roles_id result');
+      }
+      const sysUsersAfterRolesIdRes = await request(server.app)
+        .get('/system/schema/tables/system_users')
+        .set('Authorization', `Bearer ${adminToken}`);
+      const sysUsersRels = readBody<ApiItemResponse<ManagedTableMetadata>>(
+        sysUsersAfterRolesIdRes,
+      ).data.relations;
+      expect(sysUsersRels.find((r) => r.name === 'system_roles')?.kind).toBe(
+        'many-to-many',
+      );
+      expect(
+        sysUsersRels.some(
+          (r) =>
+            r.kind === 'many-to-one' &&
+            r.sourceColumn === 'system_roles_id' &&
+            r.name === 'system_roles_system_roles_id',
+        ),
+      ).toBe(true);
+
+      const dropSysRolesIdRelRes = await request(server.app)
+        .delete(
+          `/system/schema/relationships/system_users/${sysRolesIdRel.constraintName}?dropColumn=true&confirmDelete=true`,
+        )
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(dropSysRolesIdRelRes.status).toBe(200);
+
+      // Verify `DEFAULT NULL` + `SET NOT NULL` bypass is blocked on system_users
+      const nullDefColRes = await request(server.app)
+        .post('/system/schema/tables/system_users/fields')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          name: 'temp_null_def',
+          type: 'text',
+          nullable: true,
+          defaultValue: null,
+        });
+      expect(nullDefColRes.status).toBe(201);
+
+      const blockedSetNotNullOnNullDefRes = await request(server.app)
+        .patch('/system/schema/tables/system_users/fields/temp_null_def')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ nullable: false });
+      expect(blockedSetNotNullOnNullDefRes.status).toBe(400);
+      expect(readBody<ApiErrorResponse>(blockedSetNotNullOnNullDefRes).error.code).toBe(
+        'BAD_REQUEST',
+      );
+
+      const dropTempNullDefRes = await request(server.app)
+        .delete(
+          '/system/schema/tables/system_users/fields/temp_null_def?confirmDelete=true',
+        )
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(dropTempNullDefRes.status).toBe(200);
+
+      // Verify custom columns were cleanly dropped while built-in system columns remain intact
+      const [cleanUsersRes, cleanFilesRes, cleanRolesRes] = await Promise.all([
+        request(server.app)
+          .get('/system/schema/tables/system_users')
+          .set('Authorization', `Bearer ${adminToken}`),
+        request(server.app)
+          .get('/system/schema/tables/system_files')
+          .set('Authorization', `Bearer ${adminToken}`),
+        request(server.app)
+          .get('/system/schema/tables/system_roles')
+          .set('Authorization', `Bearer ${adminToken}`),
+      ]);
+      expect(
+        readBody<ApiItemResponse<ManagedTableMetadata>>(cleanUsersRes).data.columns.every(
+          (c) => c.isSystem,
+        ),
+      ).toBe(true);
+      expect(
+        readBody<ApiItemResponse<ManagedTableMetadata>>(cleanFilesRes).data.columns.every(
+          (c) => c.isSystem,
+        ),
+      ).toBe(true);
+      expect(
+        readBody<ApiItemResponse<ManagedTableMetadata>>(cleanRolesRes).data.columns.every(
+          (c) => c.isSystem,
+        ),
+      ).toBe(true);
+    });
+
+    it('edits foreign-key onDelete and polymorphic allowedTables in place via PATCH /system/schema/relationships/:table/:constraintName with transactional rollback on constraint violations', async () => {
+      // 1. Create rel_authors and rel_books with M2O author_id (nullable: true, onDelete: 'restrict')
+      const createAuthorsRes = await request(server.app)
+        .post('/system/schema/tables')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          name: 'rel_authors',
+          primaryKey: 'uuid',
+          fields: [{ name: 'name', type: 'text', nullable: false }],
+        });
+      expect(createAuthorsRes.status).toBe(201);
+
+      const createBooksRes = await request(server.app)
+        .post('/system/schema/tables')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          name: 'rel_books',
+          primaryKey: 'uuid',
+          fields: [{ name: 'title', type: 'text', nullable: false }],
+        });
+      expect(createBooksRes.status).toBe(201);
+
+      const createAuthorFkRes = await request(server.app)
+        .post('/system/schema/relationships')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          kind: 'many-to-one',
+          sourceTable: 'rel_books',
+          sourceColumn: 'author_id',
+          targetTable: 'rel_authors',
+          nullable: true,
+          onDelete: 'restrict',
+        });
+      expect(createAuthorFkRes.status).toBe(201);
+      const createdAuthorFk =
+        readBody<ApiItemResponse<CreateRelationshipResult>>(createAuthorFkRes).data;
+      if (createdAuthorFk.kind !== 'many-to-one') {
+        throw new Error('Expected many-to-one relationship');
+      }
+      const authorFkConName = createdAuthorFk.constraintName;
+      expect(createdAuthorFk.onDelete).toBe('restrict');
+
+      // 2. Verify restrict blocks deleting a referenced rel_authors row
+      const author1Res = await request(server.app)
+        .post('/rel_authors')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ name: 'Ursula K. Le Guin' });
+      expect(author1Res.status).toBe(201);
+      const author1Id = readBody<ApiItemResponse<RelAuthorRow>>(author1Res).data.id;
+
+      const book1Res = await request(server.app)
+        .post('/rel_books')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ title: 'A Wizard of Earthsea', author_id: author1Id });
+      expect(book1Res.status).toBe(201);
+      const book1Id = readBody<ApiItemResponse<RelBookRow>>(book1Res).data.id;
+
+      const blockedAuthorDelRes = await request(server.app)
+        .delete(`/rel_authors/${author1Id}`)
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(blockedAuthorDelRes.status).toBe(422);
+      expect(readBody<ApiErrorResponse>(blockedAuthorDelRes).error.code).toBe(
+        'VALIDATION_ERROR',
+      );
+
+      // 3. PATCH onDelete -> 'set_null' in place (preserving constraintName) & verify deleting author sets author_id = null
+      const patchSetNullRes = await request(server.app)
+        .patch(`/system/schema/relationships/rel_books/${authorFkConName}`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ onDelete: 'set_null' });
+      expect(patchSetNullRes.status).toBe(200);
+      const setNullResult =
+        readBody<ApiItemResponse<UpdateRelationshipResult>>(patchSetNullRes).data;
+      expect(setNullResult.kind).toBe('many-to-one');
+      if (setNullResult.kind !== 'many-to-one') {
+        throw new Error('Expected many-to-one update result');
+      }
+      expect(setNullResult.constraintName).toBe(authorFkConName);
+      expect(setNullResult.onDelete).toBe('set_null');
+
+      const delAuthor1Res = await request(server.app)
+        .delete(`/rel_authors/${author1Id}`)
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(delAuthor1Res.status).toBe(200);
+
+      const getBook1AfterSetNullRes = await request(server.app)
+        .get(`/rel_books/${book1Id}`)
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(getBook1AfterSetNullRes.status).toBe(200);
+      expect(
+        readBody<ApiItemResponse<RelBookRow>>(getBook1AfterSetNullRes).data.author_id,
+      ).toBeNull();
+
+      // 4. PATCH onDelete -> 'cascade' in place & verify deleting an author cascades to delete its book
+      const patchCascadeRes = await request(server.app)
+        .patch(`/system/schema/relationships/rel_books/${authorFkConName}`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ onDelete: 'cascade' });
+      expect(patchCascadeRes.status).toBe(200);
+      const cascadeResult =
+        readBody<ApiItemResponse<UpdateRelationshipResult>>(patchCascadeRes).data;
+      if (cascadeResult.kind !== 'many-to-one') {
+        throw new Error('Expected many-to-one update result');
+      }
+      expect(cascadeResult.constraintName).toBe(authorFkConName);
+      expect(cascadeResult.onDelete).toBe('cascade');
+
+      // Verify covering B-tree index remains intact (`hasCoveringIndex: true`) and zero `MISSING_FK_INDEX` warnings are emitted
+      const [booksTableMetaRes, schemaAfterFkPatchRes] = await Promise.all([
+        request(server.app)
+          .get('/system/schema/tables/rel_books')
+          .set('Authorization', `Bearer ${adminToken}`),
+        request(server.app)
+          .get('/system/schema')
+          .set('Authorization', `Bearer ${adminToken}`),
+      ]);
+      expect(booksTableMetaRes.status).toBe(200);
+      const booksFkAfterPatch = readBody<ApiItemResponse<ManagedTableMetadata>>(
+        booksTableMetaRes,
+      ).data.foreignKeys.find((fk) => fk.constraintName === authorFkConName);
+      expect(booksFkAfterPatch?.hasCoveringIndex).toBe(true);
+      expect(booksFkAfterPatch?.onDelete).toBe('cascade');
+      expect(
+        readBody<ApiItemResponse<ManagedSchemaSnapshot>>(
+          schemaAfterFkPatchRes,
+        ).data.warnings.filter((w) => w.table === 'rel_books'),
+      ).toEqual([]);
+
+      const author2Res = await request(server.app)
+        .post('/rel_authors')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ name: 'Octavia E. Butler' });
+      expect(author2Res.status).toBe(201);
+      const author2Id = readBody<ApiItemResponse<RelAuthorRow>>(author2Res).data.id;
+
+      const book2Res = await request(server.app)
+        .post('/rel_books')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ title: 'Kindred', author_id: author2Id });
+      expect(book2Res.status).toBe(201);
+      const book2Id = readBody<ApiItemResponse<RelBookRow>>(book2Res).data.id;
+
+      const delAuthor2Res = await request(server.app)
+        .delete(`/rel_authors/${author2Id}`)
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(delAuthor2Res.status).toBe(200);
+
+      const getBook2AfterCascadeRes = await request(server.app)
+        .get(`/rel_books/${book2Id}`)
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(getBook2AfterCascadeRes.status).toBe(404);
+      expect(readBody<ApiErrorResponse>(getBook2AfterCascadeRes).error.code).toBe(
+        'NOT_FOUND',
+      );
+
+      // Remove remaining book1 so we can add a NOT NULL FK column cleanly on rel_books
+      const cleanupBook1Res = await request(server.app)
+        .delete(`/rel_books/${book1Id}`)
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(cleanupBook1Res.status).toBe(200);
+
+      // 5. Verify 400 BAD_REQUEST guardrails on PATCH /system/schema/relationships/:table/:constraintName
+      // 5a. onDelete: 'set_null' when FK column is NOT NULL
+      const strictFkRes = await request(server.app)
+        .post('/system/schema/relationships')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          kind: 'many-to-one',
+          sourceTable: 'rel_books',
+          sourceColumn: 'strict_author_id',
+          targetTable: 'rel_authors',
+          nullable: false,
+          onDelete: 'cascade',
+        });
+      expect(strictFkRes.status).toBe(201);
+      const strictFk =
+        readBody<ApiItemResponse<CreateRelationshipResult>>(strictFkRes).data;
+      if (strictFk.kind !== 'many-to-one') {
+        throw new Error('Expected many-to-one relationship');
+      }
+
+      const invalidSetNullOnNotNullRes = await request(server.app)
+        .patch(`/system/schema/relationships/rel_books/${strictFk.constraintName}`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ onDelete: 'set_null' });
+      expect(invalidSetNullOnNotNullRes.status).toBe(400);
+      expect(readBody<ApiErrorResponse>(invalidSetNullOnNotNullRes).error.code).toBe(
+        'BAD_REQUEST',
+      );
+
+      // 5b. onDelete: 'restrict' when FK references system_users or system_roles
+      for (const [colName, targetSysTable] of [
+        ['editor_user_id', 'system_users'],
+        ['reviewer_role_id', 'system_roles'],
+      ] as const) {
+        const sysTargetFkRes = await request(server.app)
+          .post('/system/schema/relationships')
+          .set('Authorization', `Bearer ${adminToken}`)
+          .send({
+            kind: 'many-to-one',
+            sourceTable: 'rel_books',
+            sourceColumn: colName,
+            targetTable: targetSysTable,
+            nullable: true,
+          });
+        expect(sysTargetFkRes.status).toBe(201);
+        const sysTargetFk =
+          readBody<ApiItemResponse<CreateRelationshipResult>>(sysTargetFkRes).data;
+        if (sysTargetFk.kind !== 'many-to-one') {
+          throw new Error('Expected many-to-one relationship');
+        }
+
+        const restrictSysTargetRes = await request(server.app)
+          .patch(`/system/schema/relationships/rel_books/${sysTargetFk.constraintName}`)
+          .set('Authorization', `Bearer ${adminToken}`)
+          .send({ onDelete: 'restrict' });
+        expect(restrictSysTargetRes.status).toBe(400);
+        expect(readBody<ApiErrorResponse>(restrictSysTargetRes).error.code).toBe(
+          'BAD_REQUEST',
+        );
+      }
+
+      // 5c. Neither or both of onDelete and allowedTables provided
+      const emptyPayloadRes = await request(server.app)
+        .patch(`/system/schema/relationships/rel_books/${authorFkConName}`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({});
+      expect(emptyPayloadRes.status).toBe(400);
+      expect(readBody<ApiErrorResponse>(emptyPayloadRes).error.code).toBe('BAD_REQUEST');
+
+      const bothPropsRes = await request(server.app)
+        .patch(`/system/schema/relationships/rel_books/${authorFkConName}`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ onDelete: 'cascade', allowedTables: ['rel_authors'] });
+      expect(bothPropsRes.status).toBe(400);
+      expect(readBody<ApiErrorResponse>(bothPropsRes).error.code).toBe('BAD_REQUEST');
+
+      // 6. Polymorphic allowedTables in-place editing & transactional rollback on invalid narrowing
+      const createAuditRes = await request(server.app)
+        .post('/system/schema/tables')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          name: 'rel_audit',
+          primaryKey: 'uuid',
+          fields: [{ name: 'action', type: 'text', nullable: false }],
+        });
+      expect(createAuditRes.status).toBe(201);
+
+      const createPolyAuditRes = await request(server.app)
+        .post('/system/schema/relationships')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          kind: 'polymorphic',
+          name: 'item',
+          sourceTable: 'rel_audit',
+          allowedTables: ['rel_authors'],
+          nullable: true,
+        });
+      expect(createPolyAuditRes.status).toBe(201);
+
+      const author3Res = await request(server.app)
+        .post('/rel_authors')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ name: 'N. K. Jemisin' });
+      expect(author3Res.status).toBe(201);
+      const author3Id = readBody<ApiItemResponse<RelAuthorRow>>(author3Res).data.id;
+
+      const book3Res = await request(server.app)
+        .post('/rel_books')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          title: 'The Fifth Season',
+          author_id: author3Id,
+          strict_author_id: author3Id,
+        });
+      expect(book3Res.status).toBe(201);
+      const book3Id = readBody<ApiItemResponse<RelBookRow>>(book3Res).data.id;
+
+      // Writing item_table: 'rel_books' fails with 422 VALIDATION_ERROR before expanding allowedTables
+      const disallowedAuditRes = await request(server.app)
+        .post('/rel_audit')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          action: 'catalog_book',
+          item_table: 'rel_books',
+          item_id: book3Id,
+        });
+      expect(disallowedAuditRes.status).toBe(422);
+      expect(readBody<ApiErrorResponse>(disallowedAuditRes).error.code).toBe(
+        'VALIDATION_ERROR',
+      );
+
+      // Expand allowedTables in place via PATCH /system/schema/relationships/rel_audit/item
+      const expandPolyRes = await request(server.app)
+        .patch('/system/schema/relationships/rel_audit/item')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ allowedTables: ['rel_authors', 'rel_books'] });
+      expect(expandPolyRes.status).toBe(200);
+      const expandedPoly =
+        readBody<ApiItemResponse<UpdateRelationshipResult>>(expandPolyRes).data;
+      expect(expandedPoly.kind).toBe('polymorphic');
+      if (expandedPoly.kind !== 'polymorphic') {
+        throw new Error('Expected polymorphic update result');
+      }
+      expect(expandedPoly.name).toBe('item');
+      expect(expandedPoly.allowedTables).toEqual(['rel_authors', 'rel_books']);
+
+      // Now writing item_table: 'rel_books' succeeds with 201
+      const allowedAuditRes = await request(server.app)
+        .post('/rel_audit')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          action: 'catalog_book',
+          item_table: 'rel_books',
+          item_id: book3Id,
+        });
+      expect(allowedAuditRes.status).toBe(201);
+      expect(readBody<ApiItemResponse<RelAuditRow>>(allowedAuditRes).data).toMatchObject({
+        action: 'catalog_book',
+        item_table: 'rel_books',
+        item_id: book3Id,
+      });
+
+      // Narrowing allowedTables back to ['rel_authors'] while a 'rel_books' row exists fails with 422 VALIDATION_ERROR and rolls back cleanly
+      const narrowFailRes = await request(server.app)
+        .patch('/system/schema/relationships/rel_audit/item')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ allowedTables: ['rel_authors'] });
+      expect(narrowFailRes.status).toBe(422);
+      expect(readBody<ApiErrorResponse>(narrowFailRes).error.code).toBe(
+        'VALIDATION_ERROR',
+      );
+
+      // Verify clean transactional rollback: metadata & previous CHECK constraint remain intact
+      const inspectAuditRes = await request(server.app)
+        .get('/system/schema/tables/rel_audit')
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(inspectAuditRes.status).toBe(200);
+      const auditMeta =
+        readBody<ApiItemResponse<ManagedTableMetadata>>(inspectAuditRes).data;
+      const itemRel = auditMeta.relations.find((r) => r.name === 'item');
+      expect(itemRel).toMatchObject({
+        kind: 'polymorphic',
+        name: 'item',
+        allowedTables: ['rel_authors', 'rel_books'],
+      });
+
+      const stillAllowedBookAuditRes = await request(server.app)
+        .post('/rel_audit')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          action: 'reverify_book',
+          item_table: 'rel_books',
+          item_id: book3Id,
+        });
+      expect(stillAllowedBookAuditRes.status).toBe(201);
+
+      const stillBlockedCustomerAuditRes = await request(server.app)
+        .post('/rel_audit')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          action: 'unauthorized_target',
+          item_table: 'customers',
+          item_id: customerId,
+        });
+      expect(stillBlockedCustomerAuditRes.status).toBe(422);
+      expect(readBody<ApiErrorResponse>(stillBlockedCustomerAuditRes).error.code).toBe(
+        'VALIDATION_ERROR',
+      );
     });
   });
 });

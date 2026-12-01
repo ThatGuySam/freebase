@@ -4,7 +4,9 @@ import {
   type AccessGate,
 } from '../access/access-gate.js';
 import type { RequestActor } from '../auth/request-actor.js';
+import type { KyselyExecutor } from '../db/database-types.js';
 import { MAX_MCP_BATCH_SIZE } from '../mcp/mcp-types.js';
+import { MANAGED_FIELD_TYPES } from '../schema-manager/ddl-helpers.js';
 import type {
   ColumnSchema,
   SchemaRegistry,
@@ -47,6 +49,13 @@ export interface OpenApiGeneratorOptions {
   description?: string;
   enableSystemTables?: boolean;
   permissions?: OpenApiPermissionsSnapshot;
+}
+
+export interface ScopedOpenApiOptions extends Omit<
+  OpenApiGeneratorOptions,
+  'permissions'
+> {
+  executor?: KyselyExecutor;
 }
 
 const EMPTY_FIELD_SET: ReadonlySet<string> = new Set<string>();
@@ -109,16 +118,17 @@ export async function generateScopedOpenApiDocument(
   schemaRegistry: SchemaRegistry,
   accessGate: AccessGate,
   actor: RequestActor,
-  options?: Omit<OpenApiGeneratorOptions, 'permissions'>,
+  options?: ScopedOpenApiOptions,
 ): Promise<OpenApiDocument> {
-  const includeSystemTables = options?.enableSystemTables !== false;
+  const { executor, ...generatorOptions } = options ?? {};
+  const includeSystemTables = generatorOptions.enableSystemTables !== false;
   const [canRefreshSchema, canManageSchema, canBatch, automationsCreateDecision] =
     await Promise.all([
-      accessGate.authorizeSystemAction(actor, 'schema:refresh'),
-      accessGate.authorizeSystemAction(actor, 'schema:manage'),
-      accessGate.authorizeSystemAction(actor, 'batch'),
+      accessGate.authorizeSystemAction(actor, 'schema:refresh', executor),
+      accessGate.authorizeSystemAction(actor, 'schema:manage', executor),
+      accessGate.authorizeSystemAction(actor, 'batch', executor),
       includeSystemTables && !actor.isAdmin
-        ? accessGate.authorizeTableAction(actor, 'system_automations', 'create')
+        ? accessGate.authorizeTableAction(actor, 'system_automations', 'create', executor)
         : Promise.resolve(DENIED_ACTION_PERMISSION),
     ]);
 
@@ -134,7 +144,12 @@ export async function generateScopedOpenApiDocument(
     }
 
     if (table.isView) {
-      const read = await accessGate.authorizeTableAction(actor, table.name, 'read');
+      const read = await accessGate.authorizeTableAction(
+        actor,
+        table.name,
+        'read',
+        executor,
+      );
       tables.set(table.name, {
         read,
         create: DENIED_ACTION_PERMISSION,
@@ -143,10 +158,10 @@ export async function generateScopedOpenApiDocument(
       });
     } else {
       const [read, create, update, remove] = await Promise.all([
-        accessGate.authorizeTableAction(actor, table.name, 'read'),
-        accessGate.authorizeTableAction(actor, table.name, 'create'),
-        accessGate.authorizeTableAction(actor, table.name, 'update'),
-        accessGate.authorizeTableAction(actor, table.name, 'delete'),
+        accessGate.authorizeTableAction(actor, table.name, 'read', executor),
+        accessGate.authorizeTableAction(actor, table.name, 'create', executor),
+        accessGate.authorizeTableAction(actor, table.name, 'update', executor),
+        accessGate.authorizeTableAction(actor, table.name, 'delete', executor),
       ]);
       tables.set(table.name, {
         read,
@@ -158,7 +173,7 @@ export async function generateScopedOpenApiDocument(
   }
 
   return generateOpenApiDocument(schemaRegistry, {
-    ...options,
+    ...generatorOptions,
     permissions: {
       canRefreshSchema,
       canManageSchema,
@@ -581,7 +596,7 @@ function buildTableWriteInputSchema(
 
   for (const [relName, rel] of table.relations.entries()) {
     if (
-      rel.kind === 'many-to-any' ||
+      rel.kind === 'polymorphic' ||
       Object.prototype.hasOwnProperty.call(properties, relName)
     ) {
       continue;
@@ -1482,6 +1497,7 @@ function buildPlatformPaths(
     paths['/system/schema/refresh'] = {
       post: {
         tags: ['Platform'],
+        security: [{ bearerAuth: [] }],
         summary: 'Re-introspect PostgreSQL schema and refresh routes/OpenAPI',
         responses: {
           '200': {
@@ -2442,18 +2458,7 @@ function errorResponseRef(description: string): Record<string, unknown> {
 }
 
 function buildSchemaBuilderPaths(): Record<string, unknown> {
-  const managedFieldTypes = [
-    'text',
-    'integer',
-    'bigint',
-    'numeric',
-    'boolean',
-    'uuid',
-    'timestamptz',
-    'date',
-    'jsonb',
-    'enum',
-  ];
+  const managedFieldTypes = Array.from(MANAGED_FIELD_TYPES);
 
   const createFieldSchema: Record<string, unknown> = {
     type: 'object',
@@ -2512,6 +2517,23 @@ function buildSchemaBuilderPaths(): Record<string, unknown> {
     schema: { type: 'string' },
   };
 
+  const inspectTablePathParam = {
+    name: 'table',
+    in: 'path',
+    required: true,
+    description: 'Table or view name',
+    schema: { type: 'string' },
+  };
+
+  const extensibleTablePathParam = {
+    name: 'table',
+    in: 'path',
+    required: true,
+    description:
+      'User table or extensible system table name (system_users, system_files, system_roles)',
+    schema: { type: 'string' },
+  };
+
   const fieldPathParam = {
     name: 'field',
     in: 'path',
@@ -2520,10 +2542,19 @@ function buildSchemaBuilderPaths(): Record<string, unknown> {
     schema: { type: 'string' },
   };
 
+  const constraintNamePathParam = {
+    name: 'constraintName',
+    in: 'path',
+    required: true,
+    description: 'Foreign key constraint name or polymorphic relation name',
+    schema: { type: 'string' },
+  };
+
   return {
     '/system/schema': {
       get: {
         tags: ['Schema Builder'],
+        security: [{ bearerAuth: [] }],
         summary:
           'Inspect live tables, columns, defaults, indexes, foreign keys, and relations',
         responses: {
@@ -2535,6 +2566,7 @@ function buildSchemaBuilderPaths(): Record<string, unknown> {
     '/system/schema/tables': {
       post: {
         tags: ['Schema Builder'],
+        security: [{ bearerAuth: [] }],
         summary:
           'Create a new user table with primary key, timestamps, and initial fields',
         requestBody: {
@@ -2569,8 +2601,20 @@ function buildSchemaBuilderPaths(): Record<string, unknown> {
       },
     },
     '/system/schema/tables/{table}': {
+      get: {
+        tags: ['Schema Builder'],
+        security: [{ bearerAuth: [] }],
+        summary: 'Inspect schema metadata for a single table or view',
+        parameters: [inspectTablePathParam],
+        responses: {
+          '200': dataObjectEnvelope('Single table or view schema metadata'),
+          '400': errorResponseRef('Invalid table or view name'),
+          '404': errorResponseRef('Table or view not found or access denied'),
+        },
+      },
       patch: {
         tags: ['Schema Builder'],
+        security: [{ bearerAuth: [] }],
         summary: 'Rename an existing user table',
         parameters: [tablePathParam],
         requestBody: {
@@ -2600,6 +2644,7 @@ function buildSchemaBuilderPaths(): Record<string, unknown> {
       },
       delete: {
         tags: ['Schema Builder'],
+        security: [{ bearerAuth: [] }],
         summary: 'Delete a user table with non-empty row-count guard',
         parameters: [
           tablePathParam,
@@ -2645,8 +2690,10 @@ function buildSchemaBuilderPaths(): Record<string, unknown> {
     '/system/schema/tables/{table}/fields': {
       post: {
         tags: ['Schema Builder'],
-        summary: 'Add a field to an existing user table',
-        parameters: [tablePathParam],
+        security: [{ bearerAuth: [] }],
+        summary:
+          'Add a custom field to a user table or extensible system table (system_users, system_files, system_roles)',
+        parameters: [extensibleTablePathParam],
         requestBody: {
           required: true,
           content: {
@@ -2659,7 +2706,7 @@ function buildSchemaBuilderPaths(): Record<string, unknown> {
           '201': dataObjectEnvelope('Created column metadata'),
           '400': errorResponseRef('Invalid field specification'),
           '403': errorResponseRef(
-            'Reserved system_ table, view, or insufficient DB privileges',
+            'Reserved system_ table, built-in system_ column, view, or insufficient DB privileges',
           ),
           '404': errorResponseRef('Table not found or access denied'),
           '409': errorResponseRef('Field already exists'),
@@ -2670,8 +2717,10 @@ function buildSchemaBuilderPaths(): Record<string, unknown> {
     '/system/schema/tables/{table}/fields/{field}': {
       patch: {
         tags: ['Schema Builder'],
-        summary: 'Update a non-primary-key field on a user table',
-        parameters: [tablePathParam, fieldPathParam],
+        security: [{ bearerAuth: [] }],
+        summary:
+          'Update a non-primary-key custom field on a user table or extensible system table (system_users, system_files, system_roles)',
+        parameters: [extensibleTablePathParam, fieldPathParam],
         requestBody: {
           required: true,
           content: {
@@ -2699,7 +2748,7 @@ function buildSchemaBuilderPaths(): Record<string, unknown> {
           '200': dataObjectEnvelope('Updated column metadata'),
           '400': errorResponseRef('Invalid update or primary key modification attempt'),
           '403': errorResponseRef(
-            'Reserved system_ table, view, or insufficient DB privileges',
+            'Reserved system_ table, built-in system_ column, view, or insufficient DB privileges',
           ),
           '404': errorResponseRef('Table or field not found'),
           '409': errorResponseRef('Target field name or unique constraint conflict'),
@@ -2708,9 +2757,11 @@ function buildSchemaBuilderPaths(): Record<string, unknown> {
       },
       delete: {
         tags: ['Schema Builder'],
-        summary: 'Delete a non-primary-key field from a user table',
+        security: [{ bearerAuth: [] }],
+        summary:
+          'Delete a non-primary-key custom field from a user table or extensible system table (system_users, system_files, system_roles)',
         parameters: [
-          tablePathParam,
+          extensibleTablePathParam,
           fieldPathParam,
           {
             name: 'confirmDelete',
@@ -2737,7 +2788,7 @@ function buildSchemaBuilderPaths(): Record<string, unknown> {
           '200': dataObjectEnvelope('Deleted field confirmation'),
           '400': errorResponseRef('Cannot drop primary key column'),
           '403': errorResponseRef(
-            'Reserved system_ table, view, or insufficient DB privileges',
+            'Reserved system_ table, built-in system_ column, view, or insufficient DB privileges',
           ),
           '404': errorResponseRef('Table or field not found'),
           '409': errorResponseRef('Table contains rows or has dependent objects'),
@@ -2747,8 +2798,9 @@ function buildSchemaBuilderPaths(): Record<string, unknown> {
     '/system/schema/relationships': {
       post: {
         tags: ['Schema Builder'],
+        security: [{ bearerAuth: [] }],
         summary:
-          'Create a many-to-one, many-to-many, or many-to-any relationship with covering indexes',
+          'Create a many-to-one, many-to-many, or polymorphic relationship on user tables or extensible system tables (system_users, system_files, system_roles) with covering indexes',
         requestBody: {
           required: true,
           content: {
@@ -2789,7 +2841,7 @@ function buildSchemaBuilderPaths(): Record<string, unknown> {
                     type: 'object',
                     required: ['kind', 'name', 'sourceTable', 'allowedTables'],
                     properties: {
-                      kind: { type: 'string', enum: ['many-to-any'] },
+                      kind: { type: 'string', enum: ['polymorphic'] },
                       name: { type: 'string' },
                       sourceTable: { type: 'string' },
                       typeColumn: { type: 'string' },
@@ -2812,7 +2864,7 @@ function buildSchemaBuilderPaths(): Record<string, unknown> {
           '201': dataObjectEnvelope('Created relationship metadata'),
           '400': errorResponseRef('Invalid relationship specification'),
           '403': errorResponseRef(
-            'Reserved system_ table, view, or insufficient DB privileges',
+            'Reserved system_ table, built-in system_ column, view, or insufficient DB privileges',
           ),
           '404': errorResponseRef('Table not found or access denied'),
           '409': errorResponseRef('Relationship or junction table already exists'),
@@ -2823,19 +2875,64 @@ function buildSchemaBuilderPaths(): Record<string, unknown> {
       },
     },
     '/system/schema/relationships/{table}/{constraintName}': {
+      patch: {
+        tags: ['Schema Builder'],
+        security: [{ bearerAuth: [] }],
+        summary:
+          'Update a foreign key onDelete rule or polymorphic allowedTables list in place',
+        parameters: [extensibleTablePathParam, constraintNamePathParam],
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    required: ['onDelete'],
+                    properties: {
+                      onDelete: {
+                        type: 'string',
+                        enum: ['restrict', 'cascade', 'set_null'],
+                      },
+                    },
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    required: ['allowedTables'],
+                    properties: {
+                      allowedTables: {
+                        type: 'array',
+                        minItems: 1,
+                        items: { type: 'string' },
+                      },
+                    },
+                    additionalProperties: false,
+                  },
+                ],
+              },
+            },
+          },
+        },
+        responses: {
+          '200': dataObjectEnvelope('Updated relationship metadata'),
+          '400': errorResponseRef('Invalid relationship update payload'),
+          '403': errorResponseRef('Reserved system table or built-in column'),
+          '404': errorResponseRef('Table or relationship not found'),
+          '422': errorResponseRef(
+            'Existing data violates updated allowedTables or foreign key constraint',
+          ),
+        },
+      },
       delete: {
         tags: ['Schema Builder'],
+        security: [{ bearerAuth: [] }],
         summary:
-          'Delete a foreign key constraint and optionally drop its underlying column',
+          'Delete a custom foreign key or polymorphic relationship on a user table or extensible system table (system_users, system_files, system_roles) and optionally drop its underlying column(s)',
         parameters: [
-          tablePathParam,
-          {
-            name: 'constraintName',
-            in: 'path',
-            required: true,
-            description: 'Foreign key constraint name',
-            schema: { type: 'string' },
-          },
+          extensibleTablePathParam,
+          constraintNamePathParam,
           {
             name: 'dropColumn',
             in: 'query',
@@ -2868,9 +2965,9 @@ function buildSchemaBuilderPaths(): Record<string, unknown> {
           '200': dataObjectEnvelope('Deleted relationship confirmation'),
           '400': errorResponseRef('Invalid constraint or primary key drop attempt'),
           '403': errorResponseRef(
-            'Reserved system_ table, view, or insufficient DB privileges',
+            'Reserved system_ table, built-in system_ column, view, or insufficient DB privileges',
           ),
-          '404': errorResponseRef('Table or foreign key constraint not found'),
+          '404': errorResponseRef('Table or relationship not found'),
           '409': errorResponseRef('Table contains rows when dropColumn is requested'),
         },
       },

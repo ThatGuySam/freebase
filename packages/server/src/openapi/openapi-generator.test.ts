@@ -578,6 +578,7 @@ describe('generateOpenApiDocument', () => {
 
     expect(adminPaths['/system/schema']?.get).toBeDefined();
     expect(adminPaths['/system/schema/tables']?.post).toBeDefined();
+    expect(adminPaths['/system/schema/tables/{table}']?.get).toBeDefined();
     expect(adminPaths['/system/schema/tables/{table}']?.patch).toBeDefined();
     expect(adminPaths['/system/schema/tables/{table}']?.delete).toBeDefined();
     expect(adminPaths['/system/schema/tables/{table}/fields']?.post).toBeDefined();
@@ -588,6 +589,9 @@ describe('generateOpenApiDocument', () => {
       adminPaths['/system/schema/tables/{table}/fields/{field}']?.delete,
     ).toBeDefined();
     expect(adminPaths['/system/schema/relationships']?.post).toBeDefined();
+    expect(
+      adminPaths['/system/schema/relationships/{table}/{constraintName}']?.patch,
+    ).toBeDefined();
     expect(
       adminPaths['/system/schema/relationships/{table}/{constraintName}']?.delete,
     ).toBeDefined();
@@ -603,7 +607,11 @@ describe('generateOpenApiDocument', () => {
     const permittedPaths = permittedDoc.paths as Record<string, Record<string, unknown>>;
     expect(permittedPaths['/system/schema']?.get).toBeDefined();
     expect(permittedPaths['/system/schema/tables']?.post).toBeDefined();
+    expect(permittedPaths['/system/schema/tables/{table}']?.get).toBeDefined();
     expect(permittedPaths['/system/schema/relationships']?.post).toBeDefined();
+    expect(
+      permittedPaths['/system/schema/relationships/{table}/{constraintName}']?.patch,
+    ).toBeDefined();
 
     // When canRefreshSchema: false (and canManageSchema is not true), Schema Builder routes are omitted
     const restrictedDoc = generateOpenApiDocument(registry, {
@@ -613,11 +621,15 @@ describe('generateOpenApiDocument', () => {
         tables: new Map(),
       },
     });
-    const restrictedPaths = restrictedDoc.paths as Record<string, unknown>;
+    const restrictedPaths = restrictedDoc.paths as Record<
+      string,
+      Record<string, unknown> | undefined
+    >;
 
     expect(restrictedPaths['/system/schema']).toBeUndefined();
     expect(restrictedPaths['/system/schema/tables']).toBeUndefined();
     expect(restrictedPaths['/system/schema/tables/{table}']).toBeUndefined();
+    expect(restrictedPaths['/system/schema/tables/{table}']?.get).toBeUndefined();
     expect(restrictedPaths['/system/schema/tables/{table}/fields']).toBeUndefined();
     expect(
       restrictedPaths['/system/schema/tables/{table}/fields/{field}'],
@@ -625,6 +637,9 @@ describe('generateOpenApiDocument', () => {
     expect(restrictedPaths['/system/schema/relationships']).toBeUndefined();
     expect(
       restrictedPaths['/system/schema/relationships/{table}/{constraintName}'],
+    ).toBeUndefined();
+    expect(
+      restrictedPaths['/system/schema/relationships/{table}/{constraintName}']?.patch,
     ).toBeUndefined();
     expect(restrictedPaths['/system/schema/refresh']).toBeUndefined();
     expect(restrictedPaths['/system/batch']).toBeDefined();
@@ -703,7 +718,7 @@ describe('generateOpenApiDocument', () => {
     expect(schemas.SystemUsersRow?.properties.password_hash).toBeUndefined();
   });
 
-  it('documents many-to-any in /system/schema/relationships and nested relation inputs on <Table>WriteInput', () => {
+  it('documents polymorphic in /system/schema/relationships and nested relation inputs on <Table>WriteInput', () => {
     const registry = createFixtureRegistry();
     const authorsTable = createTable(
       {
@@ -819,7 +834,7 @@ describe('generateOpenApiDocument', () => {
           [
             'subject',
             {
-              kind: 'many-to-any',
+              kind: 'polymorphic',
               name: 'subject',
               sourceTable: 'posts',
               typeColumn: 'subject_table',
@@ -873,7 +888,7 @@ describe('generateOpenApiDocument', () => {
     const relationshipKinds = relPost.requestBody.content[
       'application/json'
     ].schema.oneOf.flatMap((item) => item.properties.kind.enum);
-    expect(relationshipKinds).toEqual(['many-to-one', 'many-to-many', 'many-to-any']);
+    expect(relationshipKinds).toEqual(['many-to-one', 'many-to-many', 'polymorphic']);
 
     const schemas = (
       doc.components as {
@@ -1209,6 +1224,7 @@ describe('generateScopedOpenApiDocument', () => {
     const adminPaths = adminDoc.paths as Record<string, Record<string, unknown>>;
     expect(adminPaths['/system/schema']?.get).toBeDefined();
     expect(adminPaths['/system/schema/tables']?.post).toBeDefined();
+    expect(adminPaths['/system/schema/tables/{table}']?.get).toBeDefined();
     expect(adminPaths['/system/schema/tables/{table}']?.patch).toBeDefined();
     expect(adminPaths['/system/schema/tables/{table}']?.delete).toBeDefined();
     expect(adminPaths['/system/schema/tables/{table}/fields']?.post).toBeDefined();
@@ -1220,6 +1236,9 @@ describe('generateScopedOpenApiDocument', () => {
     ).toBeDefined();
     expect(adminPaths['/system/schema/relationships']?.post).toBeDefined();
     expect(
+      adminPaths['/system/schema/relationships/{table}/{constraintName}']?.patch,
+    ).toBeDefined();
+    expect(
       adminPaths['/system/schema/relationships/{table}/{constraintName}']?.delete,
     ).toBeDefined();
 
@@ -1228,15 +1247,22 @@ describe('generateScopedOpenApiDocument', () => {
       accessGate,
       memberActor,
     );
-    const memberPaths = memberDoc.paths as Record<string, unknown>;
+    const memberPaths = memberDoc.paths as Record<
+      string,
+      Record<string, unknown> | undefined
+    >;
     expect(memberPaths['/system/schema']).toBeUndefined();
     expect(memberPaths['/system/schema/tables']).toBeUndefined();
     expect(memberPaths['/system/schema/tables/{table}']).toBeUndefined();
+    expect(memberPaths['/system/schema/tables/{table}']?.get).toBeUndefined();
     expect(memberPaths['/system/schema/tables/{table}/fields']).toBeUndefined();
     expect(memberPaths['/system/schema/tables/{table}/fields/{field}']).toBeUndefined();
     expect(memberPaths['/system/schema/relationships']).toBeUndefined();
     expect(
       memberPaths['/system/schema/relationships/{table}/{constraintName}'],
+    ).toBeUndefined();
+    expect(
+      memberPaths['/system/schema/relationships/{table}/{constraintName}']?.patch,
     ).toBeUndefined();
   });
 

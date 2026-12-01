@@ -4,6 +4,7 @@ import type { DynamicDatabase } from '../db/database-types.js';
 import { AppError } from '../errors/app-error.js';
 import { assertUserCreatableTableName } from '../schema/introspect-schema.js';
 import type { ColumnSchema } from '../schema/schema-types.js';
+import { isExtensibleSystemTable } from '../system-access/system-tables.js';
 
 export const IDENTIFIER_PATTERN = /^[a-zA-Z_][a-zA-Z0-9_]{0,62}$/;
 
@@ -166,7 +167,7 @@ const FOREIGN_KEY_DELETE_ACTION_SPEC_MAP: Readonly<
     postgresSql: 'RESTRICT',
     creatableViaApi: true,
     description:
-      'Default for Schema Builder relationships; prevents deleting a referenced row while child rows point to it.',
+      'Default for user-table relationships; prevents deleting a referenced row while child rows point to it (links to system_users, system_files, and system_roles default to set_null or cascade instead).',
   },
   cascade: {
     action: 'cascade',
@@ -247,6 +248,35 @@ export function assertValidUserTableName(value: unknown, label = 'Table name'): 
     throw new AppError(
       'RESERVED_TABLE',
       `Table name "${value}" is reserved by the platform`,
+      { table: value },
+    );
+  }
+  return assertValidIdentifier(value, label);
+}
+
+export function assertValidExtensibleOrUserTableName(
+  value: unknown,
+  label = 'Table name',
+): string {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new AppError(
+      'BAD_REQUEST',
+      `${label} must match /^[a-zA-Z_][a-zA-Z0-9_]{0,62}$/`,
+      { identifier: value },
+    );
+  }
+  const lower = value.toLowerCase();
+  if (lower === 'system' || lower === 'admin') {
+    throw new AppError(
+      'RESERVED_TABLE',
+      `Table name "${value}" is reserved by the platform`,
+      { table: value },
+    );
+  }
+  if (lower.startsWith('system_') && !isExtensibleSystemTable(value)) {
+    throw new AppError(
+      'RESERVED_TABLE',
+      `Cannot modify reserved system table "${value}"; only "system_users", "system_files", and "system_roles" allow custom columns and relationships`,
       { table: value },
     );
   }

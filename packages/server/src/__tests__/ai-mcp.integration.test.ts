@@ -1208,7 +1208,7 @@ describe('AI Users, Revocable API Tokens & MCP Server End-to-End Integration', (
     const adminAiToken =
       readBody<ApiItemResponse<MintedTokenPayload>>(mintAdminAiRes).data.token;
 
-    // tools/list includes all 9 admin schema builder tools
+    // tools/list includes all 11 admin schema builder tools
     const adminToolsRes = await request(server.app)
       .post('/system/mcp')
       .set('Authorization', `Bearer ${adminAiToken}`)
@@ -1220,6 +1220,7 @@ describe('AI Users, Revocable API Tokens & MCP Server End-to-End Integration', (
 
     for (const expectedSchemaTool of [
       'inspect_schema',
+      'inspect_table',
       'create_table',
       'rename_table',
       'delete_table',
@@ -1227,10 +1228,214 @@ describe('AI Users, Revocable API Tokens & MCP Server End-to-End Integration', (
       'update_field',
       'delete_field',
       'create_relationship',
+      'update_relationship',
       'delete_relationship',
     ]) {
       expect(adminToolNames).toContain(expectedSchemaTool);
     }
+
+    // Non-admin AI user is rejected when calling inspect_table (NOT_FOUND)
+    const nonAdminInspectTableRes = await request(server.app)
+      .post('/system/mcp')
+      .set('Authorization', `Bearer ${aiApiToken}`)
+      .send({
+        jsonrpc: '2.0',
+        id: 'non-admin-inspect-table',
+        method: 'tools/call',
+        params: { name: 'inspect_table', arguments: { table: 'system_users' } },
+      });
+    const nonAdminInspectTableParsed = parseToolText<ApiErrorResponse>(
+      readBody<JsonRpcEnvelope<McpToolCallEnvelopeResult>>(nonAdminInspectTableRes),
+    );
+    expect(nonAdminInspectTableParsed.isError).toBe(true);
+    expect(nonAdminInspectTableParsed.data.error.code).toBe('NOT_FOUND');
+
+    // Admin AI calling inspect_table on system_users sees isSystem: true on built-in columns
+    const inspectSysUsersRes = await request(server.app)
+      .post('/system/mcp')
+      .set('Authorization', `Bearer ${adminAiToken}`)
+      .send({
+        jsonrpc: '2.0',
+        id: 'admin-inspect-system-users',
+        method: 'tools/call',
+        params: { name: 'inspect_table', arguments: { table: 'system_users' } },
+      });
+    const inspectSysUsersParsed = parseToolText<
+      ApiItemResponse<{
+        name: string;
+        isSystem: boolean;
+        columns: Array<{ name: string; isSystem: boolean }>;
+      }>
+    >(readBody<JsonRpcEnvelope<McpToolCallEnvelopeResult>>(inspectSysUsersRes));
+    expect(inspectSysUsersParsed.isError).toBe(false);
+    expect(inspectSysUsersParsed.data.data.name).toBe('system_users');
+    expect(inspectSysUsersParsed.data.data.isSystem).toBe(true);
+    expect(inspectSysUsersParsed.data.data.columns.every((col) => col.isSystem)).toBe(
+      true,
+    );
+
+    // Admin AI adds custom column `department` on `system_users`, sees it in list_tables & inspect_table,
+    // writes/reads it via update_record / get_record, hits RESERVED_COLUMN on built-in `email`, and cleans up `department`
+    const addDeptFieldRes = await request(server.app)
+      .post('/system/mcp')
+      .set('Authorization', `Bearer ${adminAiToken}`)
+      .send({
+        jsonrpc: '2.0',
+        id: 'admin-add-dept-field',
+        method: 'tools/call',
+        params: {
+          name: 'add_field',
+          arguments: {
+            table: 'system_users',
+            name: 'department',
+            type: 'text',
+            nullable: true,
+          },
+        },
+      });
+    const addDeptFieldParsed = parseToolText<
+      ApiItemResponse<{ name: string; isSystem: boolean }>
+    >(readBody<JsonRpcEnvelope<McpToolCallEnvelopeResult>>(addDeptFieldRes));
+    expect(addDeptFieldParsed.isError).toBe(false);
+    expect(addDeptFieldParsed.data.data).toMatchObject({
+      name: 'department',
+      isSystem: false,
+    });
+
+    const listWithDeptRes = await request(server.app)
+      .post('/system/mcp')
+      .set('Authorization', `Bearer ${adminAiToken}`)
+      .send({
+        jsonrpc: '2.0',
+        id: 'admin-list-with-dept',
+        method: 'tools/call',
+        params: { name: 'list_tables', arguments: {} },
+      });
+    const listWithDeptParsed = parseToolText<{
+      tables: Array<{
+        name: string;
+        readableColumns: Array<{ name: string }>;
+        writableColumns: string[];
+      }>;
+    }>(readBody<JsonRpcEnvelope<McpToolCallEnvelopeResult>>(listWithDeptRes));
+    expect(listWithDeptParsed.isError).toBe(false);
+    const sysUsersWithDept = listWithDeptParsed.data.tables.find(
+      (t) => t.name === 'system_users',
+    );
+    expect(sysUsersWithDept?.readableColumns.some((c) => c.name === 'department')).toBe(
+      true,
+    );
+    expect(sysUsersWithDept?.writableColumns.includes('department')).toBe(true);
+
+    const inspectWithDeptRes = await request(server.app)
+      .post('/system/mcp')
+      .set('Authorization', `Bearer ${adminAiToken}`)
+      .send({
+        jsonrpc: '2.0',
+        id: 'admin-inspect-with-dept',
+        method: 'tools/call',
+        params: { name: 'inspect_table', arguments: { table: 'system_users' } },
+      });
+    const inspectWithDeptParsed = parseToolText<
+      ApiItemResponse<{
+        columns: Array<{ name: string; isSystem: boolean }>;
+      }>
+    >(readBody<JsonRpcEnvelope<McpToolCallEnvelopeResult>>(inspectWithDeptRes));
+    expect(inspectWithDeptParsed.isError).toBe(false);
+    expect(
+      inspectWithDeptParsed.data.data.columns.find((c) => c.name === 'department'),
+    ).toMatchObject({
+      name: 'department',
+      isSystem: false,
+    });
+
+    const updateDeptRecordRes = await request(server.app)
+      .post('/system/mcp')
+      .set('Authorization', `Bearer ${adminAiToken}`)
+      .send({
+        jsonrpc: '2.0',
+        id: 'admin-update-dept-record',
+        method: 'tools/call',
+        params: {
+          name: 'update_record',
+          arguments: {
+            table: 'system_users',
+            id: adminAiUserId,
+            data: { department: 'Platform Architecture' },
+          },
+        },
+      });
+    const updateDeptRecordParsed = parseToolText<
+      ApiItemResponse<{ id: string; department: string | null }>
+    >(readBody<JsonRpcEnvelope<McpToolCallEnvelopeResult>>(updateDeptRecordRes));
+    expect(updateDeptRecordParsed.isError).toBe(false);
+    expect(updateDeptRecordParsed.data.data.department).toBe('Platform Architecture');
+
+    const getDeptRecordRes = await request(server.app)
+      .post('/system/mcp')
+      .set('Authorization', `Bearer ${adminAiToken}`)
+      .send({
+        jsonrpc: '2.0',
+        id: 'admin-get-dept-record',
+        method: 'tools/call',
+        params: {
+          name: 'get_record',
+          arguments: {
+            table: 'system_users',
+            id: adminAiUserId,
+            fields: ['id', 'email', 'department'],
+          },
+        },
+      });
+    const getDeptRecordParsed = parseToolText<
+      ApiItemResponse<{ id: string; department: string | null }>
+    >(readBody<JsonRpcEnvelope<McpToolCallEnvelopeResult>>(getDeptRecordRes));
+    expect(getDeptRecordParsed.isError).toBe(false);
+    expect(getDeptRecordParsed.data.data.department).toBe('Platform Architecture');
+
+    const deleteReservedEmailRes = await request(server.app)
+      .post('/system/mcp')
+      .set('Authorization', `Bearer ${adminAiToken}`)
+      .send({
+        jsonrpc: '2.0',
+        id: 'admin-delete-reserved-email',
+        method: 'tools/call',
+        params: {
+          name: 'delete_field',
+          arguments: {
+            table: 'system_users',
+            field: 'email',
+            confirmDelete: true,
+          },
+        },
+      });
+    const deleteReservedEmailParsed = parseToolText<ApiErrorResponse>(
+      readBody<JsonRpcEnvelope<McpToolCallEnvelopeResult>>(deleteReservedEmailRes),
+    );
+    expect(deleteReservedEmailParsed.isError).toBe(true);
+    expect(deleteReservedEmailParsed.data.error.code).toBe('RESERVED_COLUMN');
+
+    const cleanupDeptFieldRes = await request(server.app)
+      .post('/system/mcp')
+      .set('Authorization', `Bearer ${adminAiToken}`)
+      .send({
+        jsonrpc: '2.0',
+        id: 'admin-cleanup-dept-field',
+        method: 'tools/call',
+        params: {
+          name: 'delete_field',
+          arguments: {
+            table: 'system_users',
+            field: 'department',
+            confirmDelete: true,
+          },
+        },
+      });
+    expect(
+      parseToolText(
+        readBody<JsonRpcEnvelope<McpToolCallEnvelopeResult>>(cleanupDeptFieldRes),
+      ).isError,
+    ).toBe(false);
 
     // Even for an admin AI user, list_tables never exposes write-only columns (password_hash, token_hash)
     const adminListTablesRes = await request(server.app)
@@ -1327,10 +1532,88 @@ describe('AI Users, Revocable API Tokens & MCP Server End-to-End Integration', (
           },
         },
       });
+    const createdFkParsed = parseToolText<
+      ApiItemResponse<{ constraintName: string; onDelete: string }>
+    >(readBody<JsonRpcEnvelope<McpToolCallEnvelopeResult>>(createRelCall));
+    expect(createdFkParsed.isError).toBe(false);
+    const fkConstraintName = createdFkParsed.data.data.constraintName;
+
+    // Admin AI updates the FK's onDelete rule and a polymorphic relationship's allowedTables via update_relationship
+    const updateFkToRestrictCall = await request(server.app)
+      .post('/system/mcp')
+      .set('Authorization', `Bearer ${adminAiToken}`)
+      .send({
+        jsonrpc: '2.0',
+        id: 'admin-update-fk-restrict',
+        method: 'tools/call',
+        params: {
+          name: 'update_relationship',
+          arguments: {
+            table: 'ai_tasks',
+            constraintName: fkConstraintName,
+            onDelete: 'restrict',
+          },
+        },
+      });
+    const updateFkToRestrictParsed = parseToolText<
+      ApiItemResponse<{ kind: string; constraintName: string; onDelete: string }>
+    >(readBody<JsonRpcEnvelope<McpToolCallEnvelopeResult>>(updateFkToRestrictCall));
+    expect(updateFkToRestrictParsed.isError).toBe(false);
+    expect(updateFkToRestrictParsed.data.data).toMatchObject({
+      kind: 'many-to-one',
+      constraintName: fkConstraintName,
+      onDelete: 'restrict',
+    });
+
+    const createPolyRelCall = await request(server.app)
+      .post('/system/mcp')
+      .set('Authorization', `Bearer ${adminAiToken}`)
+      .send({
+        jsonrpc: '2.0',
+        id: 'admin-create-poly-rel',
+        method: 'tools/call',
+        params: {
+          name: 'create_relationship',
+          arguments: {
+            kind: 'polymorphic',
+            name: 'linked_item',
+            sourceTable: 'ai_tasks',
+            allowedTables: ['ai_projects'],
+            nullable: true,
+          },
+        },
+      });
     expect(
-      parseToolText(readBody<JsonRpcEnvelope<McpToolCallEnvelopeResult>>(createRelCall))
-        .isError,
+      parseToolText(
+        readBody<JsonRpcEnvelope<McpToolCallEnvelopeResult>>(createPolyRelCall),
+      ).isError,
     ).toBe(false);
+
+    const updatePolyRelCall = await request(server.app)
+      .post('/system/mcp')
+      .set('Authorization', `Bearer ${adminAiToken}`)
+      .send({
+        jsonrpc: '2.0',
+        id: 'admin-update-poly-rel',
+        method: 'tools/call',
+        params: {
+          name: 'update_relationship',
+          arguments: {
+            table: 'ai_tasks',
+            constraintName: 'linked_item',
+            allowedTables: ['ai_projects', 'articles'],
+          },
+        },
+      });
+    const updatePolyRelParsed = parseToolText<
+      ApiItemResponse<{ kind: string; name: string; allowedTables: string[] }>
+    >(readBody<JsonRpcEnvelope<McpToolCallEnvelopeResult>>(updatePolyRelCall));
+    expect(updatePolyRelParsed.isError).toBe(false);
+    expect(updatePolyRelParsed.data.data).toMatchObject({
+      kind: 'polymorphic',
+      name: 'linked_item',
+      allowedTables: ['ai_projects', 'articles'],
+    });
 
     // Insert a row into ai_projects so the non-empty row-count brake triggers
     const insertProjectCall = await request(server.app)
@@ -2136,7 +2419,7 @@ describe('AI Users, Revocable API Tokens & MCP Server End-to-End Integration', (
       .post('/system/schema/relationships')
       .set('Authorization', `Bearer ${adminAccessToken}`)
       .send({
-        kind: 'many-to-any',
+        kind: 'polymorphic',
         name: 'subject',
         sourceTable: 'article_comments',
         allowedTables: ['articles', 'internal_payroll'],
@@ -2180,7 +2463,7 @@ describe('AI Users, Revocable API Tokens & MCP Server End-to-End Integration', (
       .post('/system/schema/relationships')
       .set('Authorization', `Bearer ${adminAccessToken}`)
       .send({
-        kind: 'many-to-any',
+        kind: 'polymorphic',
         name: 'linked',
         sourceTable: 'articles',
         allowedTables: ['article_comments'],
@@ -2497,7 +2780,7 @@ describe('AI Users, Revocable API Tokens & MCP Server End-to-End Integration', (
       .post('/system/schema/relationships')
       .set('Authorization', `Bearer ${adminAccessToken}`)
       .send({
-        kind: 'many-to-any',
+        kind: 'polymorphic',
         name: 'token_poly',
         sourceTable: 'articles',
         allowedTables: ['article_comments', 'system_api_tokens'],

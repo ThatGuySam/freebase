@@ -2,6 +2,22 @@
 
 > Finished milestones moved from [`TODO.md`](TODO.md). Architecture & roadmap: [`docs/architecture.md`](docs/architecture.md)
 
+### Full Schema Management API (Completed 2026-12-01)
+
+> goal: Manage 100% of the schema over HTTP & MCP (ready for the ERD GUI) — full CRUD on user tables, custom columns on core `system_*` tables with built-in columns locked, and clean naming.
+
+- [x] Custom columns & links on core `system_*` tables (`system_users`, `system_files`, `system_roles`)
+  - [x] add, edit, and remove custom columns and links on `system_users`, `system_files`, and `system_roles`
+  - [x] lock built-in columns and built-in links (`403 RESERVED_COLUMN`) so nobody (even admins) can edit or delete them
+  - [x] require custom `system_*` columns to allow `null` or have a default so signups and uploads never break
+  - [x] flag built-in vs custom columns (`isSystem`) in `GET /system/schema` for the GUI
+  - [x] custom columns work out of the box across REST, MCP, and OpenAPI
+- [x] Complete schema CRUD across HTTP & MCP
+  - [x] add single-table inspect (`GET /system/schema/tables/:table` + MCP `inspect_table`)
+  - [x] edit links in place (`PATCH /system/schema/relationships/:table/:constraintName` + MCP `update_relationship`) for FK `onDelete` and polymorphic `allowedTables`
+- [x] Rename `many-to-any` -> `polymorphic` across the API, MCP, OpenAPI, docs, and tests
+      Definition of Done: Admins have 100% API & MCP control over user tables and custom columns/links on `system_users`, `system_files`, and `system_roles`, built-in columns stay locked, and `polymorphic` replaces `many-to-any` everywhere.
+
 ### External Auth & Enterprise SSO (Completed 2026-12-01)
 
 > goal: Trust tokens from Clerk and company SSO providers without making users sign in twice.

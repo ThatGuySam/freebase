@@ -33,9 +33,9 @@ curl -s "http://localhost:3000/posts?fields=id,title,author.name,comments.id,com
 - **Mix `*` with links:** `fields=*,author.name,tags.*` grabs every allowed column on `posts` plus nested fields.
 - **Read a single row by ID:** `GET /posts/1?fields=id,title,author.name,comments.body` returns `{ "data": { ... } }` (or `404 NOT_FOUND` if missing, malformed, or hidden by policy).
 
-### Reading Polymorphic (`many-to-any`) Links
+### Reading Polymorphic (`polymorphic`) Links
 
-When a table has a `many-to-any` link (like `activity_logs.subject` pointing to `posts` or `projects`), every resolved object automatically includes `"_table"` naming which table it came from:
+When a table has a `polymorphic` link (like `activity_logs.subject` pointing to `posts` or `projects`), every resolved object automatically includes `"_table"` naming which table it came from:
 
 - **All readable fields on whichever table matches:** `fields=id,action,subject`
 - **Shared field names across targets:** `fields=id,subject.title,subject.name` (picks matching columns on targets that have them)

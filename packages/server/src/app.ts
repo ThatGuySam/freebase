@@ -326,9 +326,16 @@ export async function createBaasServer(
       storageAdapter,
       getSchemaRegistry: () => currentSchema,
       getOpenApiDocument: (actor) =>
-        generateScopedOpenApiDocument(currentSchema, accessGate, actor, {
-          enableSystemTables: config.enableSystemTables,
-        }),
+        actor.isAdmin
+          ? generateScopedOpenApiDocument(currentSchema, accessGate, actor, {
+              enableSystemTables: config.enableSystemTables,
+            })
+          : dbClient.withTimeout((trx) =>
+              generateScopedOpenApiDocument(currentSchema, accessGate, actor, {
+                enableSystemTables: config.enableSystemTables,
+                executor: trx,
+              }),
+            ),
       refreshSchema,
       tableHandlers,
       plugins,

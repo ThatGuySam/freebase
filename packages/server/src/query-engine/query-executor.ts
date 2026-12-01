@@ -23,7 +23,7 @@ import type { KyselyExecutor } from '../db/database-types.js';
 import { AppError, mapDatabaseError } from '../errors/app-error.js';
 import type {
   ColumnSchema,
-  ManyToAnyRelation,
+  PolymorphicRelation,
   RelationSchema,
   SchemaRegistry,
   TableSchema,
@@ -137,7 +137,7 @@ type ResolvedRelationSelection =
   | {
       kind: 'standard';
       name: string;
-      relation: Exclude<RelationSchema, ManyToAnyRelation>;
+      relation: Exclude<RelationSchema, PolymorphicRelation>;
       targetNode: ResolvedSelectionNode;
       deepNode?: ParsedDeepNode;
       junctionTable?: TableSchema;
@@ -146,7 +146,7 @@ type ResolvedRelationSelection =
   | {
       kind: 'polymorphic';
       name: string;
-      relation: ManyToAnyRelation;
+      relation: PolymorphicRelation;
       targets: ResolvedSelectionNode[];
       deepNode?: ParsedDeepNode;
     };
@@ -1069,7 +1069,7 @@ export async function executeAggregateQuery(
         );
       }
 
-      if (rel.kind === 'many-to-any') {
+      if (rel.kind === 'polymorphic') {
         const currentTableDecision = await getOrLoadReadDecision(
           params.accessGate,
           params.actor,
@@ -1433,8 +1433,8 @@ async function resolveSelectionNode(
       if (colonIdx > 0 && colonIdx < entryName.length - 1) {
         const baseRelName = entryName.slice(0, colonIdx);
         const targetQualifier = entryName.slice(colonIdx + 1);
-        const m2aRel = table.relations.get(baseRelName);
-        if (m2aRel && m2aRel.kind === 'many-to-any') {
+        const polyRel = table.relations.get(baseRelName);
+        if (polyRel && polyRel.kind === 'polymorphic') {
           const reqTree = getOrInitRelationRequest(baseRelName);
           if (subTree === null) {
             reqTree.explicitEntries.set(`${targetQualifier}:*`, null);
@@ -1549,7 +1549,7 @@ async function resolveSelectionNode(
 
     const childDeep = deepNode?.children.get(relName);
 
-    if (relSchema.kind === 'many-to-any') {
+    if (relSchema.kind === 'polymorphic') {
       const polySelection = await resolvePolymorphicRelationSelection(
         table,
         decision,
@@ -1676,7 +1676,7 @@ function tableHasAnyReadableColumn(
 function canReadPolymorphicColumnsOnSource(
   table: TableSchema,
   decision: AccessDecision,
-  rel: ManyToAnyRelation,
+  rel: PolymorphicRelation,
 ): boolean {
   return (
     decision.allowed &&
@@ -1695,7 +1695,7 @@ async function isRelationReadableOnTable(
     return false;
   }
 
-  if (rel.kind === 'many-to-any') {
+  if (rel.kind === 'polymorphic') {
     const srcDecision = await getOrLoadReadDecision(
       ctx.accessGate,
       ctx.actor,
@@ -1777,7 +1777,7 @@ async function resolvePolymorphicRelationSelection(
   sourceTable: TableSchema,
   sourceDecision: AccessDecision,
   relName: string,
-  relSchema: ManyToAnyRelation,
+  relSchema: PolymorphicRelation,
   relSubTree: RawFieldTree,
   childDeep: ParsedDeepNode | undefined,
   nextDepth: number,

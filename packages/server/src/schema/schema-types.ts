@@ -14,6 +14,7 @@ export interface ColumnSchema {
   isNullable: boolean;
   hasDefault: boolean;
   isPrimaryKey: boolean;
+  isSystem?: boolean;
   isEnum: boolean;
   enumValues?: string[];
   isLargeInteger: boolean; // true for int8 / bigserial / numeric integers serialized as string
@@ -27,7 +28,7 @@ export interface ForeignKeyMetadata {
   hasCoveringIndex: boolean;
 }
 
-export type RelationKind = 'many-to-one' | 'one-to-many' | 'many-to-many' | 'many-to-any';
+export type RelationKind = 'many-to-one' | 'one-to-many' | 'many-to-many' | 'polymorphic';
 
 export interface ManyToOneRelation {
   kind: 'many-to-one';
@@ -59,8 +60,8 @@ export interface ManyToManyRelation {
   targetColumn: string;
 }
 
-export interface ManyToAnyRelation {
-  kind: 'many-to-any';
+export interface PolymorphicRelation {
+  kind: 'polymorphic';
   name: string;
   sourceTable: string;
   typeColumn: string;
@@ -77,7 +78,7 @@ export interface PolymorphicRelationConfig {
 }
 
 export type RelationSchema =
-  ManyToOneRelation | OneToManyRelation | ManyToManyRelation | ManyToAnyRelation;
+  ManyToOneRelation | OneToManyRelation | ManyToManyRelation | PolymorphicRelation;
 
 export interface TableSchema {
   name: string;

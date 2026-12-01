@@ -25,12 +25,14 @@ import {
   type MutableForeignKeyOnDelete,
   type SchemaManager,
   type UpdateFieldRequest,
+  type UpdateRelationshipRequest,
 } from '../schema-manager/index.js';
 import type {
   RelationSchema,
   SchemaRegistry,
   TableSchema,
 } from '../schema/schema-types.js';
+import { isPlainObject, isVirtualSystemField } from '../system-access/index.js';
 import {
   executeBatchWrites,
   executeFilterDelete,
@@ -338,6 +340,22 @@ export function createMcpServer(deps: McpServerDependencies): McpServer {
           if (creatableField || updatableField) {
             writableColumns.push(col.name);
             writableColumnNames.add(col.name);
+          }
+        }
+
+        if (table.name === 'system_users') {
+          const canWritePassword =
+            (canCreate &&
+              (createDecision.allowedFields === '*' ||
+                createDecision.allowedFields.has('password') ||
+                createDecision.allowedFields.has('password_hash'))) ||
+            (canUpdate &&
+              (updateDecision.allowedFields === '*' ||
+                updateDecision.allowedFields.has('password') ||
+                updateDecision.allowedFields.has('password_hash')));
+          if (canWritePassword && !writableColumnNames.has('password')) {
+            writableColumns.push('password');
+            writableColumnNames.add('password');
           }
         }
 
@@ -935,88 +953,98 @@ export function createMcpServer(deps: McpServerDependencies): McpServer {
       }
 
       case 'run_batch': {
-        const canBatch = await deps.accessGate.authorizeSystemAction(actor, 'batch');
-        if (!canBatch) {
-          throw new AppError('NOT_FOUND');
-        }
-
-        const rawOps = args.operations;
-        if (!Array.isArray(rawOps) || rawOps.length === 0) {
-          throw new AppError(
-            'BAD_REQUEST',
-            'Argument "operations" must be a non-empty array',
-          );
-        }
-
-        const confirmDelete = readOptionalBooleanArg(args, 'confirmDelete');
         const schemaRegistry = deps.getSchemaRegistry();
         const maxScanDepth = Math.max(
           MAX_NESTED_DELETE_SCAN_DEPTH,
           deps.config.maxNestingDepth + 2,
         );
 
-        for (let i = 0; i < rawOps.length; i += 1) {
-          const step: unknown = rawOps[i];
-          if (!isPlainObject(step) || typeof step.table !== 'string') {
-            continue;
-          }
-          if (step.table.trim().length === 0) {
-            continue;
-          }
-          const stepAction = step.action;
-          if (
-            stepAction !== 'create' &&
-            stepAction !== 'update' &&
-            stepAction !== 'delete'
-          ) {
-            continue;
-          }
-          const target = schemaRegistry.tables.get(step.table);
-          if (
-            !target ||
-            target.isInternal ||
-            INTERNAL_SYSTEM_TABLES.has(target.name.toLowerCase()) ||
-            (!deps.config.enableSystemTables && target.isSystem)
-          ) {
-            throw new AppError('NOT_FOUND', undefined, {
-              stepIndex: i,
-              table: step.table,
-              action: stepAction,
-            });
-          }
-          const stepDecision = await deps.accessGate.authorizeTableAction(
+        const { rawOps, confirmDelete } = await runWithOptionalExecutor(async (trx) => {
+          const canBatch = await deps.accessGate.authorizeSystemAction(
             actor,
-            target.name,
-            stepAction,
+            'batch',
+            trx,
           );
-          if (!stepDecision.allowed) {
-            throw new AppError('NOT_FOUND', undefined, {
-              stepIndex: i,
-              table: step.table,
-              action: stepAction,
-            });
+          if (!canBatch) {
+            throw new AppError('NOT_FOUND');
           }
-          if (
-            target.name === 'system_jobs' &&
-            (stepAction === 'create' || stepAction === 'update')
-          ) {
+
+          const operations = args.operations;
+          if (!Array.isArray(operations) || operations.length === 0) {
             throw new AppError(
               'BAD_REQUEST',
-              'system_jobs rows are managed by the trigger engine and cannot be created or updated directly',
-              { stepIndex: i, table: 'system_jobs', action: stepAction },
+              'Argument "operations" must be a non-empty array',
             );
           }
-          if (
-            target.name === 'system_emails' &&
-            (stepAction === 'create' || stepAction === 'update')
-          ) {
-            throw new AppError(
-              'BAD_REQUEST',
-              'Use POST /system/email/send to send emails; system_emails rows cannot be created or updated directly',
-              { stepIndex: i, table: 'system_emails', action: stepAction },
+
+          const parsedConfirmDelete = readOptionalBooleanArg(args, 'confirmDelete');
+
+          for (let i = 0; i < operations.length; i += 1) {
+            const step: unknown = operations[i];
+            if (!isPlainObject(step) || typeof step.table !== 'string') {
+              continue;
+            }
+            if (step.table.trim().length === 0) {
+              continue;
+            }
+            const stepAction = step.action;
+            if (
+              stepAction !== 'create' &&
+              stepAction !== 'update' &&
+              stepAction !== 'delete'
+            ) {
+              continue;
+            }
+            const target = schemaRegistry.tables.get(step.table);
+            if (
+              !target ||
+              target.isInternal ||
+              INTERNAL_SYSTEM_TABLES.has(target.name.toLowerCase()) ||
+              (!deps.config.enableSystemTables && target.isSystem)
+            ) {
+              throw new AppError('NOT_FOUND', undefined, {
+                stepIndex: i,
+                table: step.table,
+                action: stepAction,
+              });
+            }
+            const stepDecision = await deps.accessGate.authorizeTableAction(
+              actor,
+              target.name,
+              stepAction,
+              trx,
             );
+            if (!stepDecision.allowed) {
+              throw new AppError('NOT_FOUND', undefined, {
+                stepIndex: i,
+                table: step.table,
+                action: stepAction,
+              });
+            }
+            if (
+              target.name === 'system_jobs' &&
+              (stepAction === 'create' || stepAction === 'update')
+            ) {
+              throw new AppError(
+                'BAD_REQUEST',
+                'system_jobs rows are managed by the trigger engine and cannot be created or updated directly',
+                { stepIndex: i, table: 'system_jobs', action: stepAction },
+              );
+            }
+            if (
+              target.name === 'system_emails' &&
+              (stepAction === 'create' || stepAction === 'update')
+            ) {
+              throw new AppError(
+                'BAD_REQUEST',
+                'Use POST /system/email/send to send emails; system_emails rows cannot be created or updated directly',
+                { stepIndex: i, table: 'system_emails', action: stepAction },
+              );
+            }
           }
-        }
+
+          return { rawOps: operations, confirmDelete: parsedConfirmDelete };
+        });
 
         if (
           batchContainsDestructiveOperation(rawOps, schemaRegistry, maxScanDepth) &&
@@ -1043,6 +1071,13 @@ export function createMcpServer(deps: McpServerDependencies): McpServer {
         await requireSchemaManage(actor);
         const snapshot = await schemaManager.inspectSchema();
         return { data: snapshot };
+      }
+
+      case 'inspect_table': {
+        await requireSchemaManage(actor);
+        const table = requireNonEmptyStringArg(args, 'table');
+        const tableMeta = await schemaManager.inspectTable(table);
+        return { data: tableMeta };
       }
 
       case 'create_table': {
@@ -1105,6 +1140,19 @@ export function createMcpServer(deps: McpServerDependencies): McpServer {
         const relInput = parseCreateRelationshipArgs(args);
         const created = await schemaManager.createRelationship(relInput);
         return { data: created };
+      }
+
+      case 'update_relationship': {
+        await requireSchemaManage(actor);
+        const table = requireNonEmptyStringArg(args, 'table');
+        const constraintName = requireNonEmptyStringArg(args, 'constraintName');
+        const updateInput = parseUpdateRelationshipArgs(args);
+        const updated = await schemaManager.updateRelationship(
+          table,
+          constraintName,
+          updateInput,
+        );
+        return { data: updated };
       }
 
       case 'delete_relationship': {
@@ -1874,6 +1922,29 @@ function buildAdminSchemaToolDefinitions(): McpToolDefinition[] {
       },
     },
     {
+      name: 'inspect_table',
+      description:
+        'Inspect full database schema metadata for a single table or view (admin only).',
+      annotations: {
+        title: 'Inspect Table Schema',
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+      inputSchema: {
+        type: 'object',
+        required: ['table'],
+        properties: {
+          table: {
+            type: 'string',
+            description: 'Table or view name to inspect.',
+          },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
       name: 'create_table',
       description:
         'Create a new user table with primary key ("bigint" or "uuid"), optional created_at/updated_at timestamps, and initial fields (admin only).',
@@ -1954,7 +2025,8 @@ function buildAdminSchemaToolDefinitions(): McpToolDefinition[] {
     },
     {
       name: 'add_field',
-      description: 'Add a new column to an existing user table (admin only).',
+      description:
+        'Add a new custom column to a user table or extensible system table (system_users, system_files, system_roles; admin only).',
       annotations: {
         title: 'Add Field',
         readOnlyHint: false,
@@ -1966,7 +2038,11 @@ function buildAdminSchemaToolDefinitions(): McpToolDefinition[] {
         type: 'object',
         required: ['table', 'name', 'type'],
         properties: {
-          table: { type: 'string', description: 'Target user table name.' },
+          table: {
+            type: 'string',
+            description:
+              'Target user table or extensible system table (system_users, system_files, system_roles).',
+          },
           ...createFieldProperties,
         },
         additionalProperties: false,
@@ -1975,7 +2051,7 @@ function buildAdminSchemaToolDefinitions(): McpToolDefinition[] {
     {
       name: 'update_field',
       description:
-        'Rename, retype, or alter nullability/defaults/indexes on a non-primary-key column (admin only).',
+        'Rename, retype, or alter nullability/defaults/indexes on a non-primary-key custom column of a user table or extensible system table (system_users, system_files, system_roles; admin only).',
       annotations: {
         title: 'Update Field',
         readOnlyHint: false,
@@ -1987,8 +2063,12 @@ function buildAdminSchemaToolDefinitions(): McpToolDefinition[] {
         type: 'object',
         required: ['table', 'field'],
         properties: {
-          table: { type: 'string', description: 'Target user table name.' },
-          field: { type: 'string', description: 'Existing column name.' },
+          table: {
+            type: 'string',
+            description:
+              'Target user table or extensible system table (system_users, system_files, system_roles).',
+          },
+          field: { type: 'string', description: 'Existing custom column name.' },
           newName: { type: 'string' },
           type: { type: 'string', enum: managedTypeEnum },
           nullable: { type: 'boolean' },
@@ -2003,7 +2083,7 @@ function buildAdminSchemaToolDefinitions(): McpToolDefinition[] {
     {
       name: 'delete_field',
       description:
-        'Drop a non-primary-key column from a user table (requires confirmDelete: true when table contains rows; admin only).',
+        'Drop a non-primary-key custom column from a user table or extensible system table (system_users, system_files, system_roles; requires confirmDelete: true when table contains rows; admin only).',
       annotations: {
         title: 'Delete Field',
         readOnlyHint: false,
@@ -2015,8 +2095,12 @@ function buildAdminSchemaToolDefinitions(): McpToolDefinition[] {
         type: 'object',
         required: ['table', 'field'],
         properties: {
-          table: { type: 'string', description: 'Target user table name.' },
-          field: { type: 'string', description: 'Column name to drop.' },
+          table: {
+            type: 'string',
+            description:
+              'Target user table or extensible system table (system_users, system_files, system_roles).',
+          },
+          field: { type: 'string', description: 'Custom column name to drop.' },
           confirmDelete: {
             type: 'boolean',
             description: 'Required when the table contains one or more rows.',
@@ -2028,7 +2112,7 @@ function buildAdminSchemaToolDefinitions(): McpToolDefinition[] {
     {
       name: 'create_relationship',
       description:
-        'Create a many-to-one, many-to-many, or many-to-any relationship with automatic covering indexes (admin only).',
+        'Create a many-to-one, many-to-many, or polymorphic relationship on user tables or extensible system tables (system_users, system_files, system_roles) with automatic covering indexes (admin only).',
       annotations: {
         title: 'Create Relationship',
         readOnlyHint: false,
@@ -2042,7 +2126,7 @@ function buildAdminSchemaToolDefinitions(): McpToolDefinition[] {
         properties: {
           kind: {
             type: 'string',
-            enum: ['many-to-one', 'many-to-many', 'many-to-any'],
+            enum: ['many-to-one', 'many-to-many', 'polymorphic'],
           },
           sourceTable: { type: 'string' },
           sourceColumn: { type: 'string' },
@@ -2060,9 +2144,47 @@ function buildAdminSchemaToolDefinitions(): McpToolDefinition[] {
       },
     },
     {
+      name: 'update_relationship',
+      description:
+        'Update an existing foreign key onDelete rule or polymorphic allowedTables list in place (admin only).',
+      annotations: {
+        title: 'Update Relationship',
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+      inputSchema: {
+        type: 'object',
+        required: ['table', 'constraintName'],
+        properties: {
+          table: {
+            type: 'string',
+            description: 'Source table name (user table or extensible system table).',
+          },
+          constraintName: {
+            type: 'string',
+            description: 'Foreign key constraint name or polymorphic relation name.',
+          },
+          onDelete: {
+            type: 'string',
+            enum: ['restrict', 'cascade', 'set_null'],
+            description: 'Updated foreign key ON DELETE action.',
+          },
+          allowedTables: {
+            type: 'array',
+            minItems: 1,
+            items: { type: 'string' },
+            description: 'Updated allowed target tables for a polymorphic relationship.',
+          },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
       name: 'delete_relationship',
       description:
-        'Delete a foreign key or polymorphic relationship and optionally drop its underlying column(s) (admin only).',
+        'Delete a custom foreign key or polymorphic relationship on a user table or extensible system table (system_users, system_files, system_roles) and optionally drop its underlying column(s) (admin only).',
       annotations: {
         title: 'Delete Relationship',
         readOnlyHint: false,
@@ -2074,7 +2196,10 @@ function buildAdminSchemaToolDefinitions(): McpToolDefinition[] {
         type: 'object',
         required: ['table', 'constraintName'],
         properties: {
-          table: { type: 'string' },
+          table: {
+            type: 'string',
+            description: 'Source table name (user table or extensible system table).',
+          },
           constraintName: { type: 'string' },
           dropColumn: { type: 'boolean' },
           confirmDelete: { type: 'boolean' },
@@ -2221,18 +2346,13 @@ function containsNestedRelationDelete(
       continue;
     }
 
-    if (
-      table &&
-      (table.columns.has(key) ||
-        (table.name === 'system_users' && key === 'password') ||
-        (table.name === 'system_triggers' && key === 'webhook_secret'))
-    ) {
+    if (table && (table.columns.has(key) || isVirtualSystemField(table.name, key))) {
       continue;
     }
 
     const rel = table?.relations.get(key);
     if (rel) {
-      if (rel.kind === 'many-to-any') {
+      if (rel.kind === 'polymorphic') {
         continue;
       }
       const targetTable = schemaRegistry.tables.get(rel.targetTable);
@@ -2514,7 +2634,7 @@ function parseCreateRelationshipArgs(
     };
   }
 
-  if (kind === 'many-to-any') {
+  if (kind === 'polymorphic') {
     const name = requireNonEmptyStringArg(args, 'name');
     const allowedTables = readOptionalStringArrayArg(args, 'allowedTables');
     if (!allowedTables || allowedTables.length === 0) {
@@ -2527,7 +2647,7 @@ function parseCreateRelationshipArgs(
     const keyColumn = readOptionalStringArg(args, 'keyColumn');
     const nullable = readOptionalBooleanArg(args, 'nullable');
     return {
-      kind: 'many-to-any',
+      kind: 'polymorphic',
       name,
       sourceTable,
       allowedTables,
@@ -2539,8 +2659,38 @@ function parseCreateRelationshipArgs(
 
   throw new AppError(
     'BAD_REQUEST',
-    `Unsupported relationship kind "${kind}" (expected "many-to-one", "many-to-many", or "many-to-any")`,
+    `Unsupported relationship kind "${kind}" (expected "many-to-one", "many-to-many", or "polymorphic")`,
   );
+}
+
+function parseUpdateRelationshipArgs(
+  args: Record<string, unknown>,
+): UpdateRelationshipRequest {
+  const onDelete = readOptionalOnDeleteArg(args, 'onDelete');
+  const allowedTables = readOptionalStringArrayArg(args, 'allowedTables');
+
+  if (onDelete === undefined && allowedTables === undefined) {
+    throw new AppError('BAD_REQUEST', 'Provide either "onDelete" or "allowedTables"');
+  }
+
+  if (onDelete !== undefined && allowedTables !== undefined) {
+    throw new AppError(
+      'BAD_REQUEST',
+      'Cannot specify both "onDelete" and "allowedTables" in the same update',
+    );
+  }
+
+  if (allowedTables !== undefined && allowedTables.length === 0) {
+    throw new AppError(
+      'BAD_REQUEST',
+      'Argument "allowedTables" must be a non-empty array of table names',
+    );
+  }
+
+  return {
+    ...(onDelete !== undefined ? { onDelete } : {}),
+    ...(allowedTables !== undefined ? { allowedTables } : {}),
+  };
 }
 
 function requireNonEmptyStringArg(args: Record<string, unknown>, key: string): string {
@@ -2744,12 +2894,4 @@ function readOptionalOnDeleteArg(
     'BAD_REQUEST',
     `Argument "${key}" must be "restrict", "cascade", or "set_null"`,
   );
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    return false;
-  }
-  const proto: unknown = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
 }

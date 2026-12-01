@@ -1408,8 +1408,8 @@ describe('File Storage — Config, Adapters, Local Disk & S3 Integration', () =>
       await expect(stat(batchFilePath)).rejects.toThrow();
     });
 
-    it('supports many-to-any polymorphic links targeting ["posts", "system_files"], nested O2M file deletes on system_users, and ON DELETE SET NULL when an uploader is deleted', async () => {
-      // 1. Create `posts` (bigint PK) and `messages` with many-to-any `attachment` -> ['posts', 'system_files']
+    it('supports polymorphic links targeting ["posts", "system_files"], nested O2M file deletes on system_users, and ON DELETE SET NULL when an uploader is deleted', async () => {
+      // 1. Create `posts` (bigint PK) and `messages` with polymorphic `attachment` -> ['posts', 'system_files']
       const postsTblRes = await request(server.app)
         .post('/system/schema/tables')
         .set('Authorization', `Bearer ${adminToken}`)
@@ -1434,7 +1434,7 @@ describe('File Storage — Config, Adapters, Local Disk & S3 Integration', () =>
         .post('/system/schema/relationships')
         .set('Authorization', `Bearer ${adminToken}`)
         .send({
-          kind: 'many-to-any',
+          kind: 'polymorphic',
           name: 'attachment',
           sourceTable: 'messages',
           allowedTables: ['posts', 'system_files'],

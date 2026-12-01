@@ -34,7 +34,7 @@ POST /system/files/upload → Access Check → Bounded Stream to Disk/S3 → Ins
 | `created_at`        | `timestamptz` | No                   | Upload timestamp (UTC ISO 8601)                           |
 | `updated_at`        | `timestamptz` | Auto-bumped          | Last metadata update timestamp                            |
 
-> **Integrity guardrails:** Direct or nested JSON creates on `system_files` are blocked (`400 BAD_REQUEST` — always use `POST /system/files/upload` so callers can never register fake rows pointing at arbitrary `storage_key` paths). `PATCH /system/files/:id` allows updating `title`, `filename_download`, and `metadata` while rejecting edits to server-managed fields (`size_bytes`, `storage_key`, `mime_type`, `checksum_sha256`, `storage`, `uploaded_by`, `created_at`, `updated_at`) with `422 VALIDATION_ERROR`.
+> **Integrity guardrails:** Direct or nested JSON creates on `system_files` are blocked (`400 BAD_REQUEST` — always use `POST /system/files/upload` so callers can never register fake rows pointing at arbitrary `storage_key` paths). `PATCH /system/files/:id` allows updating `title`, `filename_download`, `metadata`, and any custom columns added via `/system/schema/tables/system_files/fields`, while rejecting edits to server-managed fields (`size_bytes`, `storage_key`, `mime_type`, `checksum_sha256`, `storage`, `uploaded_by`, `created_at`, `updated_at`) with `422 VALIDATION_ERROR`.
 
 ---
 
@@ -167,7 +167,7 @@ Attach a `read` policy on `system_files` to the `"public"` role (either for all 
 
 ## Linking User Tables to `system_files`
 
-User tables can create foreign keys pointing to `system_files.id` (alongside `system_users.id`). Nullable columns default to `onDelete: "set_null"` (non-nullable columns default to `"cascade"`, and `"restrict"` is disallowed so user rows cannot block file deletion):
+User tables can create foreign keys pointing to `system_files.id` (alongside `system_users.id` and `system_roles.id`). Nullable columns default to `onDelete: "set_null"` (non-nullable columns default to `"cascade"`, and `"restrict"` is disallowed so user rows cannot block file deletion):
 
 ```bash
 curl -s -X POST http://localhost:3000/system/schema/relationships \

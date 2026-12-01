@@ -14,6 +14,10 @@ export const ERROR_CATALOG = {
     status: 403,
     defaultMessage: 'Table name is reserved by the platform',
   },
+  RESERVED_COLUMN: {
+    status: 403,
+    defaultMessage: 'Column or relationship is reserved by the platform',
+  },
   INSUFFICIENT_DB_PRIVILEGES: {
     status: 403,
     defaultMessage: 'Database user lacks privileges for this schema operation',
@@ -54,7 +58,9 @@ const ERROR_WHEN_SEEN: Readonly<Record<ErrorCode, string>> = {
   READ_ONLY_VIEW:
     'Caller attempted a `POST`, `PATCH`, `DELETE`, or Schema Builder mutation against a PostgreSQL view.',
   RESERVED_TABLE:
-    'Schema Builder request attempted to create, rename, alter, or drop a reserved `system_*`, `system`, or `admin` table.',
+    'Schema Builder request attempted to create, rename, or drop a reserved `system_*`, `system`, or `admin` table, or alter a non-extensible `system_*` table.',
+  RESERVED_COLUMN:
+    'Schema Builder request attempted to add, rename, alter, or drop a built-in column, virtual credential field, or built-in relationship on a `system_*` table.',
   INSUFFICIENT_DB_PRIVILEGES:
     'Connected PostgreSQL role lacks DDL privileges for the requested Schema Builder operation (PostgreSQL `42501`).',
   NOT_FOUND:

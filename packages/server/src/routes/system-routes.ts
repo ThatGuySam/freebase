@@ -19,6 +19,7 @@ import {
   type CreateTableRequest,
   type RenameTableRequest,
   type UpdateFieldRequest,
+  type UpdateRelationshipRequest,
 } from '../schema-manager/index.js';
 import type {
   PolymorphicRelationConfig,
@@ -165,6 +166,12 @@ export function createSystemRouter(deps: SystemRouteDependencies): Router {
     res.status(200).json({ data: snapshot });
   });
 
+  router.get('/schema/tables/:table', async (req, res) => {
+    await requireSchemaManage(req.actor);
+    const tableMeta = await schemaManager.inspectTable(req.params.table);
+    res.status(200).json({ data: tableMeta });
+  });
+
   router.post('/schema/tables', async (req, res) => {
     await requireSchemaManage(req.actor);
     const created = await schemaManager.createTable(req.body as CreateTableRequest);
@@ -227,6 +234,16 @@ export function createSystemRouter(deps: SystemRouteDependencies): Router {
       req.body as CreateRelationshipRequest,
     );
     res.status(201).json({ data: created });
+  });
+
+  router.patch('/schema/relationships/:table/:constraintName', async (req, res) => {
+    await requireSchemaManage(req.actor);
+    const updated = await schemaManager.updateRelationship(
+      req.params.table,
+      req.params.constraintName,
+      req.body as UpdateRelationshipRequest,
+    );
+    res.status(200).json({ data: updated });
   });
 
   router.delete('/schema/relationships/:table/:constraintName', async (req, res) => {

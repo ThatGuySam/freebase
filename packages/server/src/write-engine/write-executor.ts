@@ -589,7 +589,7 @@ async function executeWriteStepCore(
       const extracted = extractCtidAndCleanRow(inserted);
       savedCtid = extracted.ctid;
       savedRow = extracted.cleanedRow;
-      validateManyToAnyColumnsPostSave(
+      validatePolymorphicColumnsPostSave(
         savedRow,
         preparedData,
         tableSchema,
@@ -639,7 +639,7 @@ async function executeWriteStepCore(
         savedRow = extracted.cleanedRow;
       }
 
-      validateManyToAnyColumnsPostSave(
+      validatePolymorphicColumnsPostSave(
         savedRow,
         preparedData,
         tableSchema,
@@ -2565,7 +2565,7 @@ async function validateAndPrepareWriteData(
   }
 
   if (schemaRegistry) {
-    validateManyToAnyColumnsPreSave(preparedData, tableSchema, schemaRegistry);
+    validatePolymorphicColumnsPreSave(preparedData, tableSchema, schemaRegistry);
   }
 
   if (pendingPlaintextPassword !== undefined) {
@@ -2937,13 +2937,13 @@ function assertForeignKeyColumnWritable(
   }
 }
 
-function validateManyToAnyColumnsPreSave(
+function validatePolymorphicColumnsPreSave(
   preparedData: Record<string, unknown>,
   tableSchema: TableSchema,
   schemaRegistry: SchemaRegistry,
 ): void {
   for (const rel of tableSchema.relations.values()) {
-    if (rel.kind !== 'many-to-any') {
+    if (rel.kind !== 'polymorphic') {
       continue;
     }
 
@@ -2995,14 +2995,14 @@ function validateManyToAnyColumnsPreSave(
   }
 }
 
-function validateManyToAnyColumnsPostSave(
+function validatePolymorphicColumnsPostSave(
   savedRow: Record<string, unknown>,
   preparedData: Record<string, unknown>,
   tableSchema: TableSchema,
   schemaRegistry: SchemaRegistry,
 ): void {
   for (const rel of tableSchema.relations.values()) {
-    if (rel.kind !== 'many-to-any') {
+    if (rel.kind !== 'polymorphic') {
       continue;
     }
 

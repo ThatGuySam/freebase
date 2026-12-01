@@ -41,7 +41,7 @@ curl -s -X DELETE http://localhost:3000/posts/1 \
   -H "Authorization: Bearer $TOKEN"
 ```
 
-### Writing Polymorphic (`many-to-any`) Columns
+### Writing Polymorphic (`polymorphic`) Columns
 
 Set `typeColumn` and `keyColumn` together (or both `null`). The server checks that `typeColumn` is in `allowedTables` and `keyColumn` matches that target table's primary key format (`422 VALIDATION_ERROR` otherwise):
 

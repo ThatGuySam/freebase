@@ -2,13 +2,19 @@ import { sql } from 'kysely';
 import { INTERNAL_SYSTEM_TABLES } from '../access/access-gate.js';
 import type { DatabaseClient } from '../db/database-types.js';
 import { AppError } from '../errors/app-error.js';
+import {
+  isBuiltInSystemColumn,
+  isBuiltInSystemRelation,
+  isExtensibleSystemTable,
+  isVirtualSystemField,
+} from '../system-access/system-tables.js';
 import type {
   ColumnSchema,
   ForeignKeyMetadata,
-  ManyToAnyRelation,
   ManyToManyRelation,
   ManyToOneRelation,
   OneToManyRelation,
+  PolymorphicRelation,
   PolymorphicRelationConfig,
   RelationSchema,
   SchemaRegistry,
@@ -278,6 +284,7 @@ export async function introspectSchema(
       isNullable: !row.not_null,
       hasDefault,
       isPrimaryKey,
+      isSystem: isBuiltInSystemColumn(row.table_name, row.column_name),
       isEnum,
       ...(enumValues !== undefined ? { enumValues } : {}),
       isLargeInteger,
@@ -406,7 +413,7 @@ export async function introspectSchema(
     return Boolean(src && dst && !src.schema.isInternal && !dst.schema.isInternal);
   });
 
-  // 0. Many-to-any (polymorphic) relations from system_relations and options.polymorphicRelations
+  // 0. Polymorphic relations from system_relations and options.polymorphicRelations
   const mergedPolymorphicConfigs: PolymorphicRelationConfig[] = [];
   const seenPolymorphicKeys = new Set<string>();
 
@@ -450,6 +457,8 @@ export async function introspectSchema(
       poly.name.startsWith('_') ||
       sourceEntry.schema.columns.has(poly.name) ||
       sourceEntry.relations.has(poly.name) ||
+      isVirtualSystemField(poly.sourceTable, poly.name) ||
+      isBuiltInSystemRelation(poly.sourceTable, poly.name) ||
       !typeColSchema ||
       !keyColSchema ||
       !isTextCompatiblePolymorphicUdt(typeColSchema.udtName) ||
@@ -479,8 +488,8 @@ export async function introspectSchema(
       continue;
     }
 
-    const m2aRelation: ManyToAnyRelation = {
-      kind: 'many-to-any',
+    const polymorphicRelation: PolymorphicRelation = {
+      kind: 'polymorphic',
       name: poly.name,
       sourceTable: poly.sourceTable,
       typeColumn,
@@ -488,7 +497,7 @@ export async function introspectSchema(
       allowedTables: validAllowedTables,
     };
 
-    sourceEntry.relations.set(poly.name, m2aRelation);
+    sourceEntry.relations.set(poly.name, polymorphicRelation);
   }
 
   // 1. Many-to-one (M2O) relations on sourceTable
@@ -496,6 +505,12 @@ export async function introspectSchema(
   const m2oPreferredCounts = new Map<string, Map<string, number>>();
   for (const fk of routableSingleColumnFks) {
     const preferred = getPreferredM2OName(fk.sourceColumn, fk.targetTable);
+    const skipBuiltIn =
+      isExtensibleSystemTable(fk.sourceTable) &&
+      !isBuiltInSystemColumn(fk.sourceTable, fk.sourceColumn);
+    if (skipBuiltIn && isBuiltInSystemRelation(fk.sourceTable, preferred)) {
+      continue;
+    }
     let counts = m2oPreferredCounts.get(fk.sourceTable);
     if (!counts) {
       counts = new Map<string, number>();
@@ -512,13 +527,20 @@ export async function introspectSchema(
 
     const preferred = getPreferredM2OName(fk.sourceColumn, fk.targetTable);
     const preferredCount = m2oPreferredCounts.get(fk.sourceTable)?.get(preferred) ?? 0;
+    const skipBuiltInSystemRelations =
+      isExtensibleSystemTable(fk.sourceTable) &&
+      !isBuiltInSystemColumn(fk.sourceTable, fk.sourceColumn);
 
-    const relationName = allocateRelationName(sourceEntry, [
-      ...(preferredCount === 1 ? [preferred] : []),
-      `${fk.targetTable}_${fk.sourceColumn}`,
-      `${fk.targetTable}_by_${fk.sourceColumn}`,
-      `${fk.targetTable}_${fk.sourceColumn}_${fk.constraintName}`,
-    ]);
+    const relationName = allocateRelationName(
+      sourceEntry,
+      [
+        ...(preferredCount === 1 ? [preferred] : []),
+        `${fk.targetTable}_${fk.sourceColumn}`,
+        `${fk.targetTable}_by_${fk.sourceColumn}`,
+        `${fk.targetTable}_${fk.sourceColumn}_${fk.constraintName}`,
+      ],
+      skipBuiltInSystemRelations,
+    );
 
     const relation: ManyToOneRelation = {
       kind: 'many-to-one',
@@ -763,19 +785,23 @@ function getPreferredM2OName(sourceColumn: string, targetTable: string): string 
 function allocateRelationName(
   entry: { schema: TableSchema; relations: Map<string, RelationSchema> },
   candidates: string[],
+  skipBuiltInSystemRelations = false,
 ): string {
+  const isBlocked = (candidate: string): boolean =>
+    entry.schema.columns.has(candidate) ||
+    entry.relations.has(candidate) ||
+    isVirtualSystemField(entry.schema.name, candidate) ||
+    (skipBuiltInSystemRelations && isBuiltInSystemRelation(entry.schema.name, candidate));
+
   for (const candidate of candidates) {
-    if (!entry.schema.columns.has(candidate) && !entry.relations.has(candidate)) {
+    if (!isBlocked(candidate)) {
       return candidate;
     }
   }
 
   const base = candidates[0] ?? 'relation';
   let suffix = 2;
-  while (
-    entry.schema.columns.has(`${base}_${suffix}`) ||
-    entry.relations.has(`${base}_${suffix}`)
-  ) {
+  while (isBlocked(`${base}_${suffix}`)) {
     suffix += 1;
   }
   return `${base}_${suffix}`;
