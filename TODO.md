@@ -1,5 +1,5 @@
 ---
-AI Instructions: Always use the same short, punchy - plain Enlgish writing style you see in the doc.
+AI Instructions: Always use the same short, punchy - plain English writing style you see in the doc.
 ---
 
 # TODO
@@ -39,6 +39,7 @@ AI Instructions: Always use the same short, punchy - plain Enlgish writing style
 ### Email Advanced
 
 > goal: Decide what's worth building to turn basic email into a full email service.
+> Guiding principle: Don't reinvent SES, SendGrid, Postmark, Mailgun, etc. We should provide minimal services to have 1st class emailing.
 
 - [ ] Reusable templates
   - [ ] fill-in-the-blank vs full logic, stored in Postgres
@@ -74,6 +75,7 @@ AI Instructions: Always use the same short, punchy - plain Enlgish writing style
 
 > goal: Gut-check the big ideas before building — decide what gets a spec, what gets parked, and what gets cut.
 
+- [ ] **Schema Manager Cleanup** — Split up `schema-manager.ts`
 - [ ] **Column validation & cell rules**
   - rules for what a column can hold (formats, ranges, choices)
   - conditional rules based on other columns or row state
@@ -103,13 +105,14 @@ AI Instructions: Always use the same short, punchy - plain Enlgish writing style
 - [ ] **Speed & safety guardrails**
   - per-user and per-IP rate limits
   - optional Redis/Valkey caching (weighed against keeping deploys simple)
-- [ ] **Advanced Postgres**
-  - materialized views and partitioned tables
-  - scheduled schema refresh and read replicas
-  - multi-schema / multi-tenant setups (without breaking single-URL simplicity)
+- [ ] **Existing Postgres polish**
+  - expose materialized views as read-only (just like normal views)
+  - hide child partition sub-tables so only the main parent table shows up
 - [ ] **Multi-data-source support**
   - plug non-Postgres backends behind the same permission gate
   - MySQL, Dolt/Doltgres (Git-style DB branching), or any JSON-speaking source
   - weigh against keeping our single-query engine fast and simple
+- [ ] **Analytics & read replicas**
+  - point heavy analytics or read traffic at a read-only Postgres replica without slowing down writes
 
 Definition of Done: Every idea gets a call (build, park, or cut), and keepers get their own scoped TODO + spec.
