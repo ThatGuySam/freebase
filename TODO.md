@@ -36,6 +36,25 @@ AI Instructions: Always use the same short, punchy - plain English writing style
 
 --- ## Backlog ## ---
 
+### Local Dev Tooling (owner: Sam)
+
+> goal: Run the whole backend on your laptop with one command. No Docker. Same tooling runs the real Docker stack in CI.
+
+- [ ] Research PGlite as the local Postgres (Sam)
+  - one binary you point at, like Convex's local backend, not a whole Docker stack
+  - data persists to disk just like a real database
+- [ ] Build the Docker-free local dev command on PGlite (Sam)
+- [ ] Add a Docker mode to the same tooling for GitHub CI (Sam)
+  - spins up the full Docker stack and runs the same checks, so local and CI behave the same
+- [ ] Research a standard sample database for seeding (Sam)
+  - realistic-looking data, scales to millions of rows (Microsoft's AdventureWorks, Northwind, Pagila, TPC-H, etc.)
+- [ ] Seed command with a sensible default size and an option to go bigger (Sam)
+- [ ] Wipe command that removes all seed data (Sam)
+- [ ] Test-user command: create a test user, optionally open a browser signed in as them (Sam)
+- [ ] Separate command to open the app as an existing test user, e.g. in a Chromium app window (Sam)
+- [ ] Research migrations: Convex vs Drizzle vs Directus, pick the trade-offs we want (Sam)
+      Definition of Done: A new dev can clone, run one command, get a seeded local backend without Docker, sign in as a test user, and CI runs the same checks on the full Docker stack.
+
 ### Email Advanced
 
 > goal: Decide what's worth building to turn basic email into a full email service.
