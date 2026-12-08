@@ -323,17 +323,17 @@ All **82** configuration variables loaded by `loadServerConfig()` in `packages/s
 
 ### File Storage
 
-| Variable                 | Default     | Production Requirement                                        | Description                                                                                           |
-| ------------------------ | ----------- | ------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
-| `STORAGE_DRIVER`         | `local`     | Optional (`s3` recommended for multi-node or ephemeral hosts) | Object storage backend used for `system_files` uploads and downloads (`local` or `s3`).               |
-| `STORAGE_LOCAL_DIR`      | `./storage` | Optional                                                      | Filesystem directory storing uploaded objects when `STORAGE_DRIVER=local`.                            |
-| `STORAGE_MAX_FILE_BYTES` | `52428800`  | Optional                                                      | Maximum upload size in bytes enforced while streaming (`52428800` = 50 MB; `0` means unlimited).      |
-| `S3_BUCKET`              | `Unset`     | Required when STORAGE_DRIVER=s3                               | Target S3 (or S3-compatible) bucket name when `STORAGE_DRIVER=s3`.                                    |
-| `S3_REGION`              | `us-east-1` | Optional                                                      | AWS Signature V4 region (such as `us-east-1` or `auto` for Cloudflare R2) when `STORAGE_DRIVER=s3`.   |
-| `S3_ENDPOINT`            | `Unset`     | Optional                                                      | Custom S3-compatible endpoint URL for Cloudflare R2, MinIO, Tigris, or Supabase Storage.              |
-| `S3_ACCESS_KEY_ID`       | `Unset`     | Required when STORAGE_DRIVER=s3                               | AWS Signature V4 access key ID used to sign S3 `PUT`, `GET`, and `DELETE` requests.                   |
-| `S3_SECRET_ACCESS_KEY`   | `Unset`     | Required when STORAGE_DRIVER=s3                               | AWS Signature V4 secret access key used to sign S3 `PUT`, `GET`, and `DELETE` requests.               |
-| `S3_FORCE_PATH_STYLE`    | `false`     | Optional                                                      | Forces `<endpoint>/<bucket>/<key>` path-style addressing instead of virtual-hosted bucket subdomains. |
+| Variable                 | Default     | Production Requirement                                        | Description                                                                                                                                                 |
+| ------------------------ | ----------- | ------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `STORAGE_DRIVER`         | `local`     | Optional (`s3` recommended for multi-node or ephemeral hosts) | Object storage backend used for `system_files` uploads and downloads (`local` or `s3`).                                                                     |
+| `STORAGE_LOCAL_DIR`      | `./storage` | Optional                                                      | Filesystem directory storing uploaded objects when `STORAGE_DRIVER=local`.                                                                                  |
+| `STORAGE_MAX_FILE_BYTES` | `52428800`  | Optional                                                      | Maximum upload size in bytes enforced while streaming (`52428800` = 50 MB; `0` means unlimited).                                                            |
+| `S3_BUCKET`              | `Unset`     | Required when STORAGE_DRIVER=s3                               | Target S3 (or S3-compatible) bucket name when `STORAGE_DRIVER=s3`.                                                                                          |
+| `S3_REGION`              | `us-east-1` | Optional                                                      | AWS Signature V4 region (such as `us-east-1` or `auto` for Cloudflare R2) when `STORAGE_DRIVER=s3`.                                                         |
+| `S3_ENDPOINT`            | `Unset`     | Optional                                                      | Leave unset for AWS S3. Set a custom URL for S3-compatible providers (Cloudflare R2, Google Cloud Storage, DigitalOcean Spaces, Backblaze B2, MinIO, etc.). |
+| `S3_ACCESS_KEY_ID`       | `Unset`     | Required when STORAGE_DRIVER=s3                               | AWS Signature V4 access key ID used to sign S3 `PUT`, `GET`, and `DELETE` requests.                                                                         |
+| `S3_SECRET_ACCESS_KEY`   | `Unset`     | Required when STORAGE_DRIVER=s3                               | AWS Signature V4 secret access key used to sign S3 `PUT`, `GET`, and `DELETE` requests.                                                                     |
+| `S3_FORCE_PATH_STYLE`    | `false`     | Optional                                                      | Forces `<endpoint>/<bucket>/<key>` path-style addressing instead of virtual-hosted bucket subdomains.                                                       |
 
 ### WebSockets
 

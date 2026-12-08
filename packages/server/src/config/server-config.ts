@@ -1636,7 +1636,7 @@ const SERVER_CONFIG_SPEC_MAP: {
     defaultValue: 'Unset',
     productionRequirement: 'Optional',
     description:
-      'Custom S3-compatible endpoint URL for Cloudflare R2, MinIO, Tigris, or Supabase Storage.',
+      'Leave unset for AWS S3. Set a custom URL for S3-compatible providers (Cloudflare R2, Google Cloud Storage, DigitalOcean Spaces, Backblaze B2, MinIO, etc.).',
   },
   s3AccessKeyId: {
     envVar: 'S3_ACCESS_KEY_ID',
