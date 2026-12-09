@@ -1,22 +1,24 @@
-.cardBody {
+.overlayBody {
   display: flex;
   flex-direction: column;
   gap: var(--space-md);
-  padding: var(--space-lg);
+  padding: var(--space-lg) var(--space-xl);
+  min-height: 100%;
 }
 
-.header {
+.metaBar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: var(--space-sm);
+  gap: var(--space-md);
   flex-wrap: wrap;
 }
 
-.headerTitleGroup {
+.metaTitleGroup {
   display: flex;
-  align-items: center;
-  gap: var(--space-sm);
+  flex-direction: column;
+  gap: var(--space-2xs);
+  min-width: 0;
 }
 
 .badges {
@@ -30,36 +32,38 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  min-height: 280px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border-default);
+  flex: 1;
+  min-height: 420px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-subtle);
   background: var(--bg-normal);
   overflow: hidden;
-  padding: var(--space-md);
+  padding: var(--space-lg);
 }
 
 .imagePreview {
   max-width: 100%;
-  max-height: 440px;
+  max-height: 70vh;
   object-fit: contain;
   border-radius: var(--radius-sm);
 }
 
 .audioPreview {
   width: 100%;
-  max-width: 420px;
+  max-width: 460px;
 }
 
 .videoPreview {
   width: 100%;
-  max-height: 440px;
+  max-height: 70vh;
   border-radius: var(--radius-sm);
   background: var(--bg-video);
 }
 
 .pdfFrame {
   width: 100%;
-  height: 460px;
+  height: 70vh;
+  min-height: 480px;
   border: none;
   border-radius: var(--radius-sm);
   background: var(--bg-surface);
@@ -67,7 +71,7 @@
 
 .textPreview {
   width: 100%;
-  max-height: 440px;
+  max-height: 70vh;
   overflow: auto;
   margin: 0;
   padding: var(--space-md);
@@ -90,7 +94,7 @@
   justify-content: center;
   text-align: center;
   gap: var(--space-sm);
-  max-width: 360px;
+  max-width: 380px;
   padding: var(--space-lg);
 }
 
@@ -113,4 +117,74 @@
   border: 1px solid var(--border-default);
   border-radius: var(--radius-sm);
   padding: var(--space-2xs) var(--space-sm);
+}
+
+/* ── Reusable Thumbnail ── */
+
+.thumbMd {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-normal);
+  overflow: hidden;
+}
+
+.thumbSm {
+  width: 32px;
+  height: 32px;
+  border-radius: var(--radius-sm);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-normal);
+  border: 1px solid var(--border-subtle);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.thumbImgCover {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.thumbImgContain {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+.thumbPlaceholder {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-xs);
+  padding: var(--space-sm);
+}
+
+.thumbIconWrap {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+}
+
+.extBadge {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-semibold);
+  letter-spacing: 0.04em;
+  color: var(--fg-muted);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 1px var(--space-xs);
 }

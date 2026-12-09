@@ -1,35 +1,113 @@
 .workspace {
+  position: relative;
   display: flex;
   flex-direction: column;
-  padding: var(--space-xl);
   min-height: 100%;
+  padding: var(--space-lg) var(--space-xl);
+  gap: var(--space-lg);
 }
 
-.topBar {
+.hiddenFileInput {
+  display: none;
+}
+
+/* ── Toolbar ── */
+
+.toolbar {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: var(--space-md);
   flex-wrap: wrap;
 }
 
-.titleGroup {
+.toolbarLeft {
   display: flex;
-  flex-direction: column;
-  gap: var(--space-2xs);
+  align-items: center;
+  gap: var(--space-md);
+  flex: 1;
+  min-width: 240px;
+  flex-wrap: wrap;
 }
 
-.summaryRow {
+.headingGroup {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--space-sm);
+  flex-shrink: 0;
+}
+
+.countBadge {
+  font-size: var(--font-size-xs);
+  color: var(--fg-muted);
+  font-weight: var(--font-weight-medium);
+}
+
+.searchWrap {
+  flex: 1;
+  min-width: 180px;
+  max-width: 320px;
+}
+
+.clearSearchBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-2xs);
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg-muted);
+  cursor: pointer;
+}
+
+.clearSearchBtn:hover {
+  color: var(--fg-default);
+  background: var(--bg-hover);
+}
+
+.toolbarRight {
   display: flex;
   align-items: center;
   gap: var(--space-sm);
   flex-wrap: wrap;
 }
 
-.topActions {
-  display: flex;
+.sortWrap {
+  min-width: 132px;
+}
+
+.viewToggle {
+  display: inline-flex;
   align-items: center;
-  gap: var(--space-sm);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  overflow: hidden;
+}
+
+.viewBtn,
+.viewBtnActive {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 28px;
+  border: none;
+  background: transparent;
+  color: var(--fg-muted);
+  cursor: pointer;
+  transition: background var(--transition-fast), color var(--transition-fast);
+}
+
+.viewBtn:hover {
+  background: var(--bg-hover);
+  color: var(--fg-default);
+}
+
+.viewBtnActive {
+  background: var(--interactive-bg);
+  color: var(--interactive-fg);
 }
 
 .buttonInner {
@@ -38,25 +116,306 @@
   gap: var(--space-xs);
 }
 
-.uploadSection {
+/* ── Content Area ── */
+
+.contentArea {
+  flex: 1;
   display: flex;
   flex-direction: column;
 }
 
-.uploadErrorWrap {
-  padding-bottom: var(--space-sm);
+.emptyDropWrap {
+  max-width: 520px;
+  width: 100%;
+  margin: var(--space-2xl) auto;
 }
 
-.mainStage {
-  margin-top: var(--space-lg);
-}
-
-.emptySelection {
+.emptyState {
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
   gap: var(--space-sm);
   text-align: center;
-  padding: var(--space-2xl);
+  padding: var(--space-3xl) var(--space-lg);
+}
+
+.emptyIconCircle {
+  width: var(--space-3xl);
+  height: var(--space-3xl);
+  border-radius: var(--radius-full);
+  display: grid;
+  place-items: center;
+  background: var(--bg-normal);
+  border: 1px solid var(--border-subtle);
+}
+
+/* ── Directus-style Grid View ── */
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: var(--space-md);
+}
+
+.gridCard,
+.gridCardSelected {
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  overflow: hidden;
+  cursor: pointer;
+  transition:
+    border-color var(--transition-fast),
+    box-shadow var(--transition-fast),
+    transform var(--transition-fast);
+}
+
+.gridCard:hover {
+  border-color: var(--border-default);
+  box-shadow: var(--shadow-card);
+}
+
+.gridCard:focus-visible,
+.gridCardSelected:focus-visible {
+  outline: 2px solid var(--interactive-focus);
+  outline-offset: 1px;
+}
+
+.gridCardSelected {
+  border-color: var(--interactive-focus);
+  box-shadow: 0 0 0 1px var(--interactive-focus);
+}
+
+.cardThumbBox {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-normal);
+  overflow: hidden;
+}
+
+.cardQuickActions {
+  position: absolute;
+  top: var(--space-xs);
+  right: var(--space-xs);
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2xs);
+  padding: var(--space-2xs);
+  border-radius: var(--radius-md);
+  background: var(--bg-translucent-light);
+  border: 1px solid var(--border-default);
+  box-shadow: var(--shadow-sm);
+  opacity: 0;
+  transition: opacity var(--transition-fast);
+}
+
+.gridCard:hover .cardQuickActions,
+.gridCard:focus-within .cardQuickActions,
+.gridCardSelected:hover .cardQuickActions,
+.gridCardSelected:focus-within .cardQuickActions {
+  opacity: 1;
+}
+
+.quickActionBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg-muted);
+  cursor: pointer;
+  transition: background var(--transition-fast), color var(--transition-fast);
+}
+
+.quickActionBtn:hover {
+  background: var(--bg-hover);
+  color: var(--fg-default);
+}
+
+.cardBody {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2xs);
+  padding: var(--space-sm) var(--space-md);
+  min-width: 0;
+}
+
+.cardTitle {
+  font-size: var(--font-size-md);
+  font-weight: var(--font-weight-medium);
+  color: var(--fg-default);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cardSubtitle {
+  font-size: var(--font-size-xs);
+  color: var(--fg-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ── Supabase-style List View ── */
+
+.tableWrap {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+}
+
+.table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--font-size-sm);
+}
+
+.th,
+.thActions {
+  text-align: left;
+  padding: var(--space-sm) var(--space-md);
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-semibold);
+  color: var(--fg-muted);
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-highlight);
+  white-space: nowrap;
+}
+
+.thActions {
+  text-align: right;
+  width: 112px;
+}
+
+.tableRow,
+.tableRowSelected {
+  border-bottom: 1px solid var(--border-subtle);
+  cursor: pointer;
+  transition: background var(--transition-fast);
+}
+
+.tableRow:last-child,
+.tableRowSelected:last-child {
+  border-bottom: none;
+}
+
+.tableRow:hover {
+  background: var(--bg-hover);
+}
+
+.tableRowSelected {
+  background: var(--tint-primary);
+}
+
+.td,
+.tdName,
+.tdMono,
+.tdMuted,
+.tdActions {
+  padding: var(--space-sm) var(--space-md);
+  vertical-align: middle;
+  white-space: nowrap;
+}
+
+.tdName {
+  max-width: 320px;
+}
+
+.tdMono {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  color: var(--fg-muted);
+}
+
+.tdMuted {
+  font-size: var(--font-size-xs);
+  color: var(--fg-muted);
+}
+
+.tdActions {
+  text-align: right;
+}
+
+.nameCell {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+  min-width: 0;
+}
+
+.nameStack {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.rowTitle {
+  font-size: var(--font-size-md);
+  font-weight: var(--font-weight-medium);
+  color: var(--fg-default);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rowSubname {
+  font-size: var(--font-size-xs);
+  color: var(--fg-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rowActionGroup {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2xs);
+}
+
+/* ── Full-area Drag Overlay ── */
+
+.dragOverlay {
+  position: absolute;
+  inset: var(--space-md);
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-lg);
+  border: 2px dashed var(--interactive-focus);
+  background: var(--bg-translucent-light);
+  pointer-events: none;
+}
+
+.dragOverlayCard {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-xs);
+  text-align: center;
+  padding: var(--space-xl);
+}
+
+.dragOverlayIcon {
+  width: var(--space-3xl);
+  height: var(--space-3xl);
+  border-radius: var(--radius-full);
+  display: grid;
+  place-items: center;
+  background: var(--bg-normal);
+  border: 1px solid var(--border-default);
+  color: var(--fg-default);
+  margin-bottom: var(--space-xs);
 }

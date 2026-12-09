@@ -300,6 +300,32 @@ export async function bootstrapSystemTables(
   await dbClient.ensureSystemTableCreateRights(schema);
 
   await dbClient.withTimeout(async (trx) => {
+    const renameColumnIfLegacyExists = async (
+      tableName: string,
+      oldColumn: string,
+      newColumn: string,
+    ): Promise<void> => {
+      const colCheck = await sql<{ column_name: string }>`
+        SELECT a.attname AS column_name
+        FROM pg_catalog.pg_attribute a
+        JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = ${schema}
+          AND c.relname = ${tableName}
+          AND a.attnum > 0
+          AND NOT a.attisdropped
+          AND a.attname IN (${oldColumn}, ${newColumn})
+      `.execute(trx);
+
+      const present = new Set(colCheck.rows.map((r) => r.column_name));
+      if (present.has(oldColumn) && !present.has(newColumn)) {
+        await sql`
+          ALTER TABLE ${sql.id(schema, tableName)}
+          RENAME COLUMN ${sql.id(oldColumn)} TO ${sql.id(newColumn)}
+        `.execute(trx);
+      }
+    };
+
     await sql`
       CREATE TABLE IF NOT EXISTS ${sql.id(schema, 'system_users')} (
         id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -511,6 +537,13 @@ export async function bootstrapSystemTables(
       ON ${sql.id(schema, 'system_files')} (uploaded_by)
     `.execute(trx);
 
+    // Idempotent column rename for databases bootstrapped before API naming cleanup.
+    await renameColumnIfLegacyExists(
+      'system_files',
+      'filename_download',
+      'original_filename',
+    );
+
     await sql`
       CREATE TABLE IF NOT EXISTS ${sql.id(schema, 'system_api_tokens')} (
         id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -593,6 +626,13 @@ export async function bootstrapSystemTables(
         ADD COLUMN IF NOT EXISTS webhook_secret_env text,
         ADD COLUMN IF NOT EXISTS run_as_user_env text
     `.execute(trx);
+
+    // Idempotent column rename for databases bootstrapped before API naming cleanup.
+    await renameColumnIfLegacyExists(
+      'system_triggers',
+      'token_ttl_sec',
+      'token_ttl_seconds',
+    );
 
     // Backfill missing slugs on existing system_triggers rows deterministically.
     const missingSlugRows = await sql<{ id: string; name: string }>`
@@ -680,6 +720,9 @@ export async function bootstrapSystemTables(
       CREATE INDEX IF NOT EXISTS ${sql.id('idx_system_jobs_poll')}
       ON ${sql.id(schema, 'system_jobs')} (status, next_run_at)
     `.execute(trx);
+
+    // Idempotent column rename for databases bootstrapped before API naming cleanup.
+    await renameColumnIfLegacyExists('system_jobs', 'attempt', 'attempts');
 
     await sql`
       CREATE TABLE IF NOT EXISTS ${sql.id(schema, 'system_emails')} (
