@@ -39,6 +39,7 @@ export interface PermissionsGridProps {
   }) => void;
   actions?: ReadonlyArray<PermissionsGridAction>;
   groups?: ReadonlyArray<PermissionsGridGroup>;
+  collectionHeader?: string;
   renderCollection?: (collection: string) => ReactNode;
   renderCell?: (collection: string, actionId: string) => ReactNode;
   renderRowActions?: (collection: string) => ReactNode;
@@ -76,6 +77,7 @@ export function PermissionsGrid({
   onCellClick,
   actions = DEFAULT_ACTIONS,
   groups,
+  collectionHeader = "Collection",
   renderCollection,
   renderCell,
   renderRowActions,
@@ -211,7 +213,7 @@ export function PermissionsGrid({
         <thead>
           <tr>
             <th scope="col" className={styles.headCollection}>
-              Collection
+              {collectionHeader}
             </th>
             {actions.map((a) => (
               <th

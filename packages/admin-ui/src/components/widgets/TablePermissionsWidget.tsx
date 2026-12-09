@@ -190,7 +190,7 @@ export function TablePermissionsWidget({
     if (filteredSystemTables.length > 0) {
       groups.push({
         id: 'system',
-        label: 'System collections',
+        label: 'System tables',
         collections: filteredSystemTables.map((t) => t.name),
         collapsible: true,
         expanded: isSystemOpen,
@@ -328,7 +328,7 @@ export function TablePermissionsWidget({
       await invalidatePermissionsCache();
     } catch (err) {
       setActionError(
-        err instanceof Error ? err.message : 'Failed to update collection permissions',
+        err instanceof Error ? err.message : 'Failed to update table permissions',
       );
     } finally {
       setPendingTarget(null);
@@ -339,7 +339,7 @@ export function TablePermissionsWidget({
     return (
       <div className={styles.emptyState}>
         <Text preset="body-sm" color="muted">
-          Loading roles &amp; collections…
+          Loading roles &amp; tables…
         </Text>
       </div>
     );
@@ -399,8 +399,8 @@ export function TablePermissionsWidget({
             </Text>
             <Text preset="body-sm" color="muted">
               {roles.length === 0
-                ? 'Every collection starts denied (404). Create the baseline "public" role or a custom role to configure collection permissions.'
-                : 'Choose a role from the left sidebar to manage its collection permissions.'}
+                ? 'Every table starts denied (404). Create the baseline "public" role or a custom role to configure table permissions.'
+                : 'Choose a role from the left sidebar to manage its table permissions.'}
             </Text>
             <div className={styles.emptyActions}>
               {!hasPublicRole ? (
@@ -434,7 +434,7 @@ export function TablePermissionsWidget({
   const isPublicRole = !isVirtualAdmin && selectedRole?.name === 'public';
   const roleDisplayName = isVirtualAdmin ? 'admin' : (selectedRole?.name ?? 'role');
   const roleSubtitle = isVirtualAdmin
-    ? 'Full schema, system, and collection access for accounts with Administrator enabled in Users. Locked and non-editable.'
+    ? 'Full schema, system, and table access for accounts with Administrator enabled in Users. Locked and non-editable.'
     : selectedRole?.name === 'public'
       ? (selectedRole.description ??
         'Baseline permissions applied to both anonymous and signed-in callers.')
@@ -702,48 +702,23 @@ export function TablePermissionsWidget({
           ) : undefined
         }
         actions={
-          <>
-            {!hasPublicRole ? (
-              <Button
-                type="button"
-                kind="info"
-                outlined
-                small
-                disabled={creatingPublic}
-                onClick={() => void handleQuickCreatePublic()}
-              >
-                <span className={styles.dropdownRow}>
-                  <Icon name="plus" size={13} />
-                  <span>{creatingPublic ? 'Creating…' : 'Create "public"'}</span>
-                </span>
-              </Button>
-            ) : null}
-
-            <Button type="button" kind="primary" small onClick={onOpenCreateRole}>
-              <span className={styles.dropdownRow}>
-                <Icon name="plus" size={13} />
-                <span>New Role</span>
-              </span>
-            </Button>
-
-            {!isVirtualAdmin && !isPublicRole && selectedRole ? (
-              <IconButton
-                icon="trash-2"
-                size="sm"
-                variant="ghost"
-                label={`Delete role ${selectedRole.name}`}
-                onClick={() => setRolePendingDelete(selectedRole)}
-              />
-            ) : null}
-          </>
+          !isVirtualAdmin && !isPublicRole && selectedRole ? (
+            <IconButton
+              icon="trash-2"
+              size="sm"
+              variant="ghost"
+              label={`Delete role ${selectedRole.name}`}
+              onClick={() => setRolePendingDelete(selectedRole)}
+            />
+          ) : undefined
         }
         toolbar={
           <CollectionControls
             search={{
               value: collectionSearch,
               onChange: handleSearchChange,
-              placeholder: 'Filter collections…',
-              label: 'Filter collections',
+              placeholder: 'Filter tables…',
+              label: 'Filter tables',
             }}
           />
         }
@@ -779,6 +754,7 @@ export function TablePermissionsWidget({
         <PermissionsGrid
           actions={GRID_ACTIONS}
           groups={gridGroups}
+          collectionHeader="Table"
           renderCollection={renderCollection}
           renderCell={renderCell}
           renderRowActions={renderRowActions}
@@ -787,8 +763,8 @@ export function TablePermissionsWidget({
           loadingMessage="Loading role permissions…"
           emptyMessage={
             normalizedQuery.length > 0
-              ? `No collections matching "${collectionSearch.trim()}"`
-              : 'No collections in schema yet.'
+              ? `No tables matching "${collectionSearch.trim()}"`
+              : 'No tables in schema yet.'
           }
         />
       </ModuleWorkspace>
@@ -804,7 +780,7 @@ export function TablePermissionsWidget({
         title={
           rolePendingDelete ? `Delete role "${rolePendingDelete.name}"?` : 'Delete role?'
         }
-        description="Users assigned to this role will immediately lose any collection access granted through it."
+        description="Users assigned to this role will immediately lose any table access granted through it."
         confirmLabel="Delete role"
         onConfirm={handleConfirmDeleteRole}
       />
