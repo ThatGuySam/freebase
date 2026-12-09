@@ -36,6 +36,7 @@ export interface DataFilterBarProps {
   offset: number;
   totalCount: number;
   onChangeOffset: (nextOffset: number) => void;
+  embedded?: boolean;
 }
 
 const OPERATOR_OPTIONS: Array<{ label: string; value: SupportedFilterOperator }> = [
@@ -262,6 +263,7 @@ export function DataFilterBar({
   offset,
   totalCount,
   onChangeOffset,
+  embedded = false,
 }: DataFilterBarProps) {
   const [builderOpen, setBuilderOpen] = useState(false);
   const [draftRules, setDraftRules] = useState<FilterDraftRule[]>([]);
@@ -387,8 +389,8 @@ export function DataFilterBar({
       : Math.min(totalCount, Math.max(rangeStart, effectiveOffset + limit));
 
   return (
-    <div className={styles.container}>
-      <div className={styles.topRow}>
+    <div className={embedded ? styles.containerEmbedded : styles.container}>
+      <div className={embedded ? styles.topRowEmbedded : styles.topRow}>
         <div className={styles.leftControls}>
           <button
             type="button"

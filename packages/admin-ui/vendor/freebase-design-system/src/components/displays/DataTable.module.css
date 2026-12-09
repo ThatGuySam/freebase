@@ -6,6 +6,14 @@
   font-family: var(--font-sans);
 }
 
+.bleed {
+  width: 100%;
+  height: 100%;
+  overflow: auto;
+  border: 0;
+  border-radius: 0;
+}
+
 .table {
   width: 100%;
   border-collapse: collapse;
@@ -26,6 +34,21 @@
   border-bottom: 1px solid var(--border-default);
   white-space: nowrap;
   user-select: none;
+}
+
+.stickyHeader .th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--bg-normal);
+}
+
+.alignCenter {
+  text-align: center;
+}
+
+.alignRight {
+  text-align: right;
 }
 
 .sortable {
@@ -53,6 +76,10 @@
   transition: background 100ms ease;
 }
 
+.rowClickable {
+  cursor: pointer;
+}
+
 .row:hover {
   background: var(--bg-highlight);
 }
@@ -61,10 +88,25 @@
   background: var(--interactive-bg);
 }
 
+.rowActive {
+  background: var(--tint-primary);
+}
+
+.rowActive:hover {
+  background: var(--tint-primary);
+}
+
 .td {
   padding: 10px 14px;
   font-size: var(--font-size-sm);
   color: var(--fg-default);
   border-bottom: 1px solid var(--border-subtle);
   vertical-align: middle;
+}
+
+.emptyCell {
+  padding: 32px 16px;
+  border-bottom: 0;
+  text-align: center;
+  color: var(--fg-muted);
 }

@@ -1,23 +1,7 @@
-.workspace {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-lg);
-  padding: var(--space-xl) var(--space-2xl);
-  max-width: 860px;
-  width: 100%;
-  min-height: 100%;
-}
-
-.header {
+.tableTitleStack {
   display: flex;
   flex-direction: column;
   gap: var(--space-2xs);
-}
-
-.stack {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-lg);
 }
 
 /* Zero flex gap on cardBody so collapsed <Reveal open={false}> siblings never add phantom gaps */
@@ -77,7 +61,6 @@
   display: flex;
   flex-direction: column;
   gap: var(--space-xs);
-  max-width: 640px;
 }
 
 .singletonTitleRow {
@@ -209,7 +192,7 @@
 
 .searchWrap {
   min-width: 200px;
-  max-width: 280px;
+  max-width: 320px;
   flex: 1 1 200px;
 }
 

@@ -1,7 +1,7 @@
 .root {
   display: flex;
   flex-direction: column;
-  max-width: 680px;
+  width: 100%;
 }
 
 .header {

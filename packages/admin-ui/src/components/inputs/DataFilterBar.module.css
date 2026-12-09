@@ -6,6 +6,13 @@
   flex-shrink: 0;
 }
 
+.containerEmbedded {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+}
+
 .topRow {
   display: flex;
   align-items: center;
@@ -13,6 +20,15 @@
   flex-wrap: wrap;
   gap: var(--space-sm);
   padding: var(--space-sm) var(--space-lg);
+}
+
+.topRowEmbedded {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-sm);
+  width: 100%;
 }
 
 .leftControls {

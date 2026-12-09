@@ -9,6 +9,7 @@ import {
   type ErdColumnDef,
   type ErdIndexDef,
 } from '@ds/components/widgets/ErdTableWidget';
+import { ModuleWorkspace } from '@ds/components/widgets/ModuleWorkspace';
 import {
   Background,
   BackgroundVariant,
@@ -788,10 +789,13 @@ function SchemaCanvasInner({
   );
 
   return (
-    <div className={styles.root}>
-      {/* Top Toolbar */}
-      <div className={styles.toolbar}>
-        <div className={styles.toolbarActions}>
+    <ModuleWorkspace
+      layout="bleed"
+      className={styles.workspace}
+      title="Schema"
+      count={`${filteredTables.length} ${filteredTables.length === 1 ? 'table' : 'tables'}`}
+      actions={
+        <>
           <Button
             kind="info"
             outlined
@@ -836,9 +840,9 @@ function SchemaCanvasInner({
               <span>New Table</span>
             </span>
           </Button>
-        </div>
-      </div>
-
+        </>
+      }
+    >
       {/* React Flow Canvas */}
       <div className={styles.canvasArea}>
         {isLoading ? (
@@ -911,7 +915,7 @@ function SchemaCanvasInner({
           <Controls showInteractive={false} />
         </ReactFlow>
       </div>
-    </div>
+    </ModuleWorkspace>
   );
 }
 

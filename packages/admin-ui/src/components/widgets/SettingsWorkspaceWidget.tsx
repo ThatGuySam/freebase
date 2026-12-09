@@ -1,6 +1,6 @@
 import { DataTable, type DataColumn } from '@ds/components/displays/DataTable';
+import { CollectionControls } from '@ds/components/inputs/CollectionControls';
 import { InputBoolean } from '@ds/components/inputs/InputBoolean';
-import { SearchBar } from '@ds/components/inputs/SearchBar';
 import { Button } from '@ds/components/primitives/Button';
 import { Card } from '@ds/components/primitives/Card';
 import { Chip } from '@ds/components/primitives/Chip';
@@ -9,6 +9,7 @@ import { Notice } from '@ds/components/primitives/Notice';
 import { Reveal } from '@ds/components/primitives/Reveal';
 import { StatusIndicator } from '@ds/components/primitives/StatusIndicator';
 import { Text } from '@ds/components/primitives/Text';
+import { ModuleWorkspace } from '@ds/components/widgets/ModuleWorkspace';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { queryKeys } from '../../api/query-keys';
@@ -267,183 +268,84 @@ export function SettingsWorkspaceWidget({ section }: SettingsWorkspaceWidgetProp
 
   if (section === 'health') {
     return (
-      <div className={styles.workspace}>
+      <ModuleWorkspace
+        layout="padded"
+        icon={<Icon name="check-circle" size={18} />}
+        title="Health & Schema Sync"
+        subtitle="Check API and Postgres health, review schema warnings, and trigger manual schema introspection."
+      >
         <SettingsHealthCard />
-      </div>
+      </ModuleWorkspace>
     );
   }
 
+  const hasAnyError = Boolean(settingsError || tablesLoadError || tableSwitchError);
+
   return (
-    <div className={styles.workspace}>
-      <div className={styles.header}>
-        <Text preset="heading-xl">Singleton & Realtime</Text>
-        <Text preset="body-sm" color="muted">
-          Control the master WebSocket engine and choose which tables stream live row
-          events.
-        </Text>
-      </div>
-
-      <div className={styles.stack}>
-        <Card>
-          <div className={styles.cardBody}>
-            <div className={styles.cardTitleBar}>
-              <div className={styles.singletonTitleRow}>
-                <Text preset="heading-lg">Realtime Engine</Text>
-                <span className={styles.monoBadge}>
-                  system_settings.websockets_enabled
-                </span>
-              </div>
-              <span className={styles.endpointHint}>/system/websockets</span>
-            </div>
-
+    <ModuleWorkspace
+      layout="padded"
+      icon={<Icon name="sliders" size={18} />}
+      title="Singleton & Realtime"
+      subtitle="Control the master WebSocket engine and choose which tables stream live row events."
+      badges={
+        <Chip
+          label={
+            settingsQuery.isPending
+              ? 'LOADING'
+              : globalEnabled
+                ? 'ONLINE'
+                : 'PAUSED'
+          }
+          tone={globalEnabled ? 'neutral' : 'warning'}
+          small
+          outlined
+        />
+      }
+      notices={
+        hasAnyError ? (
+          <>
             <Reveal
               open={Boolean(settingsError)}
               duration={500}
               className={styles.smoothReveal}
             >
-              <div className={styles.revealSlot}>
-                <Notice type="danger" title="Singleton settings error">
-                  <div className={styles.noticeActionRow}>
-                    <Text preset="body-sm">{latchedSettingsError}</Text>
-                    <Button
-                      type="button"
-                      outlined
-                      small
-                      onClick={() => {
-                        void settingsQuery.refetch();
-                      }}
-                    >
-                      Retry
-                    </Button>
-                  </div>
-                </Notice>
-              </div>
-            </Reveal>
-
-            <div className={styles.masterGateBox}>
-              <div className={styles.singletonInfo}>
-                <div className={styles.singletonTitleRow}>
-                  {settingsQuery.isPending ? (
-                    <span className={styles.mutedDot} aria-hidden />
-                  ) : globalEnabled ? (
-                    <StatusIndicator
-                      variant="live"
-                      size="sm"
-                      label="Realtime engine online"
-                    />
-                  ) : (
-                    <span className={styles.mutedDot} aria-hidden />
-                  )}
-                  <Text preset="label-lg">Master Server Gate</Text>
-                  <Chip
-                    label={
-                      settingsQuery.isPending
-                        ? 'LOADING'
-                        : globalEnabled
-                          ? 'ONLINE'
-                          : 'PAUSED'
-                    }
-                    tone={globalEnabled ? 'neutral' : 'warning'}
-                    small
+              <Notice type="danger" title="Singleton settings error">
+                <div className={styles.noticeActionRow}>
+                  <Text preset="body-sm">{latchedSettingsError}</Text>
+                  <Button
+                    type="button"
                     outlined
-                  />
+                    small
+                    onClick={() => {
+                      void settingsQuery.refetch();
+                    }}
+                  >
+                    Retry
+                  </Button>
                 </div>
-                <Text preset="body-sm" color="muted">
-                  Controls server-wide WebSocket connections; individual tables opt in to
-                  live row event streaming below.
-                </Text>
-              </div>
-
-              <div className={styles.masterSwitchControl}>
-                <InputBoolean
-                  checked={globalEnabled}
-                  disabled={settingsQuery.isPending || updateSettingsMutation.isPending}
-                  label={
-                    settingsQuery.isPending
-                      ? 'Loading…'
-                      : globalEnabled
-                        ? 'Enabled'
-                        : 'Disabled'
-                  }
-                  onChange={(next) => {
-                    updateSettingsMutation.mutate(next);
-                  }}
-                />
-              </div>
-            </div>
-
-            <Reveal
-              open={!settingsQuery.isPending && !globalEnabled}
-              duration={500}
-              className={styles.smoothReveal}
-            >
-              <div className={styles.revealSlot}>
-                <Notice type="warning" title="Realtime engine paused globally">
-                  <Text preset="body-sm">
-                    Active WebSocket subscriptions are closed across the server and
-                    per-table broadcast switches below are locked. Saved table opt-ins are
-                    preserved and resume automatically when the engine returns online.
-                  </Text>
-                </Notice>
-              </div>
+              </Notice>
             </Reveal>
-          </div>
-        </Card>
-
-        <Card>
-          <div className={styles.cardBody}>
-            <div className={styles.tableHeader}>
-              <div className={styles.header}>
-                <div className={styles.singletonTitleRow}>
-                  <Text preset="heading-lg">Per-Table Broadcasts</Text>
-                  <span className={styles.monoBadge}>
-                    system_tables.websockets_enabled
-                  </span>
-                </div>
-                <Text preset="body-sm" color="muted">
-                  Each table is off by default — opt tables in to broadcast INSERT,
-                  UPDATE, and DELETE events when the Realtime Engine is online.
-                </Text>
-              </div>
-
-              <div className={styles.tableHeaderMeta}>
-                {!settingsQuery.isPending && !globalEnabled ? (
-                  <span className={styles.gateLockedPill}>
-                    <Icon name="lock" size={12} color="var(--fg-muted)" />
-                    <span>Gate paused</span>
-                  </span>
-                ) : null}
-                <Chip
-                  label={`${enabledTableCount} / ${tableRows.length} enabled`}
-                  tone="neutral"
-                  small
-                  outlined
-                />
-              </div>
-            </div>
 
             <Reveal
               open={Boolean(tablesLoadError)}
               duration={500}
               className={styles.smoothReveal}
             >
-              <div className={styles.revealSlot}>
-                <Notice type="danger" title="Failed to load table switches">
-                  <div className={styles.noticeActionRow}>
-                    <Text preset="body-sm">{latchedTablesLoadError}</Text>
-                    <Button
-                      type="button"
-                      outlined
-                      small
-                      onClick={() => {
-                        void tableSwitchesQuery.refetch();
-                      }}
-                    >
-                      Retry
-                    </Button>
-                  </div>
-                </Notice>
-              </div>
+              <Notice type="danger" title="Failed to load table switches">
+                <div className={styles.noticeActionRow}>
+                  <Text preset="body-sm">{latchedTablesLoadError}</Text>
+                  <Button
+                    type="button"
+                    outlined
+                    small
+                    onClick={() => {
+                      void tableSwitchesQuery.refetch();
+                    }}
+                  >
+                    Retry
+                  </Button>
+                </div>
+              </Notice>
             </Reveal>
 
             <Reveal
@@ -451,176 +353,292 @@ export function SettingsWorkspaceWidget({ section }: SettingsWorkspaceWidgetProp
               duration={500}
               className={styles.smoothReveal}
             >
-              <div className={styles.revealSlot}>
-                <Notice type="danger" title="Unable to update broadcast switch">
-                  <div className={styles.noticeActionRow}>
-                    <Text preset="body-sm">{latchedTableSwitchError}</Text>
-                    <Button
-                      type="button"
-                      outlined
-                      small
-                      onClick={() => {
-                        setTableSwitchError(null);
-                      }}
-                    >
-                      Dismiss
-                    </Button>
-                  </div>
-                </Notice>
-              </div>
-            </Reveal>
-
-            <div className={styles.toolbar}>
-              <div className={styles.toolbarFilters}>
-                <div
-                  className={styles.segmentedControl}
-                  role="tablist"
-                  aria-label="Filter tables by scope"
-                >
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={scopeFilter === 'all'}
-                    className={[
-                      styles.segmentBtn,
-                      scopeFilter === 'all' && styles.segmentBtnActive,
-                    ]
-                      .filter(Boolean)
-                      .join(' ')}
-                    onClick={() => setScopeFilter('all')}
-                  >
-                    <span>All</span>
-                    <span className={styles.segmentCount}>{tableRows.length}</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={scopeFilter === 'user'}
-                    className={[
-                      styles.segmentBtn,
-                      scopeFilter === 'user' && styles.segmentBtnActive,
-                    ]
-                      .filter(Boolean)
-                      .join(' ')}
-                    onClick={() => setScopeFilter('user')}
-                  >
-                    <span>User tables</span>
-                    <span className={styles.segmentCount}>{userTableRows.length}</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={scopeFilter === 'system'}
-                    className={[
-                      styles.segmentBtn,
-                      scopeFilter === 'system' && styles.segmentBtnActive,
-                    ]
-                      .filter(Boolean)
-                      .join(' ')}
-                    onClick={() => setScopeFilter('system')}
-                  >
-                    <span>System tables</span>
-                    <span className={styles.segmentCount}>{systemTableRows.length}</span>
-                  </button>
-                </div>
-
-                <div className={styles.searchWrap}>
-                  <SearchBar
-                    placeholder="Filter tables…"
-                    value={searchQuery}
-                    onChange={setSearchQuery}
-                    ariaLabel="Filter tables by name"
-                  />
-                </div>
-              </div>
-
-              <div
-                className={[styles.bulkActions, isGateLocked && styles.bulkActionsHidden]
-                  .filter(Boolean)
-                  .join(' ')}
-                aria-hidden={isGateLocked}
-              >
-                <Button
-                  type="button"
-                  outlined
-                  small
-                  disabled={
-                    isGateLocked ||
-                    bulkPending ||
-                    tableSwitchesQuery.isPending ||
-                    userTablesPendingEnable.length === 0
-                  }
-                  onClick={() => {
-                    void handleBulkToggle(userTablesPendingEnable, true);
-                  }}
-                >
-                  {bulkPending ? 'Updating…' : 'Enable user tables'}
-                </Button>
-                <Button
-                  type="button"
-                  secondary
-                  small
-                  disabled={
-                    isGateLocked ||
-                    bulkPending ||
-                    tableSwitchesQuery.isPending ||
-                    currentlyEnabledRows.length === 0
-                  }
-                  onClick={() => {
-                    void handleBulkToggle(currentlyEnabledRows, false);
-                  }}
-                >
-                  Disable all
-                </Button>
-              </div>
-            </div>
-
-            <div
-              className={[styles.tableSection, isGateLocked && styles.tableSectionLocked]
-                .filter(Boolean)
-                .join(' ')}
-            >
-              {tableSwitchesQuery.isPending ? (
-                <div className={styles.loadingBox}>
-                  <Icon name="loader" size={16} color="var(--fg-muted)" />
-                  <Text preset="body-sm" color="muted">
-                    Loading /system/tables…
-                  </Text>
-                </div>
-              ) : tableRows.length === 0 ? (
-                <div className={styles.emptyBox}>
-                  <Text preset="body-sm" color="muted">
-                    No registered tables found in /system/tables.
-                  </Text>
-                </div>
-              ) : filteredTableRows.length === 0 ? (
-                <div className={styles.emptyBox}>
-                  <Text preset="body-sm" color="muted">
-                    No tables match the active scope or search filter.
-                  </Text>
+              <Notice type="danger" title="Unable to update broadcast switch">
+                <div className={styles.noticeActionRow}>
+                  <Text preset="body-sm">{latchedTableSwitchError}</Text>
                   <Button
                     type="button"
                     outlined
                     small
                     onClick={() => {
-                      setScopeFilter('all');
-                      setSearchQuery('');
+                      setTableSwitchError(null);
                     }}
                   >
-                    Reset filters
+                    Dismiss
                   </Button>
                 </div>
-              ) : (
-                <DataTable
-                  columns={columns}
-                  rows={filteredTableRows}
-                  rowKey={(row) => row.id}
+              </Notice>
+            </Reveal>
+          </>
+        ) : undefined
+      }
+    >
+      <Card>
+        <div className={styles.cardBody}>
+          <div className={styles.cardTitleBar}>
+            <div className={styles.singletonTitleRow}>
+              <Text preset="heading-lg">Realtime Engine</Text>
+              <span className={styles.monoBadge}>
+                system_settings.websockets_enabled
+              </span>
+            </div>
+            <span className={styles.endpointHint}>/system/websockets</span>
+          </div>
+
+          <div className={styles.masterGateBox}>
+            <div className={styles.singletonInfo}>
+              <div className={styles.singletonTitleRow}>
+                {settingsQuery.isPending ? (
+                  <span className={styles.mutedDot} aria-hidden />
+                ) : globalEnabled ? (
+                  <StatusIndicator
+                    variant="live"
+                    size="sm"
+                    label="Realtime engine online"
+                  />
+                ) : (
+                  <span className={styles.mutedDot} aria-hidden />
+                )}
+                <Text preset="label-lg">Master Server Gate</Text>
+                <Chip
+                  label={
+                    settingsQuery.isPending
+                      ? 'LOADING'
+                      : globalEnabled
+                        ? 'ONLINE'
+                        : 'PAUSED'
+                  }
+                  tone={globalEnabled ? 'neutral' : 'warning'}
+                  small
+                  outlined
                 />
-              )}
+              </div>
+              <Text preset="body-sm" color="muted">
+                Controls server-wide WebSocket connections; individual tables opt in to
+                live row event streaming below.
+              </Text>
+            </div>
+
+            <div className={styles.masterSwitchControl}>
+              <InputBoolean
+                checked={globalEnabled}
+                disabled={settingsQuery.isPending || updateSettingsMutation.isPending}
+                label={
+                  settingsQuery.isPending
+                    ? 'Loading…'
+                    : globalEnabled
+                      ? 'Enabled'
+                      : 'Disabled'
+                }
+                onChange={(next) => {
+                  updateSettingsMutation.mutate(next);
+                }}
+              />
             </div>
           </div>
-        </Card>
-      </div>
-    </div>
+
+          <Reveal
+            open={!settingsQuery.isPending && !globalEnabled}
+            duration={500}
+            className={styles.smoothReveal}
+          >
+            <div className={styles.revealSlot}>
+              <Notice type="warning" title="Realtime engine paused globally">
+                <Text preset="body-sm">
+                  Active WebSocket subscriptions are closed across the server and
+                  per-table broadcast switches below are locked. Saved table opt-ins are
+                  preserved and resume automatically when the engine returns online.
+                </Text>
+              </Notice>
+            </div>
+          </Reveal>
+        </div>
+      </Card>
+
+      <Card>
+        <div className={styles.cardBody}>
+          <div className={styles.tableHeader}>
+            <div className={styles.tableTitleStack}>
+              <div className={styles.singletonTitleRow}>
+                <Text preset="heading-lg">Per-Table Broadcasts</Text>
+                <span className={styles.monoBadge}>
+                  system_tables.websockets_enabled
+                </span>
+              </div>
+              <Text preset="body-sm" color="muted">
+                Each table is off by default — opt tables in to broadcast INSERT, UPDATE,
+                and DELETE events when the Realtime Engine is online.
+              </Text>
+            </div>
+
+            <div className={styles.tableHeaderMeta}>
+              {!settingsQuery.isPending && !globalEnabled ? (
+                <span className={styles.gateLockedPill}>
+                  <Icon name="lock" size={12} color="var(--fg-muted)" />
+                  <span>Gate paused</span>
+                </span>
+              ) : null}
+              <Chip
+                label={`${enabledTableCount} / ${tableRows.length} enabled`}
+                tone="neutral"
+                small
+                outlined
+              />
+            </div>
+          </div>
+
+          <div className={styles.toolbar}>
+            <div className={styles.toolbarFilters}>
+              <div
+                className={styles.segmentedControl}
+                role="tablist"
+                aria-label="Filter tables by scope"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={scopeFilter === 'all'}
+                  className={[
+                    styles.segmentBtn,
+                    scopeFilter === 'all' && styles.segmentBtnActive,
+                  ]
+                    .filter(Boolean)
+                    .join(' ')}
+                  onClick={() => setScopeFilter('all')}
+                >
+                  <span>All</span>
+                  <span className={styles.segmentCount}>{tableRows.length}</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={scopeFilter === 'user'}
+                  className={[
+                    styles.segmentBtn,
+                    scopeFilter === 'user' && styles.segmentBtnActive,
+                  ]
+                    .filter(Boolean)
+                    .join(' ')}
+                  onClick={() => setScopeFilter('user')}
+                >
+                  <span>User tables</span>
+                  <span className={styles.segmentCount}>{userTableRows.length}</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={scopeFilter === 'system'}
+                  className={[
+                    styles.segmentBtn,
+                    scopeFilter === 'system' && styles.segmentBtnActive,
+                  ]
+                    .filter(Boolean)
+                    .join(' ')}
+                  onClick={() => setScopeFilter('system')}
+                >
+                  <span>System tables</span>
+                  <span className={styles.segmentCount}>{systemTableRows.length}</span>
+                </button>
+              </div>
+
+              <div className={styles.searchWrap}>
+                <CollectionControls
+                  search={{
+                    value: searchQuery,
+                    onChange: setSearchQuery,
+                    placeholder: 'Filter tables…',
+                    label: 'Filter tables by name',
+                  }}
+                />
+              </div>
+            </div>
+
+            <div
+              className={[styles.bulkActions, isGateLocked && styles.bulkActionsHidden]
+                .filter(Boolean)
+                .join(' ')}
+              aria-hidden={isGateLocked}
+            >
+              <Button
+                type="button"
+                outlined
+                small
+                disabled={
+                  isGateLocked ||
+                  bulkPending ||
+                  tableSwitchesQuery.isPending ||
+                  userTablesPendingEnable.length === 0
+                }
+                onClick={() => {
+                  void handleBulkToggle(userTablesPendingEnable, true);
+                }}
+              >
+                {bulkPending ? 'Updating…' : 'Enable user tables'}
+              </Button>
+              <Button
+                type="button"
+                secondary
+                small
+                disabled={
+                  isGateLocked ||
+                  bulkPending ||
+                  tableSwitchesQuery.isPending ||
+                  currentlyEnabledRows.length === 0
+                }
+                onClick={() => {
+                  void handleBulkToggle(currentlyEnabledRows, false);
+                }}
+              >
+                Disable all
+              </Button>
+            </div>
+          </div>
+
+          <div
+            className={[styles.tableSection, isGateLocked && styles.tableSectionLocked]
+              .filter(Boolean)
+              .join(' ')}
+          >
+            {tableSwitchesQuery.isPending ? (
+              <div className={styles.loadingBox}>
+                <Icon name="loader" size={16} color="var(--fg-muted)" />
+                <Text preset="body-sm" color="muted">
+                  Loading /system/tables…
+                </Text>
+              </div>
+            ) : tableRows.length === 0 ? (
+              <div className={styles.emptyBox}>
+                <Text preset="body-sm" color="muted">
+                  No registered tables found in /system/tables.
+                </Text>
+              </div>
+            ) : filteredTableRows.length === 0 ? (
+              <div className={styles.emptyBox}>
+                <Text preset="body-sm" color="muted">
+                  No tables match the active scope or search filter.
+                </Text>
+                <Button
+                  type="button"
+                  outlined
+                  small
+                  onClick={() => {
+                    setScopeFilter('all');
+                    setSearchQuery('');
+                  }}
+                >
+                  Reset filters
+                </Button>
+              </div>
+            ) : (
+              <DataTable
+                columns={columns}
+                rows={filteredTableRows}
+                rowKey={(row) => row.id}
+              />
+            )}
+          </div>
+        </div>
+      </Card>
+    </ModuleWorkspace>
   );
 }

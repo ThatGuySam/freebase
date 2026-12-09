@@ -2,112 +2,13 @@
   position: relative;
   display: flex;
   flex-direction: column;
+  flex: 1 0 auto;
+  width: 100%;
   min-height: 100%;
-  padding: var(--space-lg) var(--space-xl);
-  gap: var(--space-lg);
 }
 
 .hiddenFileInput {
   display: none;
-}
-
-/* ── Toolbar ── */
-
-.toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-md);
-  flex-wrap: wrap;
-}
-
-.toolbarLeft {
-  display: flex;
-  align-items: center;
-  gap: var(--space-md);
-  flex: 1;
-  min-width: 240px;
-  flex-wrap: wrap;
-}
-
-.headingGroup {
-  display: inline-flex;
-  align-items: baseline;
-  gap: var(--space-sm);
-  flex-shrink: 0;
-}
-
-.countBadge {
-  font-size: var(--font-size-xs);
-  color: var(--fg-muted);
-  font-weight: var(--font-weight-medium);
-}
-
-.searchWrap {
-  flex: 1;
-  min-width: 180px;
-  max-width: 320px;
-}
-
-.clearSearchBtn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: var(--space-2xs);
-  border: none;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--fg-muted);
-  cursor: pointer;
-}
-
-.clearSearchBtn:hover {
-  color: var(--fg-default);
-  background: var(--bg-hover);
-}
-
-.toolbarRight {
-  display: flex;
-  align-items: center;
-  gap: var(--space-sm);
-  flex-wrap: wrap;
-}
-
-.sortWrap {
-  min-width: 132px;
-}
-
-.viewToggle {
-  display: inline-flex;
-  align-items: center;
-  border: 1px solid var(--border-default);
-  border-radius: var(--radius-md);
-  background: var(--bg-surface);
-  overflow: hidden;
-}
-
-.viewBtn,
-.viewBtnActive {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 30px;
-  height: 28px;
-  border: none;
-  background: transparent;
-  color: var(--fg-muted);
-  cursor: pointer;
-  transition: background var(--transition-fast), color var(--transition-fast);
-}
-
-.viewBtn:hover {
-  background: var(--bg-hover);
-  color: var(--fg-default);
-}
-
-.viewBtnActive {
-  background: var(--interactive-bg);
-  color: var(--interactive-fg);
 }
 
 .buttonInner {
@@ -116,13 +17,7 @@
   gap: var(--space-xs);
 }
 
-/* ── Content Area ── */
-
-.contentArea {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-}
+/* ── Empty States ── */
 
 .emptyDropWrap {
   max-width: 520px;
@@ -150,7 +45,7 @@
   border: 1px solid var(--border-subtle);
 }
 
-/* ── Directus-style Grid View ── */
+/* ── Grid View ── */
 
 .grid {
   display: grid;
@@ -265,68 +160,7 @@
   text-overflow: ellipsis;
 }
 
-/* ── Supabase-style List View ── */
-
-.tableWrap {
-  width: 100%;
-  overflow-x: auto;
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-lg);
-  background: var(--bg-surface);
-}
-
-.table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: var(--font-size-sm);
-}
-
-.th,
-.thActions {
-  text-align: left;
-  padding: var(--space-sm) var(--space-md);
-  font-size: var(--font-size-xs);
-  font-weight: var(--font-weight-semibold);
-  color: var(--fg-muted);
-  border-bottom: 1px solid var(--border-subtle);
-  background: var(--bg-highlight);
-  white-space: nowrap;
-}
-
-.thActions {
-  text-align: right;
-  width: 112px;
-}
-
-.tableRow,
-.tableRowSelected {
-  border-bottom: 1px solid var(--border-subtle);
-  cursor: pointer;
-  transition: background var(--transition-fast);
-}
-
-.tableRow:last-child,
-.tableRowSelected:last-child {
-  border-bottom: none;
-}
-
-.tableRow:hover {
-  background: var(--bg-hover);
-}
-
-.tableRowSelected {
-  background: var(--tint-primary);
-}
-
-.td,
-.tdName,
-.tdMono,
-.tdMuted,
-.tdActions {
-  padding: var(--space-sm) var(--space-md);
-  vertical-align: middle;
-  white-space: nowrap;
-}
+/* ── List View Cell Helpers ── */
 
 .tdName {
   max-width: 320px;
@@ -341,10 +175,6 @@
 .tdMuted {
   font-size: var(--font-size-xs);
   color: var(--fg-muted);
-}
-
-.tdActions {
-  text-align: right;
 }
 
 .nameCell {

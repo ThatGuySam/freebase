@@ -1,14 +1,23 @@
+import { DataTable, type DataColumn } from '@ds/components/displays/DataTable';
+import {
+  CollectionControls,
+  type CollectionSortField,
+  type CollectionSortRule,
+} from '@ds/components/inputs/CollectionControls';
+import {
+  ViewModeToggle,
+  type ViewModeOption,
+} from '@ds/components/inputs/ViewModeToggle';
 import { Button } from '@ds/components/primitives/Button';
 import { Chip } from '@ds/components/primitives/Chip';
 import { ConfirmDialog } from '@ds/components/primitives/ConfirmDialog';
 import { DropZone } from '@ds/components/primitives/DropZone';
 import { Icon } from '@ds/components/primitives/Icon';
 import { IconButton } from '@ds/components/primitives/IconButton';
-import { Input } from '@ds/components/primitives/Input';
-import { Select, type SelectOption } from '@ds/components/primitives/Select';
 import { Text } from '@ds/components/primitives/Text';
+import { ModuleWorkspace } from '@ds/components/widgets/ModuleWorkspace';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { type DragEvent, useMemo, useRef, useState } from 'react';
+import { type DragEvent, useCallback, useMemo, useRef, useState } from 'react';
 import { deleteFile, fetchFileContentBlob, uploadFile } from '../../api/files';
 import { queryKeys } from '../../api/query-keys';
 import type { SystemFileRecord } from '../../api/types';
@@ -20,7 +29,6 @@ import {
 } from '../displays/FileQuickPreview';
 import styles from './FilesWorkspaceWidget.module.css';
 
-export type FilesSortOption = 'newest' | 'oldest' | 'name-asc' | 'largest';
 export type FilesViewMode = 'grid' | 'list';
 
 export interface FilesWorkspaceWidgetProps {
@@ -40,11 +48,15 @@ export interface FilesWorkspaceWidgetProps {
 
 const VIEW_MODE_STORAGE_KEY = 'freebase:files:view-mode';
 
-const SORT_OPTIONS: SelectOption[] = [
-  { label: 'Newest', value: 'newest' },
-  { label: 'Oldest', value: 'oldest' },
-  { label: 'Name A–Z', value: 'name-asc' },
-  { label: 'Largest', value: 'largest' },
+const SORT_FIELDS: readonly CollectionSortField[] = [
+  { id: 'created_at', label: 'Date', kind: 'date' },
+  { id: 'name', label: 'Name', kind: 'alpha' },
+  { id: 'size_bytes', label: 'Size', kind: 'numeric' },
+];
+
+const VIEW_MODE_OPTIONS: readonly ViewModeOption<FilesViewMode>[] = [
+  { value: 'grid', label: 'Grid view', icon: 'layout-dashboard' },
+  { value: 'list', label: 'List view', icon: 'list' },
 ];
 
 function loadViewMode(): FilesViewMode {
@@ -104,7 +116,10 @@ export function FilesWorkspaceWidget({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const dragDepthRef = useRef(0);
 
-  const [sortBy, setSortBy] = useState<FilesSortOption>('newest');
+  const [sortRule, setSortRule] = useState<CollectionSortRule | null>({
+    fieldId: 'created_at',
+    direction: 'desc',
+  });
   const [viewMode, setViewMode] = useState<FilesViewMode>(loadViewMode);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<SystemFileRecord | null>(null);
@@ -173,7 +188,7 @@ export function FilesWorkspaceWidget({
     },
   });
 
-  const handleDownload = async (file: SystemFileRecord) => {
+  const handleDownload = useCallback(async (file: SystemFileRecord) => {
     try {
       const blob = await fetchFileContentBlob(file.id, true);
       const url = URL.createObjectURL(blob);
@@ -194,26 +209,141 @@ export function FilesWorkspaceWidget({
             : 'Download failed.',
       });
     }
-  };
+  }, []);
 
   const sortedFiles = useMemo(() => {
+    if (!sortRule) {
+      return files;
+    }
+    const dir = sortRule.direction === 'asc' ? 1 : -1;
     const list = [...files];
     list.sort((a, b) => {
-      if (sortBy === 'newest') {
-        return new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
+      if (sortRule.fieldId === 'created_at') {
+        return (
+          (new Date(a.created_at).getTime() - new Date(b.created_at).getTime()) *
+          dir
+        );
       }
-      if (sortBy === 'oldest') {
-        return new Date(a.created_at).getTime() - new Date(b.created_at).getTime();
+      if (sortRule.fieldId === 'name') {
+        return (
+          getDisplayName(a).localeCompare(getDisplayName(b), undefined, {
+            sensitivity: 'base',
+          }) * dir
+        );
       }
-      if (sortBy === 'name-asc') {
-        return getDisplayName(a).localeCompare(getDisplayName(b), undefined, {
-          sensitivity: 'base',
-        });
+      if (sortRule.fieldId === 'size_bytes') {
+        return (Number(a.size_bytes) - Number(b.size_bytes)) * dir;
       }
-      return Number(b.size_bytes) - Number(a.size_bytes);
+      return 0;
     });
     return list;
-  }, [files, sortBy]);
+  }, [files, sortRule]);
+
+  const tableColumns = useMemo<DataColumn<SystemFileRecord>[]>(
+    () => [
+      {
+        key: 'name',
+        label: 'Name',
+        cellClassName: styles.tdName,
+        render: (file) => {
+          const displayName = getDisplayName(file);
+          const hasDistinctTitle =
+            file.title !== null &&
+            file.title.trim().length > 0 &&
+            file.title.trim() !== file.original_filename;
+          return (
+            <div className={styles.nameCell}>
+              <FileThumbnail file={file} size="sm" fit="cover" />
+              <div className={styles.nameStack}>
+                <span className={styles.rowTitle} title={displayName}>
+                  {displayName}
+                </span>
+                {hasDistinctTitle ? (
+                  <span
+                    className={styles.rowSubname}
+                    title={file.original_filename}
+                  >
+                    {file.original_filename}
+                  </span>
+                ) : null}
+              </div>
+            </div>
+          );
+        },
+      },
+      {
+        key: 'mime_type',
+        label: 'Type',
+        cellClassName: styles.tdMono,
+        render: (file) => file.mime_type,
+      },
+      {
+        key: 'size_bytes',
+        label: 'Size',
+        cellClassName: styles.tdMuted,
+        render: (file) => formatHumanBytes(file.size_bytes),
+      },
+      {
+        key: 'storage',
+        label: 'Storage',
+        render: (file) => (
+          <Chip
+            label={file.storage === 'local' ? 'LOCAL' : 'S3'}
+            tone={file.storage === 'local' ? 'info' : 'neutral'}
+            small
+            outlined
+          />
+        ),
+      },
+      {
+        key: 'created_at',
+        label: 'Created',
+        cellClassName: styles.tdMuted,
+        render: (file) => formatShortDate(file.created_at),
+      },
+      {
+        key: 'actions',
+        label: 'Actions',
+        align: 'right',
+        width: '112px',
+        render: (file) => {
+          const displayName = getDisplayName(file);
+          return (
+            <div
+              className={styles.rowActionGroup}
+              onClick={(e) => e.stopPropagation()}
+              onDoubleClick={(e) => e.stopPropagation()}
+            >
+              <IconButton
+                icon="eye"
+                size="sm"
+                variant="ghost"
+                label={`Preview ${displayName}`}
+                onClick={() => onOpenPreview(file.id)}
+              />
+              <IconButton
+                icon="download"
+                size="sm"
+                variant="ghost"
+                label={`Download ${displayName}`}
+                onClick={() => {
+                  void handleDownload(file);
+                }}
+              />
+              <IconButton
+                icon="trash-2"
+                size="sm"
+                variant="ghost"
+                label={`Delete ${displayName}`}
+                onClick={() => setDeleteTarget(file)}
+              />
+            </div>
+          );
+        },
+      },
+    ],
+    [handleDownload, onOpenPreview],
+  );
 
   const handleDragEnter = (e: DragEvent<HTMLDivElement>) => {
     if (!e.dataTransfer.types.includes('Files')) {
@@ -275,84 +405,11 @@ export function FilesWorkspaceWidget({
         }}
       />
 
-      <header className={styles.toolbar}>
-        <div className={styles.toolbarLeft}>
-          <div className={styles.headingGroup}>
-            <Text preset="heading-lg">{categoryLabel}</Text>
-            <span className={styles.countBadge}>
-              {sortedFiles.length} {sortedFiles.length === 1 ? 'file' : 'files'}
-            </span>
-          </div>
-
-          <div className={styles.searchWrap}>
-            <Input
-              small
-              value={searchQuery}
-              onChange={(e) => onSearchChange(e.target.value)}
-              placeholder="Search files…"
-              aria-label="Search files"
-              prefix={<Icon name="search" size={14} color="var(--fg-muted)" />}
-              suffix={
-                searchQuery.length > 0 ? (
-                  <button
-                    type="button"
-                    className={styles.clearSearchBtn}
-                    aria-label="Clear search"
-                    onClick={() => onSearchChange('')}
-                  >
-                    <Icon name="x" size={12} />
-                  </button>
-                ) : undefined
-              }
-            />
-          </div>
-        </div>
-
-        <div className={styles.toolbarRight}>
-          <div className={styles.sortWrap}>
-            <Select
-              small
-              value={sortBy}
-              options={SORT_OPTIONS}
-              ariaLabel="Sort files"
-              onChange={(next) => {
-                if (
-                  next === 'newest' ||
-                  next === 'oldest' ||
-                  next === 'name-asc' ||
-                  next === 'largest'
-                ) {
-                  setSortBy(next);
-                }
-              }}
-            />
-          </div>
-
-          <div className={styles.viewToggle} role="group" aria-label="View mode">
-            <button
-              type="button"
-              className={
-                viewMode === 'grid' ? styles.viewBtnActive : styles.viewBtn
-              }
-              aria-label="Grid view"
-              aria-pressed={viewMode === 'grid'}
-              onClick={() => handleViewModeChange('grid')}
-            >
-              <Icon name="layout-dashboard" size={14} />
-            </button>
-            <button
-              type="button"
-              className={
-                viewMode === 'list' ? styles.viewBtnActive : styles.viewBtn
-              }
-              aria-label="List view"
-              aria-pressed={viewMode === 'list'}
-              onClick={() => handleViewModeChange('list')}
-            >
-              <Icon name="list" size={14} />
-            </button>
-          </div>
-
+      <ModuleWorkspace
+        layout="padded"
+        title={categoryLabel}
+        count={`${sortedFiles.length} ${sortedFiles.length === 1 ? 'file' : 'files'}`}
+        actions={
           <Button
             type="button"
             small
@@ -367,10 +424,31 @@ export function FilesWorkspaceWidget({
               <span>{uploadMutation.isPending ? 'Adding…' : 'New file'}</span>
             </span>
           </Button>
-        </div>
-      </header>
-
-      <div className={styles.contentArea}>
+        }
+        toolbar={
+          <CollectionControls
+            search={{
+              value: searchQuery,
+              onChange: onSearchChange,
+              placeholder: 'Search files…',
+              label: 'Search files',
+            }}
+            sort={{
+              value: sortRule,
+              fields: SORT_FIELDS,
+              onChange: setSortRule,
+              label: 'Sort files',
+            }}
+          />
+        }
+        toolbarEnd={
+          <ViewModeToggle
+            options={VIEW_MODE_OPTIONS}
+            value={viewMode}
+            onChange={handleViewModeChange}
+          />
+        }
+      >
         {isLoading ? (
           <div className={styles.emptyState}>
             <Icon name="loader" size={22} color="var(--fg-muted)" />
@@ -490,108 +568,16 @@ export function FilesWorkspaceWidget({
             })}
           </div>
         ) : (
-          <div className={styles.tableWrap}>
-            <table className={styles.table}>
-              <thead>
-                <tr>
-                  <th className={styles.th}>Name</th>
-                  <th className={styles.th}>Type</th>
-                  <th className={styles.th}>Size</th>
-                  <th className={styles.th}>Storage</th>
-                  <th className={styles.th}>Created</th>
-                  <th className={styles.thActions}>Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {sortedFiles.map((file) => {
-                  const isSelected = file.id === activeFileId;
-                  const displayName = getDisplayName(file);
-                  const hasDistinctTitle =
-                    file.title !== null &&
-                    file.title.trim().length > 0 &&
-                    file.title.trim() !== file.original_filename;
-
-                  return (
-                    <tr
-                      key={file.id}
-                      className={
-                        isSelected ? styles.tableRowSelected : styles.tableRow
-                      }
-                      onClick={() => onSelectFile(file.id)}
-                      onDoubleClick={() => onOpenPreview(file.id)}
-                    >
-                      <td className={styles.tdName}>
-                        <div className={styles.nameCell}>
-                          <FileThumbnail file={file} size="sm" fit="cover" />
-                          <div className={styles.nameStack}>
-                            <span className={styles.rowTitle} title={displayName}>
-                              {displayName}
-                            </span>
-                            {hasDistinctTitle ? (
-                              <span
-                                className={styles.rowSubname}
-                                title={file.original_filename}
-                              >
-                                {file.original_filename}
-                              </span>
-                            ) : null}
-                          </div>
-                        </div>
-                      </td>
-                      <td className={styles.tdMono}>{file.mime_type}</td>
-                      <td className={styles.tdMuted}>
-                        {formatHumanBytes(file.size_bytes)}
-                      </td>
-                      <td className={styles.td}>
-                        <Chip
-                          label={file.storage === 'local' ? 'LOCAL' : 'S3'}
-                          tone={file.storage === 'local' ? 'info' : 'neutral'}
-                          small
-                          outlined
-                        />
-                      </td>
-                      <td className={styles.tdMuted}>
-                        {formatShortDate(file.created_at)}
-                      </td>
-                      <td
-                        className={styles.tdActions}
-                        onClick={(e) => e.stopPropagation()}
-                        onDoubleClick={(e) => e.stopPropagation()}
-                      >
-                        <div className={styles.rowActionGroup}>
-                          <IconButton
-                            icon="eye"
-                            size="sm"
-                            variant="ghost"
-                            label={`Preview ${displayName}`}
-                            onClick={() => onOpenPreview(file.id)}
-                          />
-                          <IconButton
-                            icon="download"
-                            size="sm"
-                            variant="ghost"
-                            label={`Download ${displayName}`}
-                            onClick={() => {
-                              void handleDownload(file);
-                            }}
-                          />
-                          <IconButton
-                            icon="trash-2"
-                            size="sm"
-                            variant="ghost"
-                            label={`Delete ${displayName}`}
-                            onClick={() => setDeleteTarget(file)}
-                          />
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+          <DataTable<SystemFileRecord>
+            columns={tableColumns}
+            rows={sortedFiles}
+            rowKey={(file) => file.id}
+            activeRowKey={activeFileId}
+            onRowClick={(file) => onSelectFile(file.id)}
+            onRowDoubleClick={(file) => onOpenPreview(file.id)}
+          />
         )}
-      </div>
+      </ModuleWorkspace>
 
       {isDraggingFiles ? (
         <div className={styles.dragOverlay} aria-live="polite">

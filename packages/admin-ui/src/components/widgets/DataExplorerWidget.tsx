@@ -1,13 +1,14 @@
 import { parseFilterInput } from '@freebase-fun/filters';
+import { DataTable, type DataColumn } from '@ds/components/displays/DataTable';
 import { AlertBanner } from '@ds/components/primitives/AlertBanner';
 import { Button } from '@ds/components/primitives/Button';
-import { Checkbox } from '@ds/components/primitives/Checkbox';
 import { Chip } from '@ds/components/primitives/Chip';
 import { ConfirmDialog } from '@ds/components/primitives/ConfirmDialog';
 import { DropdownItem, DropdownMenu } from '@ds/components/primitives/DropdownMenu';
 import { Icon } from '@ds/components/primitives/Icon';
 import { Reveal } from '@ds/components/primitives/Reveal';
 import { Spinner } from '@ds/components/primitives/Spinner';
+import { ModuleWorkspace } from '@ds/components/widgets/ModuleWorkspace';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useState } from 'react';
 import { queryKeys } from '../../api/query-keys';
@@ -304,50 +305,24 @@ export function DataExplorerWidget({
 
   const isUserTable = !table.isSystem && !table.isView;
 
-  const pageRowIds = useMemo(() => {
-    if (!singlePkCol || !canDeleteRow) {
-      return [];
-    }
-    const ids: string[] = [];
-    for (const row of rows) {
-      const idStr = formatScalarValue(row[singlePkCol]);
-      if (idStr) {
-        ids.push(idStr);
+  const getRowKey = (row: Record<string, unknown>): string => {
+    if (singlePkCol) {
+      const pkVal = formatScalarValue(row[singlePkCol]);
+      if (pkVal) {
+        return pkVal;
       }
     }
-    return ids;
-  }, [rows, singlePkCol, canDeleteRow]);
-
-  const allOnPageSelected =
-    pageRowIds.length > 0 && pageRowIds.every((id) => selectedIds.has(id));
-  const someOnPageSelected = pageRowIds.some((id) => selectedIds.has(id));
-
-  const handleToggleSelectAll = (checked: boolean) => {
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      if (checked) {
-        for (const id of pageRowIds) {
-          next.add(id);
-        }
-      } else {
-        for (const id of pageRowIds) {
-          next.delete(id);
-        }
+    if (table.primaryKey.length > 0) {
+      const composite = table.primaryKey
+        .map((pk) => formatScalarValue(row[pk]))
+        .filter(Boolean)
+        .join(':');
+      if (composite) {
+        return composite;
       }
-      return next;
-    });
-  };
-
-  const handleToggleRowSelect = (rowId: string, checked: boolean) => {
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      if (checked) {
-        next.add(rowId);
-      } else {
-        next.delete(rowId);
-      }
-      return next;
-    });
+    }
+    const idx = rows.indexOf(row);
+    return `row-${offset + (idx >= 0 ? idx : 0)}`;
   };
 
   const handleHeaderSortClick = (colName: string) => {
@@ -436,136 +411,338 @@ export function DataExplorerWidget({
     onChangeFilter(JSON.stringify(clause));
   };
 
-  return (
-    <div className={styles.root}>
-      <header className={styles.header}>
-        <div className={styles.titleArea}>
-          <h1 className={styles.tableTitle}>{table.name}</h1>
-          {table.isView ? (
-            <Chip label="View · read-only" tone="neutral" outlined small />
-          ) : null}
-          {table.isSystem ? <Chip label="System" tone="neutral" outlined small /> : null}
-          <span className={styles.docCount}>
-            {totalCount} {totalCount === 1 ? 'row' : 'rows'}
-          </span>
-        </div>
+  const tableColumns: DataColumn[] = visibleColumns.map((col) => {
+    const fk = table.foreignKeys.find(
+      (f) => f.columns.length === 1 && f.columns[0] === col.name,
+    );
+    const isSortedAsc = sort === col.name;
+    const isSortedDesc = sort === `-${col.name}`;
+    const canEditThisCol = canManageColumns && !col.isPrimaryKey && !col.isSystem;
+    const isLocked = lockedColumnSet.has(col.name);
+    const canToggleLock = Boolean(
+      table.systemTableId && !col.isPrimaryKey && canUpdateRow,
+    );
 
-        <div className={styles.headerActions}>
-          {selectedIds.size > 0 && canDeleteRow ? (
-            <Button kind="danger" small onClick={() => setBulkDeleteOpen(true)}>
-              <span className={styles.btnContent}>
-                <Icon name="trash-2" size={14} />
-                <span>Delete selected ({selectedIds.size})</span>
-              </span>
-            </Button>
-          ) : null}
-
-          {canManageColumns ? (
-            <Button
-              kind="info"
-              outlined
-              small
-              onClick={() => setColumnModalState({ mode: 'create' })}
-            >
-              <span className={styles.btnContent}>
-                <Icon name="plus" size={14} />
-                <span>Column</span>
-              </span>
-            </Button>
-          ) : null}
-
-          {canCreateRow ? (
-            <Button kind="primary" small onClick={onOpenCreateRow}>
-              <span className={styles.btnContent}>
-                <Icon name="plus" size={14} />
-                <span>Row</span>
-              </span>
-            </Button>
-          ) : null}
-
-          <DropdownMenu
-            trigger={
-              <span className={styles.moreMenuBtn} title="Table actions">
-                <Icon name="more-vertical" size={15} />
-              </span>
-            }
+    return {
+      key: col.name,
+      label: col.name,
+      headerClassName: styles.th,
+      cellClassName: styles.td,
+      headerRender: () => (
+        <div className={styles.thInner}>
+          <button
+            type="button"
+            className={styles.thSortBtn}
+            onClick={() => handleHeaderSortClick(col.name)}
+            title={`Sort by ${col.name}`}
           >
-            <DropdownItem onClick={() => void handleRefresh()}>
-              <Icon name="rotate-cw" size={14} />
-              <span>Refresh rows</span>
-            </DropdownItem>
-            {isUserTable && onRequestRenameTable ? (
-              <DropdownItem onClick={() => onRequestRenameTable(table.name)}>
-                <Icon name="edit-2" size={14} />
-                <span>Rename table</span>
-              </DropdownItem>
+            <span className={styles.colName}>{col.name}</span>
+            {isLocked ? (
+              <span
+                className={styles.colLockIcon}
+                title="Locked in Studio"
+                aria-label="Locked in Studio"
+              >
+                <Icon name="lock" size={11} />
+              </span>
             ) : null}
-            {isUserTable && onRequestDeleteTable ? (
-              <DropdownItem danger onClick={() => onRequestDeleteTable(table.name)}>
-                <Icon name="trash-2" size={14} />
-                <span>Delete table</span>
-              </DropdownItem>
+            {col.isPrimaryKey ? (
+              <span className={styles.colRoleBadge}>PK</span>
+            ) : fk ? (
+              <span className={styles.colRoleBadge}>FK</span>
             ) : null}
-          </DropdownMenu>
-        </div>
-      </header>
+            <span className={styles.colTypeTag}>{compactTypeLabel(col)}</span>
+            {isSortedAsc ? (
+              <span className={styles.sortIndicator}>↑</span>
+            ) : isSortedDesc ? (
+              <span className={styles.sortIndicator}>↓</span>
+            ) : null}
+          </button>
 
-      {table.name !== 'system_settings' ? (
-        <DataFilterBar
-          columns={visibleColumns}
-          filterJson={filter}
-          onChangeFilter={onChangeFilter}
-          sort={sort}
-          onChangeSort={(nextSort) => {
-            setOffset(0);
-            setSort(nextSort);
-          }}
-          limit={PAGE_LIMIT}
-          offset={offset}
-          totalCount={totalCount}
-          onChangeOffset={setOffset}
-        />
+          {canEditThisCol || canToggleLock ? (
+            <div className={styles.colMenuWrap}>
+              <DropdownMenu
+                trigger={
+                  <span
+                    className={styles.colMenuTrigger}
+                    title={`Manage column ${col.name}`}
+                  >
+                    <Icon name="more-horizontal" size={13} />
+                  </span>
+                }
+              >
+                {canToggleLock ? (
+                  <DropdownItem onClick={() => void handleToggleColumnLock(col.name)}>
+                    <Icon name={isLocked ? 'unlock' : 'lock'} size={14} />
+                    <span>
+                      {isLocked ? 'Unlock column in Studio' : 'Lock column in Studio'}
+                    </span>
+                  </DropdownItem>
+                ) : null}
+                {canEditThisCol ? (
+                  <>
+                    <DropdownItem
+                      onClick={() =>
+                        setColumnModalState({
+                          mode: 'edit',
+                          column: col,
+                        })
+                      }
+                    >
+                      <Icon name="edit-2" size={14} />
+                      <span>Edit column</span>
+                    </DropdownItem>
+                    <DropdownItem
+                      danger
+                      onClick={() => handleDeleteColumnRequest(col.name)}
+                    >
+                      <Icon name="trash-2" size={14} />
+                      <span>Delete column</span>
+                    </DropdownItem>
+                  </>
+                ) : null}
+              </DropdownMenu>
+            </div>
+          ) : null}
+        </div>
+      ),
+      render: (row) => {
+        const cellVal = row[col.name];
+        const rowPkId = singlePkCol ? formatScalarValue(row[singlePkCol]) : '';
+        const rowKey = getRowKey(row);
+        const cellWritable =
+          canUpdateRow &&
+          !isLocked &&
+          isColumnWritableInForm(table, col, 'edit') &&
+          (Boolean(rowPkId) || table.name === 'system_settings');
+        const isEditingThisCell =
+          cellWritable &&
+          editingCell !== null &&
+          editingCell.rowKey === rowKey &&
+          editingCell.colName === col.name;
+
+        return (
+          <div className={styles.cellContent}>
+            <div
+              className={
+                cellWritable && !isEditingThisCell
+                  ? `${styles.cellValueArea} ${styles.cellValueEditable}`
+                  : styles.cellValueArea
+              }
+              title={
+                isLocked
+                  ? 'Column is locked in Studio'
+                  : cellWritable && !isEditingThisCell
+                    ? 'Click to edit'
+                    : undefined
+              }
+              onClick={() => {
+                if (cellWritable && !isEditingThisCell) {
+                  setEditingCell({ rowKey, colName: col.name });
+                }
+              }}
+            >
+              {isEditingThisCell ? (
+                <InlineCellEditor
+                  column={col}
+                  value={cellVal}
+                  onSave={(nextVal) => saveCellValue(rowPkId, col.name, nextVal)}
+                  onCancel={() => setEditingCell(null)}
+                  onError={(message) => setActionError(message)}
+                />
+              ) : (
+                <DataCellValue value={cellVal} column={col} foreignKey={fk} />
+              )}
+            </div>
+
+            {!isEditingThisCell ? (
+              <div className={styles.cellMenuSlot}>
+                <DataCellMenu
+                  column={col}
+                  value={cellVal}
+                  row={row}
+                  foreignKey={fk}
+                  canEditCell={cellWritable}
+                  canEditRow={
+                    canUpdateRow && (Boolean(rowPkId) || table.name === 'system_settings')
+                  }
+                  canDeleteRow={canDeleteRow && Boolean(rowPkId)}
+                  onSaveCellValue={(nextVal) => saveCellValue(rowPkId, col.name, nextVal)}
+                  onFilterByCell={handleFilterByCell}
+                  onNavigateForeignKey={
+                    fk
+                      ? (refTable, refCol, fkVal) => {
+                          onNavigateTable(
+                            refTable,
+                            JSON.stringify({
+                              [refCol]: { _equals: fkVal },
+                            }),
+                          );
+                        }
+                      : undefined
+                  }
+                  onEditRow={() => onOpenEditRow(row)}
+                  onDeleteRow={async () => {
+                    await deleteRecord(table.routePath, rowPkId);
+                    setSelectedIds((prev) => {
+                      if (!prev.has(rowPkId)) {
+                        return prev;
+                      }
+                      const next = new Set(prev);
+                      next.delete(rowPkId);
+                      return next;
+                    });
+                    await queryClient.invalidateQueries({
+                      queryKey: ['table-rows', table.routePath],
+                    });
+                  }}
+                />
+              </div>
+            ) : null}
+          </div>
+        );
+      },
+    };
+  });
+
+  const headerBadges =
+    table.isView || table.isSystem ? (
+      <>
+        {table.isView ? (
+          <Chip label="View · read-only" tone="neutral" outlined small />
+        ) : null}
+        {table.isSystem ? <Chip label="System" tone="neutral" outlined small /> : null}
+      </>
+    ) : undefined;
+
+  const headerActions = (
+    <>
+      {selectedIds.size > 0 && canDeleteRow ? (
+        <Button kind="danger" small onClick={() => setBulkDeleteOpen(true)}>
+          <span className={styles.btnContent}>
+            <Icon name="trash-2" size={14} />
+            <span>Delete selected ({selectedIds.size})</span>
+          </span>
+        </Button>
       ) : null}
 
+      {canManageColumns ? (
+        <Button
+          kind="info"
+          outlined
+          small
+          onClick={() => setColumnModalState({ mode: 'create' })}
+        >
+          <span className={styles.btnContent}>
+            <Icon name="plus" size={14} />
+            <span>Column</span>
+          </span>
+        </Button>
+      ) : null}
+
+      {canCreateRow ? (
+        <Button kind="primary" small onClick={onOpenCreateRow}>
+          <span className={styles.btnContent}>
+            <Icon name="plus" size={14} />
+            <span>Row</span>
+          </span>
+        </Button>
+      ) : null}
+
+      <DropdownMenu
+        trigger={
+          <span className={styles.moreMenuBtn} title="Table actions">
+            <Icon name="more-vertical" size={15} />
+          </span>
+        }
+      >
+        <DropdownItem onClick={() => void handleRefresh()}>
+          <Icon name="rotate-cw" size={14} />
+          <span>Refresh rows</span>
+        </DropdownItem>
+        {isUserTable && onRequestRenameTable ? (
+          <DropdownItem onClick={() => onRequestRenameTable(table.name)}>
+            <Icon name="edit-2" size={14} />
+            <span>Rename table</span>
+          </DropdownItem>
+        ) : null}
+        {isUserTable && onRequestDeleteTable ? (
+          <DropdownItem danger onClick={() => onRequestDeleteTable(table.name)}>
+            <Icon name="trash-2" size={14} />
+            <span>Delete table</span>
+          </DropdownItem>
+        ) : null}
+      </DropdownMenu>
+    </>
+  );
+
+  const hasNotices = Boolean(actionError || filterParseError || rowsErrorMessage);
+
+  const workspaceNotices = hasNotices ? (
+    <>
       <Reveal open={Boolean(actionError)}>
-        <div className={styles.bannerWrap}>
-          <AlertBanner variant="warning" onDismiss={() => setActionError(null)}>
-            {actionError ?? lastActionError}
-          </AlertBanner>
-        </div>
+        <AlertBanner variant="warning" onDismiss={() => setActionError(null)}>
+          {actionError ?? lastActionError}
+        </AlertBanner>
       </Reveal>
 
       <Reveal open={Boolean(filterParseError)}>
-        <div className={styles.bannerWrap}>
-          <AlertBanner
-            variant="warning"
-            action={{
-              label: 'Clear invalid filter',
-              onClick: () => onChangeFilter(undefined),
-            }}
-          >
-            Invalid filter in URL: {filterParseError ?? lastFilterParseError}
-          </AlertBanner>
-        </div>
+        <AlertBanner
+          variant="warning"
+          action={{
+            label: 'Clear invalid filter',
+            onClick: () => onChangeFilter(undefined),
+          }}
+        >
+          Invalid filter in URL: {filterParseError ?? lastFilterParseError}
+        </AlertBanner>
       </Reveal>
 
       <Reveal open={Boolean(rowsErrorMessage)}>
-        <div className={styles.bannerWrap}>
-          <AlertBanner
-            variant="warning"
-            action={{
-              label: 'Retry',
-              onClick: () => {
-                void rowsQuery.refetch();
-              },
-            }}
-          >
-            {rowsErrorMessage ?? lastRowsError}
-          </AlertBanner>
-        </div>
+        <AlertBanner
+          variant="warning"
+          action={{
+            label: 'Retry',
+            onClick: () => {
+              void rowsQuery.refetch();
+            },
+          }}
+        >
+          {rowsErrorMessage ?? lastRowsError}
+        </AlertBanner>
       </Reveal>
+    </>
+  ) : undefined;
 
-      <div className={styles.gridViewport}>
+  return (
+    <>
+      <ModuleWorkspace
+        title={table.name}
+        badges={headerBadges}
+        count={`${totalCount} ${totalCount === 1 ? 'row' : 'rows'}`}
+        actions={headerActions}
+        toolbar={
+          table.name !== 'system_settings' ? (
+            <DataFilterBar
+              embedded
+              columns={visibleColumns}
+              filterJson={filter}
+              onChangeFilter={onChangeFilter}
+              sort={sort}
+              onChangeSort={(nextSort) => {
+                setOffset(0);
+                setSort(nextSort);
+              }}
+              limit={PAGE_LIMIT}
+              offset={offset}
+              totalCount={totalCount}
+              onChangeOffset={setOffset}
+            />
+          ) : undefined
+        }
+        notices={workspaceNotices}
+        layout="bleed"
+      >
         {rowsQuery.isLoading ? (
           <div className={styles.centerState}>
             <Spinner size={24} label="Loading rows" />
@@ -575,295 +752,42 @@ export function DataExplorerWidget({
             <p className={styles.emptyTitle}>No columns to display</p>
           </div>
         ) : (
-          <>
-            <table className={styles.table}>
-              <thead className={styles.thead}>
-                <tr>
-                  {canDeleteRow ? (
-                    <th className={styles.checkboxTh}>
-                      <Checkbox
-                        checked={allOnPageSelected}
-                        indeterminate={someOnPageSelected && !allOnPageSelected}
-                        disabled={pageRowIds.length === 0}
-                        onChange={handleToggleSelectAll}
-                      />
-                    </th>
-                  ) : null}
-                  {visibleColumns.map((col) => {
-                    const fk = table.foreignKeys.find(
-                      (f) => f.columns.length === 1 && f.columns[0] === col.name,
-                    );
-                    const isSortedAsc = sort === col.name;
-                    const isSortedDesc = sort === `-${col.name}`;
-                    const canEditThisCol =
-                      canManageColumns && !col.isPrimaryKey && !col.isSystem;
-                    const isLocked = lockedColumnSet.has(col.name);
-                    const canToggleLock = Boolean(
-                      table.systemTableId && !col.isPrimaryKey && canUpdateRow,
-                    );
-
-                    return (
-                      <th key={col.name} className={styles.th}>
-                        <div className={styles.thInner}>
-                          <button
-                            type="button"
-                            className={styles.thSortBtn}
-                            onClick={() => handleHeaderSortClick(col.name)}
-                            title={`Sort by ${col.name}`}
-                          >
-                            <span className={styles.colName}>{col.name}</span>
-                            {isLocked ? (
-                              <span
-                                className={styles.colLockIcon}
-                                title="Locked in Studio"
-                                aria-label="Locked in Studio"
-                              >
-                                <Icon name="lock" size={11} />
-                              </span>
-                            ) : null}
-                            {col.isPrimaryKey ? (
-                              <span className={styles.colRoleBadge}>PK</span>
-                            ) : fk ? (
-                              <span className={styles.colRoleBadge}>FK</span>
-                            ) : null}
-                            <span className={styles.colTypeTag}>
-                              {compactTypeLabel(col)}
-                            </span>
-                            {isSortedAsc ? (
-                              <span className={styles.sortIndicator}>↑</span>
-                            ) : isSortedDesc ? (
-                              <span className={styles.sortIndicator}>↓</span>
-                            ) : null}
-                          </button>
-
-                          {canEditThisCol || canToggleLock ? (
-                            <div className={styles.colMenuWrap}>
-                              <DropdownMenu
-                                trigger={
-                                  <span
-                                    className={styles.colMenuTrigger}
-                                    title={`Manage column ${col.name}`}
-                                  >
-                                    <Icon name="more-horizontal" size={13} />
-                                  </span>
-                                }
-                              >
-                                {canToggleLock ? (
-                                  <DropdownItem
-                                    onClick={() => void handleToggleColumnLock(col.name)}
-                                  >
-                                    <Icon name={isLocked ? 'unlock' : 'lock'} size={14} />
-                                    <span>
-                                      {isLocked
-                                        ? 'Unlock column in Studio'
-                                        : 'Lock column in Studio'}
-                                    </span>
-                                  </DropdownItem>
-                                ) : null}
-                                {canEditThisCol ? (
-                                  <>
-                                    <DropdownItem
-                                      onClick={() =>
-                                        setColumnModalState({
-                                          mode: 'edit',
-                                          column: col,
-                                        })
-                                      }
-                                    >
-                                      <Icon name="edit-2" size={14} />
-                                      <span>Edit column</span>
-                                    </DropdownItem>
-                                    <DropdownItem
-                                      danger
-                                      onClick={() => handleDeleteColumnRequest(col.name)}
-                                    >
-                                      <Icon name="trash-2" size={14} />
-                                      <span>Delete column</span>
-                                    </DropdownItem>
-                                  </>
-                                ) : null}
-                              </DropdownMenu>
-                            </div>
-                          ) : null}
-                        </div>
-                      </th>
-                    );
-                  })}
-                </tr>
-              </thead>
-
-              {rows.length > 0 ? (
-                <tbody className={styles.tbody}>
-                  {rows.map((row, rowIndex) => {
-                    const rowPkId = singlePkCol
-                      ? formatScalarValue(row[singlePkCol])
-                      : '';
-                    const rowKey = rowPkId || `row-${offset + rowIndex}`;
-                    const isRowSelected = Boolean(rowPkId && selectedIds.has(rowPkId));
-
-                    return (
-                      <tr
-                        key={rowKey}
-                        className={isRowSelected ? styles.trSelected : styles.tr}
-                      >
-                        {canDeleteRow ? (
-                          <td className={styles.checkboxTd}>
-                            {rowPkId ? (
-                              <Checkbox
-                                checked={isRowSelected}
-                                onChange={(checked) =>
-                                  handleToggleRowSelect(rowPkId, checked)
-                                }
-                              />
-                            ) : null}
-                          </td>
-                        ) : null}
-
-                        {visibleColumns.map((col) => {
-                          const cellVal = row[col.name];
-                          const fk = table.foreignKeys.find(
-                            (f) => f.columns.length === 1 && f.columns[0] === col.name,
-                          );
-                          const isColumnLocked = lockedColumnSet.has(col.name);
-                          const cellWritable =
-                            canUpdateRow &&
-                            !isColumnLocked &&
-                            isColumnWritableInForm(table, col, 'edit') &&
-                            (Boolean(rowPkId) || table.name === 'system_settings');
-                          const isEditingThisCell =
-                            cellWritable &&
-                            editingCell !== null &&
-                            editingCell.rowKey === rowKey &&
-                            editingCell.colName === col.name;
-
-                          return (
-                            <td key={col.name} className={styles.td}>
-                              <div className={styles.cellContent}>
-                                <div
-                                  className={
-                                    cellWritable && !isEditingThisCell
-                                      ? `${styles.cellValueArea} ${styles.cellValueEditable}`
-                                      : styles.cellValueArea
-                                  }
-                                  title={
-                                    isColumnLocked
-                                      ? 'Column is locked in Studio'
-                                      : cellWritable && !isEditingThisCell
-                                        ? 'Click to edit'
-                                        : undefined
-                                  }
-                                  onClick={() => {
-                                    if (cellWritable && !isEditingThisCell) {
-                                      setEditingCell({ rowKey, colName: col.name });
-                                    }
-                                  }}
-                                >
-                                  {isEditingThisCell ? (
-                                    <InlineCellEditor
-                                      column={col}
-                                      value={cellVal}
-                                      onSave={(nextVal) =>
-                                        saveCellValue(rowPkId, col.name, nextVal)
-                                      }
-                                      onCancel={() => setEditingCell(null)}
-                                      onError={(message) => setActionError(message)}
-                                    />
-                                  ) : (
-                                    <DataCellValue
-                                      value={cellVal}
-                                      column={col}
-                                      foreignKey={fk}
-                                    />
-                                  )}
-                                </div>
-
-                                {!isEditingThisCell ? (
-                                  <div className={styles.cellMenuSlot}>
-                                    <DataCellMenu
-                                      column={col}
-                                      value={cellVal}
-                                      row={row}
-                                      foreignKey={fk}
-                                      canEditCell={cellWritable}
-                                      canEditRow={
-                                        canUpdateRow &&
-                                        (Boolean(rowPkId) ||
-                                          table.name === 'system_settings')
-                                      }
-                                      canDeleteRow={canDeleteRow && Boolean(rowPkId)}
-                                      onSaveCellValue={(nextVal) =>
-                                        saveCellValue(rowPkId, col.name, nextVal)
-                                      }
-                                      onFilterByCell={handleFilterByCell}
-                                      onNavigateForeignKey={
-                                        fk
-                                          ? (refTable, refCol, fkVal) => {
-                                              onNavigateTable(
-                                                refTable,
-                                                JSON.stringify({
-                                                  [refCol]: { _equals: fkVal },
-                                                }),
-                                              );
-                                            }
-                                          : undefined
-                                      }
-                                      onEditRow={() => onOpenEditRow(row)}
-                                      onDeleteRow={async () => {
-                                        await deleteRecord(table.routePath, rowPkId);
-                                        setSelectedIds((prev) => {
-                                          if (!prev.has(rowPkId)) {
-                                            return prev;
-                                          }
-                                          const next = new Set(prev);
-                                          next.delete(rowPkId);
-                                          return next;
-                                        });
-                                        await queryClient.invalidateQueries({
-                                          queryKey: ['table-rows', table.routePath],
-                                        });
-                                      }}
-                                    />
-                                  </div>
-                                ) : null}
-                              </div>
-                            </td>
-                          );
-                        })}
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              ) : null}
-            </table>
-            {rows.length === 0 ? (
-              <div className={styles.emptyStateWrap}>
-                <div className={styles.emptyState}>
-                  <p className={styles.emptyTitle}>
-                    {filter ? 'No matching rows' : 'No rows yet'}
-                  </p>
-                  <p className={styles.emptyDesc}>
-                    {filter
-                      ? 'No rows matched the active filter criteria.'
-                      : canCreateRow
-                        ? 'Click "+ Row" to insert the first row.'
-                        : 'This table currently has zero rows.'}
-                  </p>
-                  {filter ? (
-                    <Button
-                      kind="info"
-                      outlined
-                      small
-                      onClick={() => onChangeFilter(undefined)}
-                    >
-                      Clear filter
-                    </Button>
-                  ) : null}
-                </div>
+          <DataTable
+            bleed
+            stickyHeader
+            selectable={canDeleteRow}
+            selectedKeys={selectedIds}
+            onSelectChange={setSelectedIds}
+            columns={tableColumns}
+            rows={rows}
+            rowKey={getRowKey}
+            emptyState={
+              <div className={styles.emptyState}>
+                <p className={styles.emptyTitle}>
+                  {filter ? 'No matching rows' : 'No rows yet'}
+                </p>
+                <p className={styles.emptyDesc}>
+                  {filter
+                    ? 'No rows matched the active filter criteria.'
+                    : canCreateRow
+                      ? 'Click "+ Row" to insert the first row.'
+                      : 'This table currently has zero rows.'}
+                </p>
+                {filter ? (
+                  <Button
+                    kind="info"
+                    outlined
+                    small
+                    onClick={() => onChangeFilter(undefined)}
+                  >
+                    Clear filter
+                  </Button>
+                ) : null}
               </div>
-            ) : null}
-          </>
+            }
+          />
         )}
-      </div>
+      </ModuleWorkspace>
 
       {columnModalState ? (
         <DataColumnModal
@@ -907,6 +831,6 @@ export function DataExplorerWidget({
           onConfirm={handleConfirmBulkDelete}
         />
       ) : null}
-    </div>
+    </>
   );
 }

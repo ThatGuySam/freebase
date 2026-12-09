@@ -3,8 +3,13 @@ import {
   InputSelectMultipleDropdown,
   type DropdownOption,
 } from '@ds/components/inputs/InputSelectMultipleDropdown';
+import {
+  ViewModeToggle,
+  type ViewModeOption,
+} from '@ds/components/inputs/ViewModeToggle';
 import { Button } from '@ds/components/primitives/Button';
 import { Card } from '@ds/components/primitives/Card';
+import { Chip } from '@ds/components/primitives/Chip';
 import { ConfirmDialog } from '@ds/components/primitives/ConfirmDialog';
 import { Icon } from '@ds/components/primitives/Icon';
 import { IconButton } from '@ds/components/primitives/IconButton';
@@ -12,6 +17,7 @@ import { Input } from '@ds/components/primitives/Input';
 import { Notice } from '@ds/components/primitives/Notice';
 import { Reveal } from '@ds/components/primitives/Reveal';
 import { Text } from '@ds/components/primitives/Text';
+import { ModuleWorkspace } from '@ds/components/widgets/ModuleWorkspace';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -33,11 +39,14 @@ import { FREEBASE_BASE_URL } from '../../api/client';
 import { queryKeys } from '../../api/query-keys';
 import type { SystemUserRecord } from '../../api/types';
 import { useAuthStore } from '../../state/auth-store';
-import {
-  UserDetailToolbar,
-  type UserDetailSaveStatus,
-} from '../inputs/UserDetailToolbar';
 import styles from './UsersWorkspaceWidget.module.css';
+
+type UserSaveStatus = 'saved' | 'dirty' | 'saving' | 'error';
+
+const EDIT_MODE_OPTIONS: readonly ViewModeOption<'edit' | 'locked'>[] = [
+  { value: 'edit', label: 'Edit mode', icon: 'pencil' },
+  { value: 'locked', label: 'Locked (read-only)', icon: 'lock' },
+];
 
 export interface UsersWorkspaceWidgetProps {
   user: SystemUserRecord | null;
@@ -241,18 +250,27 @@ export function UsersWorkspaceWidget({
 
   if (isLoading) {
     return (
-      <div className={styles.emptyState}>
-        <Text preset="body-sm" color="muted">
-          Loading users…
-        </Text>
-      </div>
+      <ModuleWorkspace
+        icon={<Icon name="users" size={16} />}
+        title="Users"
+        layout="padded"
+      >
+        <div className={styles.emptyState}>
+          <Text preset="body-sm" color="muted">
+            Loading users…
+          </Text>
+        </div>
+      </ModuleWorkspace>
     );
   }
 
   if (loadError && !user) {
     return (
-      <div className={styles.emptyState}>
-        <div className={styles.errorBox}>
+      <ModuleWorkspace
+        icon={<Icon name="users" size={16} />}
+        title="Users"
+        layout="padded"
+        notices={
           <Notice type="danger" title="Failed to load users">
             <div className={styles.noticeRow}>
               <p className={styles.noticeText}>{loadError}</p>
@@ -263,32 +281,52 @@ export function UsersWorkspaceWidget({
               ) : null}
             </div>
           </Notice>
+        }
+      >
+        <div className={styles.emptyState}>
+          <Text preset="body-sm" color="muted">
+            Unable to display user details until the user list loads.
+          </Text>
         </div>
-      </div>
+      </ModuleWorkspace>
     );
   }
 
   if (!user) {
     return (
-      <div className={styles.emptyState}>
-        <Card>
-          <div className={styles.emptyBody}>
-            <span className={styles.emptyIcon} aria-hidden>
-              <Icon name="users" size={20} color="var(--fg-muted)" />
+      <ModuleWorkspace
+        icon={<Icon name="users" size={16} />}
+        title="Users"
+        layout="padded"
+        actions={
+          <Button kind="primary" small onClick={onCreateUserClick}>
+            <span className={styles.btnInline}>
+              <Icon name="user-plus" size={14} />
+              <span>New User</span>
             </span>
-            <Text preset="heading-lg">No user selected</Text>
-            <Text preset="body-sm" color="muted">
-              Choose an account in the sidebar or create a new human user or AI agent.
-            </Text>
-            <Button kind="primary" onClick={onCreateUserClick}>
-              <span className={styles.btnInline}>
-                <Icon name="user-plus" size={14} />
-                <span>New User</span>
+          </Button>
+        }
+      >
+        <div className={styles.emptyState}>
+          <Card>
+            <div className={styles.emptyBody}>
+              <span className={styles.emptyIcon} aria-hidden>
+                <Icon name="users" size={20} color="var(--fg-muted)" />
               </span>
-            </Button>
-          </div>
-        </Card>
-      </div>
+              <Text preset="heading-lg">No user selected</Text>
+              <Text preset="body-sm" color="muted">
+                Choose an account in the sidebar or create a new human user or AI agent.
+              </Text>
+              <Button kind="primary" onClick={onCreateUserClick}>
+                <span className={styles.btnInline}>
+                  <Icon name="user-plus" size={14} />
+                  <span>New User</span>
+                </span>
+              </Button>
+            </div>
+          </Card>
+        </div>
+      </ModuleWorkspace>
     );
   }
 
@@ -316,13 +354,22 @@ export function UsersWorkspaceWidget({
   const isDirty = accountDirty || rolesDirty || policiesDirty;
   const fieldsLocked = !isEditing || isSaving;
 
-  const saveStatus: UserDetailSaveStatus = isSaving
+  const saveStatus: UserSaveStatus = isSaving
     ? 'saving'
     : accountError || accessError
       ? 'error'
       : isDirty
         ? 'dirty'
         : 'saved';
+
+  const statusLabel =
+    saveStatus === 'saving'
+      ? 'Saving…'
+      : saveStatus === 'error'
+        ? 'Save failed'
+        : saveStatus === 'dirty'
+          ? 'Unsaved changes'
+          : 'Saved';
 
   const handleDiscard = () => {
     if (isSaving) {
@@ -585,78 +632,168 @@ export function UsersWorkspaceWidget({
   };
 
   const userDisplayLabel = user.email ?? user.id.slice(0, 8);
+  const hasNotices = Boolean(
+    loadError || accountError || accessQueryErrorMessage || accessError,
+  );
+
+  const headerBadges = (
+    <>
+      <code className={styles.userId} title={user.id}>
+        {user.id.slice(0, 8)}
+      </code>
+      <Chip
+        label={user.kind === 'ai' ? 'AI Agent · MCP' : 'Human'}
+        tone="neutral"
+        small
+        outlined={user.kind === 'human'}
+      />
+      {isAdmin ? <Chip label="Admin" tone="neutral" small active /> : null}
+      <Chip
+        label={isSuspended ? 'Suspended' : 'Active'}
+        tone="neutral"
+        small
+        active={isSuspended}
+        outlined={!isSuspended}
+      />
+      {isCurrentSessionUser ? (
+        <Chip label="Current session" tone="neutral" small outlined />
+      ) : null}
+    </>
+  );
+
+  const headerActions = (
+    <>
+      <span
+        className={styles.saveIndicator}
+        data-status={saveStatus}
+        aria-live="polite"
+      >
+        {statusLabel}
+      </span>
+
+      <div className={isSaving ? styles.toggleDisabled : undefined}>
+        <ViewModeToggle
+          options={EDIT_MODE_OPTIONS}
+          value={isEditing ? 'edit' : 'locked'}
+          ariaLabel="Edit mode"
+          onChange={(mode) => {
+            if (!isSaving) {
+              setIsEditing(mode === 'edit');
+            }
+          }}
+        />
+      </div>
+
+      <span className={styles.actionDivider} aria-hidden />
+
+      {isDirty ? (
+        <Button
+          type="button"
+          kind="info"
+          outlined
+          small
+          disabled={isSaving}
+          onClick={handleDiscard}
+        >
+          <span className={styles.btnInline}>
+            <Icon name="undo-2" size={13} />
+            <span>Discard</span>
+          </span>
+        </Button>
+      ) : null}
+
+      <span
+        title={
+          isCurrentSessionUser
+            ? 'Cannot delete your own active admin session'
+            : 'Delete user'
+        }
+      >
+        <IconButton
+          icon="trash-2"
+          size="sm"
+          variant="ghost"
+          disabled={isCurrentSessionUser || isSaving}
+          label={
+            isCurrentSessionUser
+              ? 'Cannot delete your own active admin session'
+              : 'Delete user'
+          }
+          onClick={() => setDeleteDialogOpen(true)}
+        />
+      </span>
+
+      <Button
+        type="button"
+        kind="primary"
+        small
+        disabled={!isDirty || isSaving || passwordTooShort}
+        onClick={() => void handleSave()}
+      >
+        <span className={styles.btnInline}>
+          <Icon name="check" size={14} />
+          <span>{isSaving ? 'Saving…' : 'Save'}</span>
+        </span>
+      </Button>
+    </>
+  );
+
+  const workspaceNotices = hasNotices ? (
+    <>
+      <Reveal open={Boolean(loadError)} duration={500}>
+        <Notice type="danger" title="Failed to refresh users">
+          <div className={styles.noticeRow}>
+            <p className={styles.noticeText}>{retainedLoadError}</p>
+            {onRetryLoad ? (
+              <Button type="button" kind="primary" small onClick={onRetryLoad}>
+                Retry
+              </Button>
+            ) : null}
+          </div>
+        </Notice>
+      </Reveal>
+
+      <Reveal open={Boolean(accountError)} duration={500}>
+        <Notice type="danger" title="Update failed">
+          <p className={styles.noticeText}>{retainedAccountError}</p>
+        </Notice>
+      </Reveal>
+
+      <Reveal open={Boolean(accessQueryErrorMessage)} duration={500}>
+        <Notice type="danger" title="Failed to load roles and policies">
+          <div className={styles.noticeRow}>
+            <p className={styles.noticeText}>{retainedAccessQueryError}</p>
+            <Button
+              type="button"
+              kind="primary"
+              small
+              onClick={handleRetryAccessQueries}
+            >
+              Retry
+            </Button>
+          </div>
+        </Notice>
+      </Reveal>
+
+      <Reveal open={Boolean(accessError)} duration={500}>
+        <Notice type="danger" title="Access update error">
+          <p className={styles.noticeText}>{retainedAccessError}</p>
+        </Notice>
+      </Reveal>
+    </>
+  ) : undefined;
 
   return (
-    <div className={styles.root}>
-      <UserDetailToolbar
+    <>
+      <ModuleWorkspace
+        icon={<Icon name={user.kind === 'ai' ? 'sparkles' : 'user'} size={16} />}
         title={user.email ?? 'Unnamed account'}
-        userId={user.id}
-        kind={user.kind}
-        isAdmin={isAdmin}
-        isSuspended={isSuspended}
-        isCurrentSession={isCurrentSessionUser}
-        isEditing={isEditing}
-        onToggleEditing={() => setIsEditing((prev) => !prev)}
-        isDirty={isDirty}
-        isSaving={isSaving}
-        hasValidationError={passwordTooShort}
-        saveStatus={saveStatus}
-        onDiscard={handleDiscard}
-        onDelete={() => setDeleteDialogOpen(true)}
-        onSave={() => void handleSave()}
-      />
-
-      <div className={styles.scrollBody}>
+        badges={headerBadges}
+        actions={headerActions}
+        notices={workspaceNotices}
+        layout="padded"
+      >
         <div className={styles.workspace}>
-          <Reveal open={Boolean(loadError)} duration={500}>
-            <div className={styles.revealBottomPad}>
-              <Notice type="danger" title="Failed to refresh users">
-                <div className={styles.noticeRow}>
-                  <p className={styles.noticeText}>{retainedLoadError}</p>
-                  {onRetryLoad ? (
-                    <Button type="button" kind="primary" small onClick={onRetryLoad}>
-                      Retry
-                    </Button>
-                  ) : null}
-                </div>
-              </Notice>
-            </div>
-          </Reveal>
-
-          <Reveal open={Boolean(accountError)} duration={500}>
-            <div className={styles.revealBottomPad}>
-              <Notice type="danger" title="Update failed">
-                <p className={styles.noticeText}>{retainedAccountError}</p>
-              </Notice>
-            </div>
-          </Reveal>
-
-          <Reveal open={Boolean(accessQueryErrorMessage)} duration={500}>
-            <div className={styles.revealBottomPad}>
-              <Notice type="danger" title="Failed to load roles and policies">
-                <div className={styles.noticeRow}>
-                  <p className={styles.noticeText}>{retainedAccessQueryError}</p>
-                  <Button
-                    type="button"
-                    kind="primary"
-                    small
-                    onClick={handleRetryAccessQueries}
-                  >
-                    Retry
-                  </Button>
-                </div>
-              </Notice>
-            </div>
-          </Reveal>
-
-          <Reveal open={Boolean(accessError)} duration={500}>
-            <div className={styles.revealBottomPad}>
-              <Notice type="danger" title="Access update error">
-                <p className={styles.noticeText}>{retainedAccessError}</p>
-              </Notice>
-            </div>
-          </Reveal>
-
           <div className={styles.formGrid}>
             {/* Email — half width */}
             <div className={styles.fieldHalf}>
@@ -940,7 +1077,7 @@ export function UsersWorkspaceWidget({
             ) : null}
           </div>
         </div>
-      </div>
+      </ModuleWorkspace>
 
       <ConfirmDialog
         open={deleteDialogOpen}
@@ -951,6 +1088,6 @@ export function UsersWorkspaceWidget({
         confirmLabel="Delete user"
         onConfirm={handleConfirmDelete}
       />
-    </div>
+    </>
   );
 }
