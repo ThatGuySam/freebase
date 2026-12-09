@@ -26,13 +26,14 @@ import type { DatabaseClient, DynamicDatabase } from '../db/database-types.js';
 import { AppError, mapDatabaseError } from '../errors/app-error.js';
 import type { ServerPlugin, WriteLifecycleEvent } from '../plugins/server-plugin.js';
 import type { ExtendedCompileFilterContext } from '../query-engine/filter-compiler.js';
-import type {
-  ColumnSchema,
-  ManyToManyRelation,
-  ManyToOneRelation,
-  OneToManyRelation,
-  SchemaRegistry,
-  TableSchema,
+import {
+  validateTableUiConfigInput,
+  type ColumnSchema,
+  type ManyToManyRelation,
+  type ManyToOneRelation,
+  type OneToManyRelation,
+  type SchemaRegistry,
+  type TableSchema,
 } from '../schema/schema-types.js';
 import type { StorageAdapter } from '../storage/storage-types.js';
 import { hashPassword } from '../system-access/password-hash.js';
@@ -2587,6 +2588,22 @@ async function validateAndPrepareWriteData(
           'Column "websockets_enabled" on table "system_tables" must be a boolean',
           { table: 'system_tables', field: 'websockets_enabled' },
         );
+      }
+      if (key === 'ui_config') {
+        const uiCheck = validateTableUiConfigInput(rawValue);
+        if (!uiCheck.ok) {
+          throw new AppError('VALIDATION_ERROR', uiCheck.message, {
+            table: 'system_tables',
+            field: 'ui_config',
+          });
+        }
+        setSafeProperty(
+          preparedData,
+          key,
+          prepareColumnValue(column, uiCheck.value, tableSchema.name),
+        );
+        permissionKeys.push(key);
+        continue;
       }
     }
 

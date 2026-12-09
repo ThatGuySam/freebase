@@ -5,6 +5,11 @@ import {
 } from '@freebase-fun/filters';
 import { INTERNAL_SYSTEM_TABLES } from '../access/access-gate.js';
 import { AppError } from '../errors/app-error.js';
+import {
+  normalizeTableUiConfig,
+  validateTableUiConfigInput,
+  type TableUiConfig,
+} from '../schema/schema-types.js';
 import { IDENTIFIER_PATTERN } from '../schema-manager/ddl-helpers.js';
 import {
   isBuiltInSystemColumn,
@@ -248,6 +253,7 @@ export interface ReleaseSnapshotV1 {
   policies: SnapshotPolicy[];
   roles: SnapshotRole[];
   realtime: SnapshotRealtimeConfig;
+  tableUiConfigs?: Record<string, TableUiConfig>;
   triggers: SnapshotTrigger[];
 }
 
@@ -270,6 +276,7 @@ export type ReleaseChangeKind =
   | 'policy'
   | 'role'
   | 'realtime'
+  | 'table_ui_config'
   | 'trigger';
 
 export type ReleaseChangeAction = 'create' | 'update' | 'delete';
@@ -344,6 +351,7 @@ export function validateReleaseSnapshot(input: unknown): ReleaseSnapshotV1 {
   const policyNames = new Set(policies.map((p) => p.name));
   const roles = validateRoles(input.roles, policyNames);
   const realtime = validateRealtime(input.realtime);
+  const tableUiConfigs = validateTableUiConfigs(input.tableUiConfigs);
   const triggers = validateTriggers(input.triggers, tables);
 
   return {
@@ -356,6 +364,7 @@ export function validateReleaseSnapshot(input: unknown): ReleaseSnapshotV1 {
     policies,
     roles,
     realtime,
+    ...(tableUiConfigs !== undefined ? { tableUiConfigs } : {}),
     triggers,
   };
 }
@@ -443,6 +452,23 @@ export function canonicalizeSnapshot(snapshot: ReleaseSnapshotV1): ReleaseSnapsh
     realtimeTables[tableName] = Boolean(snapshot.realtime.tables[tableName]);
   }
 
+  let tableUiConfigs: Record<string, TableUiConfig> | undefined;
+  if (snapshot.tableUiConfigs) {
+    const normalizedMap: Record<string, TableUiConfig> = {};
+    for (const tableName of Object.keys(snapshot.tableUiConfigs).sort(compareLex)) {
+      const normalized = normalizeTableUiConfig(snapshot.tableUiConfigs[tableName]);
+      if (normalized.readonlyColumns) {
+        normalized.readonlyColumns = [...normalized.readonlyColumns].sort(compareLex);
+      }
+      if (Object.keys(normalized).length > 0) {
+        normalizedMap[tableName] = sortJsonDeep(normalized);
+      }
+    }
+    if (Object.keys(normalizedMap).length > 0) {
+      tableUiConfigs = normalizedMap;
+    }
+  }
+
   const triggers = [...snapshot.triggers]
     .map(canonicalizeTrigger)
     .sort((a, b) => compareLex(a.slug, b.slug));
@@ -459,6 +485,7 @@ export function canonicalizeSnapshot(snapshot: ReleaseSnapshotV1): ReleaseSnapsh
       enabled: snapshot.realtime.enabled,
       tables: realtimeTables,
     },
+    ...(tableUiConfigs !== undefined ? { tableUiConfigs } : {}),
     triggers,
   };
 }
@@ -1168,6 +1195,29 @@ function validateRealtime(raw: unknown): SnapshotRealtimeConfig {
     enabled: raw.enabled,
     tables,
   };
+}
+
+function validateTableUiConfigs(raw: unknown): Record<string, TableUiConfig> | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  if (!isPlainObject(raw)) {
+    throw invalidSnapshot(
+      'tableUiConfigs must be an object mapping table names to UI config objects',
+    );
+  }
+  const result: Record<string, TableUiConfig> = {};
+  for (const [tableName, configVal] of Object.entries(raw)) {
+    assertValidPgIdentifier(tableName, `tableUiConfigs.${tableName}`);
+    const check = validateTableUiConfigInput(configVal);
+    if (!check.ok) {
+      throw invalidSnapshot(`tableUiConfigs.${tableName}: ${check.message}`);
+    }
+    if (Object.keys(check.value).length > 0) {
+      result[tableName] = check.value;
+    }
+  }
+  return Object.keys(result).length > 0 ? result : undefined;
 }
 
 function validateTriggers(

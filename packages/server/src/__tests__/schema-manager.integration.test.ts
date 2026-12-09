@@ -2739,4 +2739,120 @@ describe('Schema Builder API (/system/schema/*) Real-Postgres Integration', () =
       );
     });
   });
+
+  describe('10. Table UI Config (system_tables.ui_config) Validation, Schema Sync & Releases', () => {
+    it('validates ui_config on PATCH /system/tables/:id, exposes uiConfig & systemTableId on /system/schema, syncs column rename/delete, and exports in release snapshot', async () => {
+      const createTableRes = await request(server.app)
+        .post('/system/schema/tables')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          name: 'studio_lock_items',
+          primaryKey: 'uuid',
+          timestamps: false,
+          columns: [
+            { name: 'title', type: 'text', nullable: false },
+            { name: 'internal_code', type: 'text', nullable: true },
+            { name: 'legacy_tag', type: 'text', nullable: true },
+          ],
+        });
+      expect(createTableRes.status).toBe(201);
+
+      const inspectBefore = await request(server.app)
+        .get('/system/schema/tables/studio_lock_items')
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(inspectBefore.status).toBe(200);
+      const tableMetaBefore =
+        readBody<ApiItemResponse<ManagedTableMetadata>>(inspectBefore).data;
+      expect(tableMetaBefore.systemTableId).toBeTruthy();
+      expect(tableMetaBefore.uiConfig).toEqual({});
+
+      const systemTableId = tableMetaBefore.systemTableId;
+      if (!systemTableId) {
+        throw new Error('Expected systemTableId on studio_lock_items');
+      }
+
+      // Invalid ui_config shapes return 422 VALIDATION_ERROR
+      const badArrayRes = await request(server.app)
+        .patch(`/system/tables/${systemTableId}`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ ui_config: ['not-an-object'] });
+      expect(badArrayRes.status).toBe(422);
+      expect(readBody<ApiErrorResponse>(badArrayRes).error.code).toBe('VALIDATION_ERROR');
+
+      const badColsRes = await request(server.app)
+        .patch(`/system/tables/${systemTableId}`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ ui_config: { readonlyColumns: ['valid', ''] } });
+      expect(badColsRes.status).toBe(422);
+      expect(readBody<ApiErrorResponse>(badColsRes).error.code).toBe('VALIDATION_ERROR');
+
+      // Valid ui_config persists and deduplicates readonlyColumns
+      const setLocksRes = await request(server.app)
+        .patch(`/system/tables/${systemTableId}`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          ui_config: {
+            readonlyColumns: ['internal_code', 'legacy_tag', 'internal_code'],
+          },
+        });
+      expect(setLocksRes.status).toBe(200);
+      expect(
+        readBody<ApiItemResponse<{ ui_config: { readonlyColumns?: string[] } }>>(
+          setLocksRes,
+        ).data.ui_config,
+      ).toEqual({ readonlyColumns: ['internal_code', 'legacy_tag'] });
+
+      // GET /system/schema/tables/:table reflects live uiConfig
+      const inspectAfterSet = await request(server.app)
+        .get('/system/schema/tables/studio_lock_items')
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(inspectAfterSet.status).toBe(200);
+      expect(
+        readBody<ApiItemResponse<ManagedTableMetadata>>(inspectAfterSet).data.uiConfig,
+      ).toEqual({ readonlyColumns: ['internal_code', 'legacy_tag'] });
+
+      // Renaming a locked column updates readonlyColumns automatically
+      const renameColRes = await request(server.app)
+        .patch('/system/schema/tables/studio_lock_items/columns/internal_code')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ newName: 'sku_code' });
+      expect(renameColRes.status).toBe(200);
+
+      const inspectAfterRename = await request(server.app)
+        .get('/system/schema/tables/studio_lock_items')
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(
+        readBody<ApiItemResponse<ManagedTableMetadata>>(inspectAfterRename).data.uiConfig,
+      ).toEqual({ readonlyColumns: ['sku_code', 'legacy_tag'] });
+
+      // Deleting a locked column removes it from readonlyColumns automatically
+      const deleteColRes = await request(server.app)
+        .delete(
+          '/system/schema/tables/studio_lock_items/columns/legacy_tag?confirmDelete=true',
+        )
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(deleteColRes.status).toBe(200);
+
+      const inspectAfterDelete = await request(server.app)
+        .get('/system/schema/tables/studio_lock_items')
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(
+        readBody<ApiItemResponse<ManagedTableMetadata>>(inspectAfterDelete).data.uiConfig,
+      ).toEqual({ readonlyColumns: ['sku_code'] });
+
+      // Release snapshot exports tableUiConfigs cleanly
+      const exportRes = await request(server.app)
+        .get('/system/releases/snapshot')
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(exportRes.status).toBe(200);
+      const exportedSnapshot = readBody<
+        ApiItemResponse<{
+          tableUiConfigs?: Record<string, { readonlyColumns?: string[] }>;
+        }>
+      >(exportRes).data;
+      expect(exportedSnapshot.tableUiConfigs?.studio_lock_items).toEqual({
+        readonlyColumns: ['sku_code'],
+      });
+    });
+  });
 });

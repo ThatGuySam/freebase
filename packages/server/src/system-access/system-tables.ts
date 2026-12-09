@@ -546,8 +546,15 @@ export async function bootstrapSystemTables(
       CREATE TABLE IF NOT EXISTS ${sql.id(schema, 'system_tables')} (
         id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
         name text NOT NULL UNIQUE,
-        websockets_enabled boolean NOT NULL DEFAULT false
+        websockets_enabled boolean NOT NULL DEFAULT false,
+        ui_config jsonb NOT NULL DEFAULT '{}'::jsonb
       )
+    `.execute(trx);
+
+    // Idempotent column upgrade for databases bootstrapped before Studio ui_config.
+    await sql`
+      ALTER TABLE ${sql.id(schema, 'system_tables')}
+        ADD COLUMN IF NOT EXISTS ui_config jsonb NOT NULL DEFAULT '{}'::jsonb
     `.execute(trx);
 
     await sql`

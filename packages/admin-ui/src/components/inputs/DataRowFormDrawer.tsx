@@ -90,6 +90,9 @@ export function isColumnWritableInForm(
   if (mode === 'edit' && col.isPrimaryKey) {
     return false;
   }
+  if (mode === 'edit' && table.uiConfig?.readonlyColumns?.includes(col.name) === true) {
+    return false;
+  }
   if (
     mode === 'edit' &&
     IMMUTABLE_TABLE_COLUMNS.get(table.name)?.has(col.name) === true

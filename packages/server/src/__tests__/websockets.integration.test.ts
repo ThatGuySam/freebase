@@ -561,6 +561,7 @@ describe('WebSockets Milestone — system_settings, system_tables & ws://<host>/
         id: bootRow.id,
         name: 'boot_items',
         websockets_enabled: true,
+        ui_config: {},
       },
     ]);
 
@@ -574,6 +575,7 @@ describe('WebSockets Milestone — system_settings, system_tables & ws://<host>/
       id: bootRow.id,
       name: 'boot_items',
       websockets_enabled: false,
+      ui_config: {},
     });
   });
 
@@ -651,6 +653,7 @@ describe('WebSockets Milestone — system_settings, system_tables & ws://<host>/
         id: originalSystemTableRow.id,
         name: 'published_notes',
         websockets_enabled: true,
+        ui_config: {},
       },
     ]);
 

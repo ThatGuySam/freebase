@@ -937,24 +937,36 @@ async function applyConfigSyncStep(
     `.execute(trx);
   }
 
-  // 5f. system_tables (per-table websockets_enabled)
+  // 5f. system_tables (per-table websockets_enabled + ui_config)
   if (presentSystemTables.has('system_tables')) {
-    for (const [tableName, enabled] of Object.entries(desired.realtime.tables)) {
+    const allManagedTables = Array.from(
+      new Set([
+        ...Object.keys(desired.realtime.tables),
+        ...Object.keys(desired.tableUiConfigs ?? {}),
+      ]),
+    );
+    for (const tableName of allManagedTables) {
+      const enabled = desired.realtime.tables[tableName] ?? false;
+      const uiConfigJson = JSON.stringify(desired.tableUiConfigs?.[tableName] ?? {});
       await sql`
-        INSERT INTO ${sql.id(schemaName, 'system_tables')} (name, websockets_enabled)
-        VALUES (${tableName}, ${enabled})
+        INSERT INTO ${sql.id(schemaName, 'system_tables')} (name, websockets_enabled, ui_config)
+        VALUES (${tableName}, ${enabled}, ${uiConfigJson}::jsonb)
         ON CONFLICT (name) DO UPDATE SET
-          websockets_enabled = EXCLUDED.websockets_enabled
+          websockets_enabled = EXCLUDED.websockets_enabled,
+          ui_config = EXCLUDED.ui_config
       `.execute(trx);
     }
 
-    for (const currentTableName of Object.keys(current.realtime.tables)) {
-      if (
-        !Object.prototype.hasOwnProperty.call(desired.realtime.tables, currentTableName)
-      ) {
+    const desiredTableSet = new Set(allManagedTables);
+    const currentKnownTables = new Set([
+      ...Object.keys(current.realtime.tables),
+      ...Object.keys(current.tableUiConfigs ?? {}),
+    ]);
+    for (const currentTableName of currentKnownTables) {
+      if (!desiredTableSet.has(currentTableName)) {
         await sql`
           UPDATE ${sql.id(schemaName, 'system_tables')}
-          SET websockets_enabled = false
+          SET websockets_enabled = false, ui_config = '{}'::jsonb
           WHERE name = ${currentTableName}
         `.execute(trx);
       }

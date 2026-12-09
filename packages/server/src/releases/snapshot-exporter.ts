@@ -1,5 +1,6 @@
 import { sql } from 'kysely';
 import type { KyselyExecutor } from '../db/database-types.js';
+import { normalizeTableUiConfig, type TableUiConfig } from '../schema/schema-types.js';
 import { mapPgConfDelType } from '../schema-manager/ddl-helpers.js';
 import {
   isBuiltInSystemColumn,
@@ -110,6 +111,7 @@ interface RawSystemSettingsRow {
 interface RawSystemTableRow {
   name: string;
   websockets_enabled: boolean;
+  ui_config: unknown;
 }
 
 interface RawSystemTriggerRow {
@@ -536,14 +538,26 @@ export async function exportReleaseSnapshot(
   }
 
   const realtimeTables: Record<string, boolean> = {};
+  const tableUiConfigs: Record<string, TableUiConfig> = {};
   if (presentTables.has('system_tables')) {
+    const sysTableColNames = new Set(
+      (columnsByTable.get('system_tables') ?? []).map((c) => c.column_name),
+    );
+    const hasUiConfig = sysTableColNames.has('ui_config');
     const rtTablesRes = await sql<RawSystemTableRow>`
-      SELECT name, websockets_enabled
+      SELECT
+        name,
+        websockets_enabled,
+        ${hasUiConfig ? sql`ui_config` : sql`'{}'::jsonb AS ui_config`}
       FROM ${sql.id(schemaName, 'system_tables')}
       ORDER BY name ASC
     `.execute(db);
     for (const row of rtTablesRes.rows) {
       realtimeTables[row.name] = row.websockets_enabled;
+      const normalizedUi = normalizeTableUiConfig(row.ui_config);
+      if (Object.keys(normalizedUi).length > 0) {
+        tableUiConfigs[row.name] = normalizedUi;
+      }
     }
   }
 
@@ -670,6 +684,7 @@ export async function exportReleaseSnapshot(
       enabled: realtimeEnabled,
       tables: realtimeTables,
     },
+    ...(Object.keys(tableUiConfigs).length > 0 ? { tableUiConfigs } : {}),
     triggers,
   });
 

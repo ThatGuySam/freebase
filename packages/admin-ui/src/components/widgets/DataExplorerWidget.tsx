@@ -18,17 +18,19 @@ import {
   updateRecord,
 } from '../../api/records';
 import { deleteField } from '../../api/schema';
-import { fetchSettings, updateSettings } from '../../api/settings';
+import { fetchSettings, updateSettings, updateTableUiConfig } from '../../api/settings';
 import type {
   ListResponse,
   ManagedColumnMetadata,
   ManagedTableMetadata,
+  TableUiConfig,
 } from '../../api/types';
 import { DataCellValue, formatScalarValue } from '../displays/DataCellValue';
 import { DataCellMenu } from '../inputs/DataCellMenu';
 import { DataColumnModal } from '../inputs/DataColumnModal';
 import { DataFilterBar } from '../inputs/DataFilterBar';
 import { isColumnWritableInForm, isHiddenColumn } from '../inputs/DataRowFormDrawer';
+import { InlineCellEditor } from '../inputs/InlineCellEditor';
 import styles from './DataExplorerWidget.module.css';
 
 export interface DataExplorerWidgetProps {
@@ -191,6 +193,61 @@ export function DataExplorerWidget({
   const [lastActionError, setLastActionError] = useState('');
   const [lastFilterParseError, setLastFilterParseError] = useState('');
   const [lastRowsError, setLastRowsError] = useState('');
+  const [editingCell, setEditingCell] = useState<{
+    rowKey: string;
+    colName: string;
+  } | null>(null);
+
+  const lockedColumnSet = useMemo(
+    () => new Set(table.uiConfig?.readonlyColumns ?? []),
+    [table.uiConfig?.readonlyColumns],
+  );
+
+  useEffect(() => {
+    setEditingCell(null);
+  }, [table.name]);
+
+  const handleToggleColumnLock = async (colName: string) => {
+    if (!table.systemTableId) {
+      return;
+    }
+    setActionError(null);
+    const currentLocked = table.uiConfig?.readonlyColumns ?? [];
+    const nextLocked = lockedColumnSet.has(colName)
+      ? currentLocked.filter((c) => c !== colName)
+      : [...currentLocked, colName];
+    const nextUiConfig: TableUiConfig = { ...(table.uiConfig ?? {}) };
+    if (nextLocked.length > 0) {
+      nextUiConfig.readonlyColumns = nextLocked;
+    } else {
+      delete nextUiConfig.readonlyColumns;
+    }
+    try {
+      await updateTableUiConfig(table.systemTableId, nextUiConfig);
+      if (editingCell?.colName === colName && nextLocked.includes(colName)) {
+        setEditingCell(null);
+      }
+      await queryClient.invalidateQueries({ queryKey: queryKeys.schema });
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : 'Failed to update column lock.',
+      );
+    }
+  };
+
+  const saveCellValue = async (rowPkId: string, colName: string, nextVal: unknown) => {
+    setActionError(null);
+    if (table.name === 'system_settings') {
+      await updateSettings({ [colName]: nextVal });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['table-rows', table.routePath] }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.settings }),
+      ]);
+      return;
+    }
+    await updateRecord(table.routePath, rowPkId, { [colName]: nextVal });
+    await queryClient.invalidateQueries({ queryKey: ['table-rows', table.routePath] });
+  };
 
   useEffect(() => {
     if (actionError) {
@@ -540,6 +597,10 @@ export function DataExplorerWidget({
                     const isSortedDesc = sort === `-${col.name}`;
                     const canEditThisCol =
                       canManageColumns && !col.isPrimaryKey && !col.isSystem;
+                    const isLocked = lockedColumnSet.has(col.name);
+                    const canToggleLock = Boolean(
+                      table.systemTableId && !col.isPrimaryKey && canUpdateRow,
+                    );
 
                     return (
                       <th key={col.name} className={styles.th}>
@@ -551,6 +612,15 @@ export function DataExplorerWidget({
                             title={`Sort by ${col.name}`}
                           >
                             <span className={styles.colName}>{col.name}</span>
+                            {isLocked ? (
+                              <span
+                                className={styles.colLockIcon}
+                                title="Locked in Studio"
+                                aria-label="Locked in Studio"
+                              >
+                                <Icon name="lock" size={11} />
+                              </span>
+                            ) : null}
                             {col.isPrimaryKey ? (
                               <span className={styles.colRoleBadge}>PK</span>
                             ) : fk ? (
@@ -566,7 +636,7 @@ export function DataExplorerWidget({
                             ) : null}
                           </button>
 
-                          {canEditThisCol ? (
+                          {canEditThisCol || canToggleLock ? (
                             <div className={styles.colMenuWrap}>
                               <DropdownMenu
                                 trigger={
@@ -578,24 +648,40 @@ export function DataExplorerWidget({
                                   </span>
                                 }
                               >
-                                <DropdownItem
-                                  onClick={() =>
-                                    setColumnModalState({
-                                      mode: 'edit',
-                                      column: col,
-                                    })
-                                  }
-                                >
-                                  <Icon name="edit-2" size={14} />
-                                  <span>Edit column</span>
-                                </DropdownItem>
-                                <DropdownItem
-                                  danger
-                                  onClick={() => handleDeleteColumnRequest(col.name)}
-                                >
-                                  <Icon name="trash-2" size={14} />
-                                  <span>Delete column</span>
-                                </DropdownItem>
+                                {canToggleLock ? (
+                                  <DropdownItem
+                                    onClick={() => void handleToggleColumnLock(col.name)}
+                                  >
+                                    <Icon name={isLocked ? 'unlock' : 'lock'} size={14} />
+                                    <span>
+                                      {isLocked
+                                        ? 'Unlock column in Studio'
+                                        : 'Lock column in Studio'}
+                                    </span>
+                                  </DropdownItem>
+                                ) : null}
+                                {canEditThisCol ? (
+                                  <>
+                                    <DropdownItem
+                                      onClick={() =>
+                                        setColumnModalState({
+                                          mode: 'edit',
+                                          column: col,
+                                        })
+                                      }
+                                    >
+                                      <Icon name="edit-2" size={14} />
+                                      <span>Edit column</span>
+                                    </DropdownItem>
+                                    <DropdownItem
+                                      danger
+                                      onClick={() => handleDeleteColumnRequest(col.name)}
+                                    >
+                                      <Icon name="trash-2" size={14} />
+                                      <span>Delete column</span>
+                                    </DropdownItem>
+                                  </>
+                                ) : null}
                               </DropdownMenu>
                             </div>
                           ) : null}
@@ -638,87 +724,107 @@ export function DataExplorerWidget({
                           const fk = table.foreignKeys.find(
                             (f) => f.columns.length === 1 && f.columns[0] === col.name,
                           );
+                          const isColumnLocked = lockedColumnSet.has(col.name);
                           const cellWritable =
                             canUpdateRow &&
+                            !isColumnLocked &&
                             isColumnWritableInForm(table, col, 'edit') &&
                             (Boolean(rowPkId) || table.name === 'system_settings');
+                          const isEditingThisCell =
+                            cellWritable &&
+                            editingCell !== null &&
+                            editingCell.rowKey === rowKey &&
+                            editingCell.colName === col.name;
 
                           return (
                             <td key={col.name} className={styles.td}>
                               <div className={styles.cellContent}>
-                                <div className={styles.cellValueArea}>
-                                  <DataCellValue
-                                    value={cellVal}
-                                    column={col}
-                                    foreignKey={fk}
-                                  />
+                                <div
+                                  className={
+                                    cellWritable && !isEditingThisCell
+                                      ? `${styles.cellValueArea} ${styles.cellValueEditable}`
+                                      : styles.cellValueArea
+                                  }
+                                  title={
+                                    isColumnLocked
+                                      ? 'Column is locked in Studio'
+                                      : cellWritable && !isEditingThisCell
+                                        ? 'Click to edit'
+                                        : undefined
+                                  }
+                                  onClick={() => {
+                                    if (cellWritable && !isEditingThisCell) {
+                                      setEditingCell({ rowKey, colName: col.name });
+                                    }
+                                  }}
+                                >
+                                  {isEditingThisCell ? (
+                                    <InlineCellEditor
+                                      column={col}
+                                      value={cellVal}
+                                      onSave={(nextVal) =>
+                                        saveCellValue(rowPkId, col.name, nextVal)
+                                      }
+                                      onCancel={() => setEditingCell(null)}
+                                      onError={(message) => setActionError(message)}
+                                    />
+                                  ) : (
+                                    <DataCellValue
+                                      value={cellVal}
+                                      column={col}
+                                      foreignKey={fk}
+                                    />
+                                  )}
                                 </div>
 
-                                <div className={styles.cellMenuSlot}>
-                                  <DataCellMenu
-                                    column={col}
-                                    value={cellVal}
-                                    row={row}
-                                    foreignKey={fk}
-                                    canEditCell={cellWritable}
-                                    canEditRow={
-                                      canUpdateRow &&
-                                      (Boolean(rowPkId) ||
-                                        table.name === 'system_settings')
-                                    }
-                                    canDeleteRow={canDeleteRow && Boolean(rowPkId)}
-                                    onSaveCellValue={async (nextVal) => {
-                                      if (table.name === 'system_settings') {
-                                        await updateSettings({
-                                          [col.name]: nextVal,
-                                        });
-                                        await Promise.all([
-                                          queryClient.invalidateQueries({
-                                            queryKey: ['table-rows', table.routePath],
-                                          }),
-                                          queryClient.invalidateQueries({
-                                            queryKey: queryKeys.settings,
-                                          }),
-                                        ]);
-                                        return;
+                                {!isEditingThisCell ? (
+                                  <div className={styles.cellMenuSlot}>
+                                    <DataCellMenu
+                                      column={col}
+                                      value={cellVal}
+                                      row={row}
+                                      foreignKey={fk}
+                                      canEditCell={cellWritable}
+                                      canEditRow={
+                                        canUpdateRow &&
+                                        (Boolean(rowPkId) ||
+                                          table.name === 'system_settings')
                                       }
-                                      await updateRecord(table.routePath, rowPkId, {
-                                        [col.name]: nextVal,
-                                      });
-                                      await queryClient.invalidateQueries({
-                                        queryKey: ['table-rows', table.routePath],
-                                      });
-                                    }}
-                                    onFilterByCell={handleFilterByCell}
-                                    onNavigateForeignKey={
-                                      fk
-                                        ? (refTable, refCol, fkVal) => {
-                                            onNavigateTable(
-                                              refTable,
-                                              JSON.stringify({
-                                                [refCol]: { _equals: fkVal },
-                                              }),
-                                            );
+                                      canDeleteRow={canDeleteRow && Boolean(rowPkId)}
+                                      onSaveCellValue={(nextVal) =>
+                                        saveCellValue(rowPkId, col.name, nextVal)
+                                      }
+                                      onFilterByCell={handleFilterByCell}
+                                      onNavigateForeignKey={
+                                        fk
+                                          ? (refTable, refCol, fkVal) => {
+                                              onNavigateTable(
+                                                refTable,
+                                                JSON.stringify({
+                                                  [refCol]: { _equals: fkVal },
+                                                }),
+                                              );
+                                            }
+                                          : undefined
+                                      }
+                                      onEditRow={() => onOpenEditRow(row)}
+                                      onDeleteRow={async () => {
+                                        await deleteRecord(table.routePath, rowPkId);
+                                        setSelectedIds((prev) => {
+                                          if (!prev.has(rowPkId)) {
+                                            return prev;
                                           }
-                                        : undefined
-                                    }
-                                    onEditRow={() => onOpenEditRow(row)}
-                                    onDeleteRow={async () => {
-                                      await deleteRecord(table.routePath, rowPkId);
-                                      setSelectedIds((prev) => {
-                                        if (!prev.has(rowPkId)) {
-                                          return prev;
-                                        }
-                                        const next = new Set(prev);
-                                        next.delete(rowPkId);
-                                        return next;
-                                      });
-                                      await queryClient.invalidateQueries({
-                                        queryKey: ['table-rows', table.routePath],
-                                      });
-                                    }}
-                                  />
-                                </div>
+                                          const next = new Set(prev);
+                                          next.delete(rowPkId);
+                                          return next;
+                                        });
+                                        await queryClient.invalidateQueries({
+                                          queryKey: ['table-rows', table.routePath],
+                                        });
+                                      }}
+                                    />
+                                  </div>
+                                ) : null}
                               </div>
                             </td>
                           );

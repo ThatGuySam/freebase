@@ -290,6 +290,18 @@
   overflow: hidden;
 }
 
+.cellValueEditable {
+  cursor: text;
+  border-radius: var(--radius-sm);
+}
+
+.colLockIcon {
+  display: inline-flex;
+  align-items: center;
+  color: var(--fg-subdued);
+  flex-shrink: 0;
+}
+
 .cellMenuSlot {
   flex-shrink: 0;
   opacity: 0;

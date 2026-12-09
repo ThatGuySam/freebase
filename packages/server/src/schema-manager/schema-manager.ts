@@ -2,14 +2,16 @@ import { sql, type RawBuilder, type Transaction } from 'kysely';
 import { INTERNAL_SYSTEM_TABLES, isWriteOnlyColumn } from '../access/access-gate.js';
 import type { DatabaseClient, DynamicDatabase } from '../db/database-types.js';
 import { AppError } from '../errors/app-error.js';
-import type {
-  ColumnSchema,
-  ForeignKeyMetadata,
-  PolymorphicRelationConfig,
-  RelationSchema,
-  SchemaRegistry,
-  SchemaWarning,
-  TableSchema,
+import {
+  normalizeTableUiConfig,
+  type ColumnSchema,
+  type ForeignKeyMetadata,
+  type PolymorphicRelationConfig,
+  type RelationSchema,
+  type SchemaRegistry,
+  type SchemaWarning,
+  type TableSchema,
+  type TableUiConfig,
 } from '../schema/schema-types.js';
 import {
   isBuiltInSystemColumn,
@@ -162,7 +164,9 @@ export interface ManagedTableMetadata {
   routePath: string;
   isSystem: boolean;
   isView: boolean;
+  systemTableId?: string;
   websocketsEnabled: boolean;
+  uiConfig?: TableUiConfig;
   primaryKey: string[];
   columns: ManagedColumnMetadata[];
   foreignKeys: ManagedForeignKeyMetadata[];
@@ -899,6 +903,104 @@ async function syncSystemTablesForTableDelete(
   await sql`
     DELETE FROM ${sql.id(schemaName, 'system_tables')}
     WHERE name = ${deletedTableName}
+  `.execute(trx);
+}
+
+function canUseSystemTablesUiConfig(liveRegistry: SchemaRegistry): boolean {
+  const tbl = liveRegistry.tables.get('system_tables');
+  return Boolean(canUseSystemTablesTable(liveRegistry) && tbl?.columns.has('ui_config'));
+}
+
+async function syncSystemTablesForColumnRename(
+  trx: Transaction<DynamicDatabase>,
+  schemaName: string,
+  liveRegistry: SchemaRegistry,
+  enableSystemTables: boolean,
+  tableName: string,
+  oldColumnName: string,
+  newColumnName: string,
+): Promise<void> {
+  if (!enableSystemTables || !canUseSystemTablesUiConfig(liveRegistry)) {
+    return;
+  }
+
+  const res = await sql<{ ui_config: unknown }>`
+    SELECT ui_config
+    FROM ${sql.id(schemaName, 'system_tables')}
+    WHERE name = ${tableName}
+  `.execute(trx);
+
+  const row = res.rows[0];
+  if (!row) {
+    return;
+  }
+  const normalized = normalizeTableUiConfig(row.ui_config);
+  if (
+    !normalized.readonlyColumns ||
+    !normalized.readonlyColumns.includes(oldColumnName)
+  ) {
+    return;
+  }
+  const nextReadonly = Array.from(
+    new Set(
+      normalized.readonlyColumns.map((col) =>
+        col === oldColumnName ? newColumnName : col,
+      ),
+    ),
+  );
+  const nextUiConfig: TableUiConfig = {
+    ...normalized,
+    readonlyColumns: nextReadonly,
+  };
+  await sql`
+    UPDATE ${sql.id(schemaName, 'system_tables')}
+    SET ui_config = ${JSON.stringify(nextUiConfig)}::jsonb
+    WHERE name = ${tableName}
+  `.execute(trx);
+}
+
+async function syncSystemTablesForColumnDelete(
+  trx: Transaction<DynamicDatabase>,
+  schemaName: string,
+  liveRegistry: SchemaRegistry,
+  enableSystemTables: boolean,
+  tableName: string,
+  deletedColumnName: string,
+): Promise<void> {
+  if (!enableSystemTables || !canUseSystemTablesUiConfig(liveRegistry)) {
+    return;
+  }
+
+  const res = await sql<{ ui_config: unknown }>`
+    SELECT ui_config
+    FROM ${sql.id(schemaName, 'system_tables')}
+    WHERE name = ${tableName}
+  `.execute(trx);
+
+  const row = res.rows[0];
+  if (!row) {
+    return;
+  }
+  const normalized = normalizeTableUiConfig(row.ui_config);
+  if (
+    !normalized.readonlyColumns ||
+    !normalized.readonlyColumns.includes(deletedColumnName)
+  ) {
+    return;
+  }
+  const nextReadonly = normalized.readonlyColumns.filter(
+    (col) => col !== deletedColumnName,
+  );
+  const nextUiConfig: TableUiConfig = { ...normalized };
+  if (nextReadonly.length > 0) {
+    nextUiConfig.readonlyColumns = nextReadonly;
+  } else {
+    delete nextUiConfig.readonlyColumns;
+  }
+  await sql`
+    UPDATE ${sql.id(schemaName, 'system_tables')}
+    SET ui_config = ${JSON.stringify(nextUiConfig)}::jsonb
+    WHERE name = ${tableName}
   `.execute(trx);
 }
 
@@ -1877,19 +1979,47 @@ export async function inspectManagedSchema(
       columnLookupFilter,
     );
 
-    const systemTablesRows: Array<{ name: string; websockets_enabled: boolean }> =
+    const hasSystemTablesId = Boolean(
+      schemaRegistry.tables.get('system_tables')?.columns.has('id'),
+    );
+    const hasSystemTablesUiConfig = canUseSystemTablesUiConfig(schemaRegistry);
+
+    const systemTablesRows: Array<{
+      id: string | null;
+      name: string;
+      websockets_enabled: boolean;
+      ui_config: unknown;
+    }> =
       includeSystemTables && canUseSystemTablesTable(schemaRegistry)
         ? targetTableName !== undefined
           ? (
-              await sql<{ name: string; websockets_enabled: boolean }>`
-                SELECT name, websockets_enabled
+              await sql<{
+                id: string | null;
+                name: string;
+                websockets_enabled: boolean;
+                ui_config: unknown;
+              }>`
+                SELECT
+                  ${hasSystemTablesId ? sql`id::text AS id` : sql`NULL::text AS id`},
+                  name,
+                  websockets_enabled,
+                  ${hasSystemTablesUiConfig ? sql`ui_config` : sql`'{}'::jsonb AS ui_config`}
                 FROM ${sql.id(schemaName, 'system_tables')}
                 WHERE name = ${targetTableName}
               `.execute(trx)
             ).rows
           : (
-              await sql<{ name: string; websockets_enabled: boolean }>`
-                SELECT name, websockets_enabled
+              await sql<{
+                id: string | null;
+                name: string;
+                websockets_enabled: boolean;
+                ui_config: unknown;
+              }>`
+                SELECT
+                  ${hasSystemTablesId ? sql`id::text AS id` : sql`NULL::text AS id`},
+                  name,
+                  websockets_enabled,
+                  ${hasSystemTablesUiConfig ? sql`ui_config` : sql`'{}'::jsonb AS ui_config`}
                 FROM ${sql.id(schemaName, 'system_tables')}
                 ORDER BY name ASC
               `.execute(trx)
@@ -1905,9 +2035,15 @@ export async function inspectManagedSchema(
     };
   });
 
+  const liveSystemTableIdMap = new Map<string, string>();
   const liveWebsocketsMap = new Map<string, boolean>();
+  const liveUiConfigMap = new Map<string, TableUiConfig>();
   for (const row of extraCatalog.systemTables) {
+    if (row.id) {
+      liveSystemTableIdMap.set(row.name, row.id);
+    }
     liveWebsocketsMap.set(row.name, row.websockets_enabled);
+    liveUiConfigMap.set(row.name, normalizeTableUiConfig(row.ui_config));
   }
 
   const defaultsMap = new Map<string, string | null>();
@@ -2012,13 +2148,19 @@ export async function inspectManagedSchema(
       relations.push(rel);
     }
 
+    const resolvedSystemTableId =
+      liveSystemTableIdMap.get(table.name) ?? table.systemTableId;
+    const resolvedUiConfig = liveUiConfigMap.get(table.name) ?? table.uiConfig;
+
     tables.push({
       name: table.name,
       routePath: table.routePath,
       isSystem: table.isSystem,
       isView: table.isView,
+      ...(resolvedSystemTableId ? { systemTableId: resolvedSystemTableId } : {}),
       websocketsEnabled:
         liveWebsocketsMap.get(table.name) ?? table.websocketsEnabled ?? false,
+      ...(resolvedUiConfig ? { uiConfig: resolvedUiConfig } : {}),
       primaryKey: [...table.primaryKey],
       columns,
       foreignKeys,
@@ -3223,6 +3365,16 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
               fieldName,
               finalFieldName,
             );
+
+            await syncSystemTablesForColumnRename(
+              trx,
+              schemaName,
+              liveRegistry,
+              enableSystemTables,
+              table.name,
+              fieldName,
+              finalFieldName,
+            );
           }
 
           if (targetType !== undefined) {
@@ -3486,6 +3638,15 @@ export function createSchemaManager(deps: SchemaManagerDependencies): SchemaMana
           ALTER TABLE ${sql.id(schemaName, table.name)}
           DROP COLUMN ${sql.id(fieldName)}
         `.execute(trx);
+
+        await syncSystemTablesForColumnDelete(
+          trx,
+          schemaName,
+          liveRegistry,
+          enableSystemTables,
+          table.name,
+          fieldName,
+        );
 
         if (existingCol.isEnum) {
           await cleanupOrphanedEnumTypes(trx, schemaName, [existingCol.udtName]);
