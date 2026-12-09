@@ -343,3 +343,54 @@ export interface SchemaRefreshResponse {
   table_count: number;
   warnings: SchemaWarning[];
 }
+
+export type TriggerKind = 'data' | 'auth' | 'schedule' | 'endpoint';
+export type TriggerRunAs = 'actor' | 'user' | 'none';
+export type EndpointAuthMode = 'public' | 'authenticated' | 'policy' | 'secret';
+export type EndpointMode = 'async' | 'sync';
+export type JobStatus = 'pending' | 'running' | 'completed' | 'failed';
+
+export interface SystemTriggerRecord extends Record<string, unknown> {
+  id: string;
+  name: string;
+  slug: string | null;
+  enabled: boolean;
+  kind: TriggerKind;
+  table_name: string | null;
+  actions: string[] | null;
+  filter: Record<string, unknown> | null;
+  watch_columns: string[] | null;
+  cron: string | null;
+  endpoint_auth: EndpointAuthMode;
+  endpoint_mode: EndpointMode;
+  run_as: TriggerRunAs;
+  run_as_user_id: string | null;
+  token_ttl_seconds: number;
+  target_url: string;
+  max_attempts: number;
+  timeout_ms: number;
+  last_scheduled_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SystemJobRecord extends Record<string, unknown> {
+  id: string;
+  trigger_id: string;
+  status: JobStatus;
+  event_type: string;
+  actor_user_id: string | null;
+  target_user_id: string | null;
+  trigger_depth: number;
+  trigger_chain: string[];
+  payload: Record<string, unknown>;
+  response_body: Record<string, unknown> | null;
+  attempts: number;
+  max_attempts: number;
+  next_run_at: string;
+  locked_at: string | null;
+  last_status_code: number | null;
+  last_error: string | null;
+  completed_at: string | null;
+  created_at: string;
+}

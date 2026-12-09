@@ -2,7 +2,9 @@
 AI Instructions:
   - Always use the same short, punchy - plain English. Match the writing style you see in the doc.
   - New features and changes go on new branches.
+  - Follow SemVer. Track changes as we go, flag whether each batch is a patch, minor, or major bump, and confirm the version bump with me before tagging/releasing.
 ---
+
 
 # TODO
 
@@ -37,7 +39,7 @@ AI Instructions:
     - [ ] Full login card redesign polish
   - [ ] Content — table-style data browsing & editing
     - [x] Click-to-edit inline cells & shared column read-only locks (`ui_config` on `system_tables`)
-  - [ ] File management
+  - [x] File management
   - [ ] Users
   - [ ] Roles and Policies
   - [ ] Webhooks
