@@ -29,7 +29,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 
-- Move the server image, source builds, and the stdio MCP bridge to Node.js 22.23.5 LTS. Its OpenSSL supports hybrid `X25519MLKEM768` key exchange with compatible TLS peers.
+- Use Node.js 22 LTS with a 22.23.5 minimum for source builds and the stdio MCP bridge, allowing newer 22.x releases automatically; use a verified 22.23.5 base for the server image. Its OpenSSL supports hybrid `X25519MLKEM768` key exchange with compatible TLS peers.
 
 - Rebranded the project, repo (`github.com/freebase-fun/freebase`), packages (`@freebase-fun/server`, `@freebase-fun/filters`, `freebase-mcp`), Docker image (`ghcr.io/freebase-fun/freebase`), API token prefix (`freebase_...`), webhook headers (`X-Freebase-*`), trigger payload (`auth.freebase_url`), env vars (`FREEBASE_PUBLIC_URL`, `FREEBASE_URL`, `FREEBASE_TOKEN`), and docs to **Freebase**.
 - Standardized API, MCP, WebSocket, and schema naming across the platform: `select` (reads) & `columns` (policies, schema builder routes/payloads, WebSockets, MCP tools), `UNKNOWN_COLUMN`, `MAX_COLUMNS_PER_REQUEST`, plain-English system columns (`system_files.original_filename`, `system_jobs.attempts`, `system_triggers.token_ttl_seconds`), `snake_case` + plural system routes (`/system/api_tokens`, `/system/emails/send`, `/system/password_reset/request|confirm`, `/system/magic_link/request`), `?include=` (`filter`/`sort`/`limit`) replacing `?deep=`, automatic `meta.next_cursor` with opt-in `?count=true` replacing `?meta=`, `$USER_ID` replacing `$CURRENT_USER`, and nested write `link`/`unlink`/`_unlink` replacing `connect`/`disconnect`/`_disconnect`.

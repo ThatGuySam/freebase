@@ -1,6 +1,6 @@
 # Deploying to Production
 
-Deployment is one stateless Node.js 22.23.5 LTS container on Alpine 3.24 in front of one Postgres 14+ connection URL. There is no Redis cluster, worker fleet, or config file to bake into the image — every operator setting comes from environment variables, and multiple container replicas can scale horizontally behind any load balancer or connection pooler.
+Deployment is one stateless Node.js 22 LTS container on Alpine 3.24 in front of one Postgres 14+ connection URL. There is no Redis cluster, worker fleet, or config file to bake into the image — every operator setting comes from environment variables, and multiple container replicas can scale horizontally behind any load balancer or connection pooler.
 
 ---
 
@@ -70,6 +70,8 @@ curl -f http://localhost:3000/system/health
 If Postgres is unreachable, `GET /system/health` returns `503 DATABASE_UNAVAILABLE`. On startup, the server retries Postgres up to `STARTUP_MAX_RETRIES` times (`5` by default, backing off from `STARTUP_RETRY_DELAY_MS=500`), and drains active connections cleanly on `SIGTERM` / `SIGINT`.
 
 ---
+
+The release image uses a verified Node 22.23.5 base pinned by digest for reproducible builds. Source development and CI select newer Node 22 releases automatically; that selector does not constrain installations to one patch version. Updating the image base remains an explicit reviewed change.
 
 ## TLS for API, WebSockets, and MCP
 
