@@ -181,7 +181,7 @@ export function AdminAppShell({
 
   const activeNotification = notifications.at(-1);
 
-  const resolvedTopBarBanner =
+  const activeAlertBanner =
     topBarBanner ??
     (activeNotification ? (
       <AlertBanner
@@ -193,12 +193,19 @@ export function AdminAppShell({
       </AlertBanner>
     ) : undefined);
 
+  const resolvedTopBarBanner = (
+    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+      <AlertBanner variant="warning">
+        Experimental Pre-Beta — Freebase Studio is under active development.
+      </AlertBanner>
+      {activeAlertBanner}
+    </div>
+  );
+
   return (
     <div className={styles.viewport}>
       <AppShell
-        topBar={
-          resolvedTopBarBanner ? <TopBar banner={resolvedTopBarBanner} /> : undefined
-        }
+        topBar={<TopBar banner={resolvedTopBarBanner} />}
         navigator={
           <Navigator
             logo={<Logo variant="monogram" />}

@@ -7,9 +7,8 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { queryKeys } from '../api/query-keys';
 import { createTable, fetchSchema } from '../api/schema';
-import type { ManagedColumnMetadata, ManagedTableMetadata } from '../api/types';
+import type { ManagedTableMetadata } from '../api/types';
 import { SchemaInspectorPane } from '../components/displays/SchemaInspectorPane';
-import { DataColumnModal } from '../components/inputs/DataColumnModal';
 import { DataRowFormDrawer } from '../components/inputs/DataRowFormDrawer';
 import { InlineCreateTableFooter } from '../components/inputs/InlineCreateTableFooter';
 import { SchemaCreateTableModal } from '../components/inputs/SchemaCreateTableModal';
@@ -67,13 +66,6 @@ export function SchemaPage({
     sourceColumn?: string;
   }>({ open: false });
 
-  const [columnModalState, setColumnModalState] = useState<{
-    open: boolean;
-    tableName: string | null;
-    mode: 'create' | 'edit';
-    column?: ManagedColumnMetadata;
-  }>({ open: false, tableName: null, mode: 'create' });
-
   const [dataOverlayState, setDataOverlayState] = useState<{
     tableName: string;
     filter?: string;
@@ -115,34 +107,6 @@ export function SchemaPage({
     () =>
       selectedTableName ? allTables.find((t) => t.name === selectedTableName) : undefined,
     [allTables, selectedTableName],
-  );
-
-  const columnModalTable = useMemo(
-    () =>
-      columnModalState.tableName
-        ? allTables.find((t) => t.name === columnModalState.tableName)
-        : undefined,
-    [allTables, columnModalState.tableName],
-  );
-
-  const handleOpenAddColumnModal = useCallback((targetTable: ManagedTableMetadata) => {
-    setColumnModalState({
-      open: true,
-      tableName: targetTable.name,
-      mode: 'create',
-    });
-  }, []);
-
-  const handleOpenEditColumnModal = useCallback(
-    (targetTable: ManagedTableMetadata, column: ManagedColumnMetadata) => {
-      setColumnModalState({
-        open: true,
-        tableName: targetTable.name,
-        mode: 'edit',
-        column,
-      });
-    },
-    [],
   );
 
   // Sidebar table list filtered by tab + search query
@@ -275,8 +239,6 @@ export function SchemaPage({
       allTables={allTables}
       warnings={warnings}
       onOpenTableData={handleOpenTableDataOverlay}
-      onAddColumn={() => handleOpenAddColumnModal(selectedTable)}
-      onEditColumn={(col) => handleOpenEditColumnModal(selectedTable, col)}
       onOpenRelationshipModal={(source) => handleOpenRelationshipModal(source)}
       onSchemaChanged={invalidateSchema}
       onTableDeleted={(deleted) => {
@@ -443,17 +405,6 @@ export function SchemaPage({
         defaultSourceColumn={relModalState.sourceColumn}
         onCreated={invalidateSchema}
       />
-
-      {columnModalTable ? (
-        <DataColumnModal
-          open={columnModalState.open}
-          onOpenChange={(open) => setColumnModalState((prev) => ({ ...prev, open }))}
-          table={columnModalTable}
-          allTables={allTables}
-          mode={columnModalState.mode}
-          column={columnModalState.column}
-        />
-      ) : null}
     </>
   );
 }

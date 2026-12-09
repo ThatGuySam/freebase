@@ -311,7 +311,7 @@ const ErdTableNode = memo(function ErdTableNode({
         headerActions={
           <div className={styles.headerActionsGroup} onClick={(e) => e.stopPropagation()}>
             <IconButton
-              icon="external-link"
+              icon="table"
               size="sm"
               variant="ghost"
               label={`View data for ${data.table.name}`}
