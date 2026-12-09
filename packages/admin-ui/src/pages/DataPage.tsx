@@ -13,7 +13,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useState } from 'react';
 import { queryKeys } from '../api/query-keys';
 import { createTable, deleteTable, fetchSchema, renameTable } from '../api/schema';
-import { DataRowFormDrawer } from '../components/inputs/DataRowFormDrawer';
+import { DataRowFormDrawer } from '../components/widgets/DataRowFormDrawer';
 import { InlineCreateTableFooter } from '../components/inputs/InlineCreateTableFooter';
 import { AdminAppShell } from '../components/shells/AdminAppShell';
 import { DataExplorerWidget } from '../components/widgets/DataExplorerWidget';

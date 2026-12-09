@@ -20,7 +20,7 @@ import {
   FileQuickPreview,
   formatHumanBytes,
 } from '../components/displays/FileQuickPreview';
-import { FileMetadataForm } from '../components/inputs/FileMetadataForm';
+import { FileMetadataForm } from '../components/widgets/FileMetadataForm';
 import { AdminAppShell } from '../components/shells/AdminAppShell';
 import { FilesWorkspaceWidget } from '../components/widgets/FilesWorkspaceWidget';
 import { useAdminShellProps } from '../hooks/useAdminShellProps';

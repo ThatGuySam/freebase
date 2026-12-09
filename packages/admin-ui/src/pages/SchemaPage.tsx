@@ -9,7 +9,7 @@ import { queryKeys } from '../api/query-keys';
 import { createTable, fetchSchema } from '../api/schema';
 import type { ManagedTableMetadata } from '../api/types';
 import { SchemaInspectorPane } from '../components/displays/SchemaInspectorPane';
-import { DataRowFormDrawer } from '../components/inputs/DataRowFormDrawer';
+import { DataRowFormDrawer } from '../components/widgets/DataRowFormDrawer';
 import { InlineCreateTableFooter } from '../components/inputs/InlineCreateTableFooter';
 import { SchemaCreateTableModal } from '../components/inputs/SchemaCreateTableModal';
 import { SchemaRelationshipModal } from '../components/inputs/SchemaRelationshipModal';

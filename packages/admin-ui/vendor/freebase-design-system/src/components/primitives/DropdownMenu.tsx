@@ -18,6 +18,7 @@ export function DropdownMenu({ trigger, children }: DropdownMenuProps) {
       minWidth={140}
       maxHeight={320}
       panelClassName={styles.panel}
+      anchorClassName={styles.anchor}
       role="menu"
       trigger={
         <button

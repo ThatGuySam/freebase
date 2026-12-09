@@ -30,7 +30,7 @@ import { DataCellValue, formatScalarValue } from '../displays/DataCellValue';
 import { DataCellMenu } from '../inputs/DataCellMenu';
 import { DataColumnModal } from '../inputs/DataColumnModal';
 import { DataFilterBar } from '../inputs/DataFilterBar';
-import { isColumnWritableInForm, isHiddenColumn } from '../inputs/DataRowFormDrawer';
+import { isColumnWritableInForm, isHiddenColumn } from './DataRowFormDrawer';
 import { InlineCellEditor } from '../inputs/InlineCellEditor';
 import styles from './DataExplorerWidget.module.css';
 

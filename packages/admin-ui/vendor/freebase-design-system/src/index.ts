@@ -461,6 +461,12 @@ export { ModuleSidebar } from "./components/widgets/ModuleSidebar";
 export type { SidebarRow, ModuleSidebarProps } from "./components/widgets/ModuleSidebar";
 export { ModuleWorkspace } from "./components/widgets/ModuleWorkspace";
 export type { ModuleWorkspaceLayout, ModuleWorkspaceProps } from "./components/widgets/ModuleWorkspace";
+export { RecordFormWidget } from "./components/widgets/RecordFormWidget";
+export type {
+  RecordFieldType,
+  RecordFieldDef,
+  RecordFormWidgetProps,
+} from "./components/widgets/RecordFormWidget";
 export { CollectionTableWidget } from "./components/widgets/CollectionTableWidget";
 export type {
   CollectionTableState,

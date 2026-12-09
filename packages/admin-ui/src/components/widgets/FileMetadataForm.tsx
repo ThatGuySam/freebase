@@ -1,13 +1,13 @@
 import { Button } from '@ds/components/primitives/Button';
-import { Chip } from '@ds/components/primitives/Chip';
 import { ConfirmDialog } from '@ds/components/primitives/ConfirmDialog';
 import { Divider } from '@ds/components/primitives/Divider';
 import { Icon } from '@ds/components/primitives/Icon';
-import { Input } from '@ds/components/primitives/Input';
-import { Text } from '@ds/components/primitives/Text';
-import { Textarea } from '@ds/components/primitives/Textarea';
+import {
+  RecordFormWidget,
+  type RecordFieldDef,
+} from '@ds/components/widgets/RecordFormWidget';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { type SyntheticEvent, useEffect, useId, useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   deleteFile,
   fetchFileContentBlob,
@@ -56,10 +56,6 @@ export function FileMetadataForm({
   onDeleted,
 }: FileMetadataFormProps) {
   const queryClient = useQueryClient();
-  const baseId = useId();
-  const titleInputId = `${baseId}-title`;
-  const filenameInputId = `${baseId}-filename-download`;
-  const metadataInputId = `${baseId}-metadata`;
 
   const [title, setTitle] = useState<string>(file.title ?? '');
   const [filenameDownload, setFilenameDownload] = useState<string>(
@@ -144,9 +140,7 @@ export function FileMetadataForm({
     setMetadataText(formatMetadataJson(file.metadata));
   };
 
-  const handleSubmit = (event: SyntheticEvent<HTMLFormElement>) => {
-    event.preventDefault();
-
+  const handleSave = () => {
     const trimmedFilename = filenameDownload.trim();
     if (trimmedFilename.length === 0) {
       useNotificationsStore.getState().pushNotification({
@@ -301,123 +295,92 @@ export function FileMetadataForm({
 
       <Divider />
 
-      <form className={styles.form} onSubmit={handleSubmit}>
-        <div className={styles.field}>
-          <label htmlFor={titleInputId} className={styles.fieldLabel}>
-            <Text preset="label-sm" color="muted">
-              Title
-            </Text>
-          </label>
-          <Input
-            id={titleInputId}
-            small
-            value={title}
-            onChange={(e) => setTitle(e.target.value)}
-            placeholder="Optional display title"
-            disabled={saveMutation.isPending}
-          />
-        </div>
-
-        <div className={styles.field}>
-          <label htmlFor={filenameInputId} className={styles.fieldLabel}>
-            <Text preset="label-sm" color="muted">
-              Download filename
-            </Text>
-          </label>
-          <Input
-            id={filenameInputId}
-            small
-            value={filenameDownload}
-            onChange={(e) => setFilenameDownload(e.target.value)}
-            placeholder="example.png"
-            disabled={saveMutation.isPending}
-          />
-        </div>
-
-        <div className={styles.field}>
-          <label htmlFor={metadataInputId} className={styles.fieldLabel}>
-            <Text preset="label-sm" color="muted">
-              Metadata JSON
-            </Text>
-          </label>
-          <Textarea
-            id={metadataInputId}
-            className={styles.monoTextarea}
-            value={metadataText}
-            onChange={(e) => setMetadataText(e.target.value)}
-            disabled={saveMutation.isPending}
-            spellCheck={false}
-          />
-        </div>
-
-        <div className={styles.formFooter}>
-          <Button
-            type="button"
-            outlined
-            small
-            disabled={!isDirty || saveMutation.isPending}
-            onClick={handleReset}
-          >
-            Reset
-          </Button>
-          <Button type="submit" small disabled={!isDirty || saveMutation.isPending}>
-            {saveMutation.isPending ? 'Saving…' : 'Save'}
-          </Button>
-        </div>
-      </form>
-
-      <Divider />
-
-      <section className={styles.detailsSection}>
-        <Text preset="label-sm" weight="semibold" color="muted">
-          System Details
-        </Text>
-
-        <dl className={styles.detailsGrid}>
-          <div className={styles.detailRow}>
-            <dt className={styles.detailKey}>ID</dt>
-            <dd className={styles.monoValue} title={file.id}>
-              {file.id}
-            </dd>
-          </div>
-
-          <div className={styles.detailRow}>
-            <dt className={styles.detailKey}>Storage</dt>
-            <dd className={styles.detailValue}>
-              <Chip
-                label={file.storage === 'local' ? 'LOCAL' : 'S3'}
-                tone={file.storage === 'local' ? 'info' : 'neutral'}
-                small
-                outlined
-              />
-            </dd>
-          </div>
-
-          <div className={styles.detailRow}>
-            <dt className={styles.detailKey}>MIME</dt>
-            <dd className={styles.monoValue}>{file.mime_type}</dd>
-          </div>
-
-          <div className={styles.detailRow}>
-            <dt className={styles.detailKey}>Size</dt>
-            <dd className={styles.detailValue}>
-              {formatHumanBytes(file.size_bytes)}
-            </dd>
-          </div>
-
-          <div className={styles.detailRow}>
-            <dt className={styles.detailKey}>SHA-256</dt>
-            <dd className={styles.monoValue} title={file.checksum_sha256}>
-              {file.checksum_sha256.slice(0, 16)}…
-            </dd>
-          </div>
-
-          <div className={styles.detailRow}>
-            <dt className={styles.detailKey}>Created</dt>
-            <dd className={styles.detailValue}>{formatTimestamp(file.created_at)}</dd>
-          </div>
-        </dl>
-      </section>
+      <RecordFormWidget
+        fields={
+          [
+            {
+              name: 'title',
+              label: 'Title',
+              type: 'text',
+              value: title,
+              placeholder: 'Optional display title',
+              onChange: (next) => setTitle(String(next)),
+            },
+            {
+              name: 'original_filename',
+              label: 'Download filename',
+              type: 'text',
+              value: filenameDownload,
+              placeholder: 'example.png',
+              onChange: (next) => setFilenameDownload(String(next)),
+            },
+            {
+              name: 'metadata',
+              label: 'Metadata JSON',
+              type: 'json',
+              value: metadataText,
+              rows: 4,
+              onChange: (next) => setMetadataText(String(next)),
+            },
+            {
+              name: 'id',
+              label: 'ID',
+              type: 'text',
+              value: file.id,
+              readOnly: true,
+              mono: true,
+              copyable: true,
+            },
+            {
+              name: 'storage',
+              label: 'Storage',
+              type: 'badge',
+              value: file.storage === 'local' ? 'LOCAL' : 'S3',
+              badgeTone: file.storage === 'local' ? 'info' : 'neutral',
+              readOnly: true,
+              width: 'half',
+            },
+            {
+              name: 'size_bytes',
+              label: 'Size',
+              type: 'text',
+              value: formatHumanBytes(file.size_bytes),
+              readOnly: true,
+              width: 'half',
+            },
+            {
+              name: 'mime_type',
+              label: 'MIME',
+              type: 'text',
+              value: file.mime_type,
+              readOnly: true,
+              mono: true,
+              width: 'half',
+            },
+            {
+              name: 'created_at',
+              label: 'Created',
+              type: 'text',
+              value: formatTimestamp(file.created_at),
+              readOnly: true,
+              width: 'half',
+            },
+            {
+              name: 'checksum_sha256',
+              label: 'SHA-256',
+              type: 'text',
+              value: file.checksum_sha256,
+              readOnly: true,
+              mono: true,
+              copyable: true,
+            },
+          ] satisfies RecordFieldDef[]
+        }
+        isDirty={isDirty}
+        isSaving={saveMutation.isPending}
+        onReset={handleReset}
+        onSubmit={handleSave}
+      />
 
       <ConfirmDialog
         open={confirmDeleteOpen}

@@ -1,4 +1,3 @@
-import { InputBoolean } from '@ds/components/inputs/InputBoolean';
 import {
   InputSelectMultipleDropdown,
   type DropdownOption,
@@ -13,11 +12,14 @@ import { Chip } from '@ds/components/primitives/Chip';
 import { ConfirmDialog } from '@ds/components/primitives/ConfirmDialog';
 import { Icon } from '@ds/components/primitives/Icon';
 import { IconButton } from '@ds/components/primitives/IconButton';
-import { Input } from '@ds/components/primitives/Input';
 import { Notice } from '@ds/components/primitives/Notice';
 import { Reveal } from '@ds/components/primitives/Reveal';
 import { Text } from '@ds/components/primitives/Text';
 import { ModuleWorkspace } from '@ds/components/widgets/ModuleWorkspace';
+import {
+  RecordFormWidget,
+  type RecordFieldDef,
+} from '@ds/components/widgets/RecordFormWidget';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -783,6 +785,290 @@ export function UsersWorkspaceWidget({
     </>
   ) : undefined;
 
+  const fields: RecordFieldDef[] = [
+    {
+      name: 'email',
+      label: 'Email',
+      type: 'email',
+      value: email,
+      placeholder: 'user@acme.dev',
+      width: 'full',
+      onChange: (next) => {
+        setEmail(typeof next === 'string' ? next : '');
+        setAccountError(null);
+      },
+    },
+    {
+      name: 'is_admin',
+      label: 'Admin Access',
+      type: 'boolean',
+      value: isAdmin,
+      readOnly: isCurrentSessionUser,
+      booleanLabel: isAdmin ? 'Enabled' : 'Disabled',
+      width: 'half',
+      hint: 'Full schema, DDL, and system table access.',
+      onChange: (next) => {
+        setIsAdmin(Boolean(next));
+        setAccountError(null);
+      },
+    },
+    {
+      name: 'is_suspended',
+      label: 'Suspended',
+      type: 'boolean',
+      value: isSuspended,
+      readOnly: isCurrentSessionUser,
+      booleanLabel: isSuspended ? 'Suspended' : 'Active',
+      width: 'half',
+      hint: isCurrentSessionUser
+        ? 'Active session cannot demote or suspend itself.'
+        : 'Instant cutoff on HTTP & live WebSockets.',
+      onChange: (next) => {
+        setIsSuspended(Boolean(next));
+        setAccountError(null);
+      },
+    },
+    ...(!accessQueryErrorMessage
+      ? [
+          {
+            name: 'assigned_roles',
+            label: 'Assigned Roles',
+            type: 'custom' as const,
+            value: draftRoleIds,
+            width: 'half' as const,
+            hint: 'Allow-only union with public and direct policies.',
+            render: () => (
+              <div className={fieldsLocked ? styles.dropdownLocked : undefined}>
+                <InputSelectMultipleDropdown
+                  value={draftRoleIds}
+                  options={roleOptions}
+                  placeholder={
+                    rolesQuery.isLoading
+                      ? 'Loading roles…'
+                      : roleOptions.length === 0
+                        ? 'No roles available'
+                        : 'Select roles…'
+                  }
+                  open={fieldsLocked ? false : undefined}
+                  onToggleOpen={fieldsLocked ? () => undefined : undefined}
+                  onSelect={handleSelectRole}
+                  onRemove={handleRemoveRole}
+                />
+              </div>
+            ),
+          },
+          {
+            name: 'direct_policies',
+            label: 'Direct Policy Grants',
+            type: 'custom' as const,
+            value: draftPolicyIds,
+            width: 'half' as const,
+            hint: 'Extra policies attached directly to this user.',
+            render: () => (
+              <div className={fieldsLocked ? styles.dropdownLocked : undefined}>
+                <InputSelectMultipleDropdown
+                  value={draftPolicyIds}
+                  options={policyOptions}
+                  placeholder={
+                    policiesQuery.isLoading
+                      ? 'Loading policies…'
+                      : policyOptions.length === 0
+                        ? 'No policies available'
+                        : 'Select policies…'
+                  }
+                  open={fieldsLocked ? false : undefined}
+                  onToggleOpen={fieldsLocked ? () => undefined : undefined}
+                  onSelect={handleSelectPolicy}
+                  onRemove={handleRemovePolicy}
+                />
+              </div>
+            ),
+          },
+        ]
+      : []),
+    {
+      name: 'id',
+      label: 'User ID',
+      type: 'text',
+      value: user.id,
+      readOnly: true,
+      mono: true,
+      copyable: true,
+      width: 'half',
+    },
+    {
+      name: 'created_at',
+      label: 'Created',
+      type: 'text',
+      value: formatDateTime(user.created_at),
+      readOnly: true,
+      width: 'half',
+    },
+    ...(user.kind === 'human'
+      ? [
+          {
+            name: 'new_password',
+            label: 'New Password',
+            type: 'password' as const,
+            value: newPassword,
+            placeholder: 'Leave blank to keep current (8+ chars)',
+            width: 'full' as const,
+            error: passwordTooShort
+              ? 'Password must be at least 8 characters.'
+              : undefined,
+            hint: 'Changing password revokes existing browser sessions.',
+            onChange: (next: unknown) => {
+              setNewPassword(typeof next === 'string' ? next : '');
+              setAccountError(null);
+            },
+          },
+        ]
+      : []),
+    {
+      name: 'api_token',
+      label: 'Static API Token',
+      type: 'custom',
+      value: freshTokenSecret ?? latestToken?.token_prefix ?? '',
+      width: 'full',
+      render: () => (
+        <div className={styles.tokenField}>
+          <div className={styles.tokenInlineRow}>
+            <div className={styles.tokenDisplayBox}>
+              {freshTokenSecret ? (
+                <>
+                  <code className={styles.tokenSecretText}>{freshTokenSecret}</code>
+                  <button
+                    type="button"
+                    className={styles.inlineCopyBtn}
+                    onClick={() => void handleCopyToken()}
+                  >
+                    <Icon name={copiedToken ? 'check' : 'copy'} size={13} />
+                    <span>{copiedToken ? 'Copied' : 'Copy'}</span>
+                  </button>
+                </>
+              ) : latestToken ? (
+                <>
+                  <code className={styles.tokenMaskedText}>
+                    {latestToken.token_prefix}••••••••••••
+                  </code>
+                  <span className={styles.tokenMeta}>
+                    {latestToken.last_used_at
+                      ? `Used ${formatDateTime(latestToken.last_used_at)}`
+                      : 'Unused'}
+                  </span>
+                </>
+              ) : (
+                <span className={styles.tokenPlaceholder}>
+                  {tokensQuery.isLoading ? 'Loading…' : 'No active token'}
+                </span>
+              )}
+            </div>
+
+            <div className={styles.tokenActions}>
+              <Button
+                type="button"
+                kind="primary"
+                outlined
+                small
+                disabled={tokenBusy || Boolean(tokensQueryErrorMessage)}
+                onClick={() => void handleGenerateToken()}
+              >
+                <span className={styles.btnInline}>
+                  <Icon name={hasActiveToken ? 'rotate-cw' : 'plus'} size={14} />
+                  <span>
+                    {tokenBusy
+                      ? 'Generating…'
+                      : hasActiveToken
+                        ? 'Regenerate'
+                        : 'Generate'}
+                  </span>
+                </span>
+              </Button>
+
+              {hasActiveToken ? (
+                <span title="Revoke active API token">
+                  <IconButton
+                    icon="trash-2"
+                    size="sm"
+                    variant="ghost"
+                    disabled={tokenBusy}
+                    label="Revoke active API token"
+                    onClick={() => void handleClearTokens()}
+                  />
+                </span>
+              ) : null}
+            </div>
+          </div>
+
+          <span className={styles.hint}>
+            Bearer <code>freebase_...</code> token for REST, WebSockets, and{' '}
+            <code>/system/mcp</code>.
+          </span>
+
+          <Reveal open={Boolean(freshTokenSecret)} duration={500}>
+            <div className={styles.revealTopPad}>
+              <Notice type="info" title="Copy this token now — it is only shown once">
+                <p className={styles.noticeText}>
+                  Only the SHA-256 hash is stored in Postgres. Regenerating or leaving
+                  this user will hide the raw secret.
+                </p>
+              </Notice>
+            </div>
+          </Reveal>
+
+          <Reveal open={Boolean(tokensQueryErrorMessage)} duration={500}>
+            <div className={styles.revealTopPad}>
+              <Notice type="danger" title="Failed to load API token">
+                <div className={styles.noticeRow}>
+                  <p className={styles.noticeText}>{retainedTokensQueryError}</p>
+                  <Button
+                    type="button"
+                    kind="primary"
+                    small
+                    onClick={() => void tokensQuery.refetch()}
+                  >
+                    Retry
+                  </Button>
+                </div>
+              </Notice>
+            </div>
+          </Reveal>
+
+          <Reveal open={Boolean(tokenError)} duration={500}>
+            <div className={styles.revealTopPad}>
+              <Notice type="danger" title="Token error">
+                <p className={styles.noticeText}>{retainedTokenError}</p>
+              </Notice>
+            </div>
+          </Reveal>
+
+          {user.kind === 'ai' ? (
+            <div className={styles.mcpSnippetBlock}>
+              <div className={styles.mcpSnippetHeader}>
+                <span className={styles.mcpSnippetTitle}>Cursor / MCP Config</span>
+                <button
+                  type="button"
+                  className={styles.inlineCopyBtn}
+                  onClick={() => void handleCopyMcpConfig()}
+                >
+                  <Icon name={copiedMcpConfig ? 'check' : 'copy'} size={13} />
+                  <span>{copiedMcpConfig ? 'Copied JSON' : 'Copy JSON'}</span>
+                </button>
+              </div>
+              <pre className={styles.mcpSnippetCode}>
+                <code>{mcpConfigJson}</code>
+              </pre>
+              <span className={styles.hint}>
+                Paste into <code>~/.cursor/mcp.json</code> (global) or{' '}
+                <code>.cursor/mcp.json</code> (this project, gitignored).
+              </span>
+            </div>
+          ) : null}
+        </div>
+      ),
+    },
+  ];
+
   return (
     <>
       <ModuleWorkspace
@@ -794,288 +1080,11 @@ export function UsersWorkspaceWidget({
         layout="padded"
       >
         <div className={styles.workspace}>
-          <div className={styles.formGrid}>
-            {/* Email — half width */}
-            <div className={styles.fieldHalf}>
-              <label className={styles.label} htmlFor="edit-user-email">
-                Email
-              </label>
-              <Input
-                id="edit-user-email"
-                type="email"
-                value={email}
-                placeholder="user@acme.dev"
-                disabled={fieldsLocked}
-                onChange={(e) => {
-                  setEmail(e.target.value);
-                  setAccountError(null);
-                }}
-              />
-            </div>
-
-            {/* Password (human only) — half width */}
-            {user.kind === 'human' ? (
-              <div className={styles.fieldHalf}>
-                <label className={styles.label} htmlFor="edit-user-password">
-                  New Password
-                </label>
-                <Input
-                  id="edit-user-password"
-                  type="password"
-                  value={newPassword}
-                  placeholder="Leave blank to keep current (8+ chars)"
-                  disabled={fieldsLocked}
-                  onChange={(e) => {
-                    setNewPassword(e.target.value);
-                    setAccountError(null);
-                  }}
-                />
-                {passwordTooShort ? (
-                  <span className={styles.validationText}>
-                    Password must be at least 8 characters.
-                  </span>
-                ) : (
-                  <span className={styles.hint}>
-                    Changing password revokes existing browser sessions.
-                  </span>
-                )}
-              </div>
-            ) : null}
-
-            {/* Static API Token — full width for AI users (shows MCP snippet) or when revealing one-time secret */}
-            <div
-              className={
-                freshTokenSecret || user.kind === 'ai'
-                  ? styles.fieldFull
-                  : styles.fieldHalf
-              }
-            >
-              <span className={styles.label}>Static API Token</span>
-              <div className={styles.tokenInlineRow}>
-                <div className={styles.tokenDisplayBox}>
-                  {freshTokenSecret ? (
-                    <>
-                      <code className={styles.tokenSecretText}>{freshTokenSecret}</code>
-                      <button
-                        type="button"
-                        className={styles.inlineCopyBtn}
-                        onClick={() => void handleCopyToken()}
-                      >
-                        <Icon name={copiedToken ? 'check' : 'copy'} size={13} />
-                        <span>{copiedToken ? 'Copied' : 'Copy'}</span>
-                      </button>
-                    </>
-                  ) : latestToken ? (
-                    <>
-                      <code className={styles.tokenMaskedText}>
-                        {latestToken.token_prefix}••••••••••••
-                      </code>
-                      <span className={styles.tokenMeta}>
-                        {latestToken.last_used_at
-                          ? `Used ${formatDateTime(latestToken.last_used_at)}`
-                          : 'Unused'}
-                      </span>
-                    </>
-                  ) : (
-                    <span className={styles.tokenPlaceholder}>
-                      {tokensQuery.isLoading ? 'Loading…' : 'No active token'}
-                    </span>
-                  )}
-                </div>
-
-                <div className={styles.tokenActions}>
-                  <Button
-                    type="button"
-                    kind="primary"
-                    outlined
-                    small
-                    disabled={tokenBusy || Boolean(tokensQueryErrorMessage)}
-                    onClick={() => void handleGenerateToken()}
-                  >
-                    <span className={styles.btnInline}>
-                      <Icon name={hasActiveToken ? 'rotate-cw' : 'plus'} size={14} />
-                      <span>
-                        {tokenBusy
-                          ? 'Generating…'
-                          : hasActiveToken
-                            ? 'Regenerate'
-                            : 'Generate'}
-                      </span>
-                    </span>
-                  </Button>
-
-                  {hasActiveToken ? (
-                    <span title="Revoke active API token">
-                      <IconButton
-                        icon="trash-2"
-                        size="sm"
-                        variant="ghost"
-                        disabled={tokenBusy}
-                        label="Revoke active API token"
-                        onClick={() => void handleClearTokens()}
-                      />
-                    </span>
-                  ) : null}
-                </div>
-              </div>
-              <span className={styles.hint}>
-                Bearer <code>freebase_...</code> token for REST, WebSockets, and{' '}
-                <code>/system/mcp</code>.
-              </span>
-
-              <Reveal open={Boolean(freshTokenSecret)} duration={500}>
-                <div className={styles.revealTopPad}>
-                  <Notice type="info" title="Copy this token now — it is only shown once">
-                    <p className={styles.noticeText}>
-                      Only the SHA-256 hash is stored in Postgres. Regenerating or leaving
-                      this user will hide the raw secret.
-                    </p>
-                  </Notice>
-                </div>
-              </Reveal>
-
-              <Reveal open={Boolean(tokensQueryErrorMessage)} duration={500}>
-                <div className={styles.revealTopPad}>
-                  <Notice type="danger" title="Failed to load API token">
-                    <div className={styles.noticeRow}>
-                      <p className={styles.noticeText}>{retainedTokensQueryError}</p>
-                      <Button
-                        type="button"
-                        kind="primary"
-                        small
-                        onClick={() => void tokensQuery.refetch()}
-                      >
-                        Retry
-                      </Button>
-                    </div>
-                  </Notice>
-                </div>
-              </Reveal>
-
-              <Reveal open={Boolean(tokenError)} duration={500}>
-                <div className={styles.revealTopPad}>
-                  <Notice type="danger" title="Token error">
-                    <p className={styles.noticeText}>{retainedTokenError}</p>
-                  </Notice>
-                </div>
-              </Reveal>
-
-              {user.kind === 'ai' ? (
-                <div className={styles.mcpSnippetBlock}>
-                  <div className={styles.mcpSnippetHeader}>
-                    <span className={styles.mcpSnippetTitle}>Cursor / MCP Config</span>
-                    <button
-                      type="button"
-                      className={styles.inlineCopyBtn}
-                      onClick={() => void handleCopyMcpConfig()}
-                    >
-                      <Icon name={copiedMcpConfig ? 'check' : 'copy'} size={13} />
-                      <span>{copiedMcpConfig ? 'Copied JSON' : 'Copy JSON'}</span>
-                    </button>
-                  </div>
-                  <pre className={styles.mcpSnippetCode}>
-                    <code>{mcpConfigJson}</code>
-                  </pre>
-                  <span className={styles.hint}>
-                    Paste into <code>~/.cursor/mcp.json</code> (global) or{' '}
-                    <code>.cursor/mcp.json</code> (this project, gitignored).
-                  </span>
-                </div>
-              ) : null}
-            </div>
-
-            <div className={styles.dividerFull} />
-
-            {/* Administrator & Suspended — half + half */}
-            <div className={styles.fieldHalf}>
-              <span className={styles.label}>Admin Access</span>
-              <InputBoolean
-                checked={isAdmin}
-                disabled={fieldsLocked || isCurrentSessionUser}
-                label={isAdmin ? 'Enabled' : 'Disabled'}
-                onChange={(checked) => {
-                  setIsAdmin(checked);
-                  setAccountError(null);
-                }}
-              />
-              <span className={styles.hint}>
-                Full schema, DDL, and system table access.
-              </span>
-            </div>
-
-            <div className={styles.fieldHalf}>
-              <span className={styles.label}>Suspended</span>
-              <InputBoolean
-                checked={isSuspended}
-                disabled={fieldsLocked || isCurrentSessionUser}
-                label={isSuspended ? 'Suspended' : 'Active'}
-                onChange={(checked) => {
-                  setIsSuspended(checked);
-                  setAccountError(null);
-                }}
-              />
-              <span className={styles.hint}>
-                {isCurrentSessionUser
-                  ? 'Active session cannot demote or suspend itself.'
-                  : 'Instant cutoff on HTTP & live WebSockets.'}
-              </span>
-            </div>
-
-            <div className={styles.dividerFull} />
-
-            {/* Roles & Direct Policies — half + half */}
-            {!accessQueryErrorMessage ? (
-              <>
-                <div className={styles.fieldHalf}>
-                  <span className={styles.label}>Assigned Roles</span>
-                  <div className={fieldsLocked ? styles.dropdownLocked : undefined}>
-                    <InputSelectMultipleDropdown
-                      value={draftRoleIds}
-                      options={roleOptions}
-                      placeholder={
-                        rolesQuery.isLoading
-                          ? 'Loading roles…'
-                          : roleOptions.length === 0
-                            ? 'No roles available'
-                            : 'Select roles…'
-                      }
-                      open={fieldsLocked ? false : undefined}
-                      onToggleOpen={fieldsLocked ? () => undefined : undefined}
-                      onSelect={handleSelectRole}
-                      onRemove={handleRemoveRole}
-                    />
-                  </div>
-                  <span className={styles.hint}>
-                    Allow-only union with public and direct policies.
-                  </span>
-                </div>
-
-                <div className={styles.fieldHalf}>
-                  <span className={styles.label}>Direct Policy Grants</span>
-                  <div className={fieldsLocked ? styles.dropdownLocked : undefined}>
-                    <InputSelectMultipleDropdown
-                      value={draftPolicyIds}
-                      options={policyOptions}
-                      placeholder={
-                        policiesQuery.isLoading
-                          ? 'Loading policies…'
-                          : policyOptions.length === 0
-                            ? 'No policies available'
-                            : 'Select policies…'
-                      }
-                      open={fieldsLocked ? false : undefined}
-                      onToggleOpen={fieldsLocked ? () => undefined : undefined}
-                      onSelect={handleSelectPolicy}
-                      onRemove={handleRemovePolicy}
-                    />
-                  </div>
-                  <span className={styles.hint}>
-                    Extra policies attached directly to this user.
-                  </span>
-                </div>
-              </>
-            ) : null}
-          </div>
+          <RecordFormWidget
+            fields={fields}
+            readOnly={!isEditing}
+            disabled={isSaving}
+          />
         </div>
       </ModuleWorkspace>
 
