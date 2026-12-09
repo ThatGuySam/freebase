@@ -155,8 +155,7 @@ export function WebhooksPage({ triggerId, onSelectTrigger }: WebhooksPageProps) 
       useNotificationsStore.getState().pushNotification({
         id: 'job-retry-error',
         variant: 'warning',
-        message:
-          err instanceof Error ? `Retry failed: ${err.message}` : 'Retry failed.',
+        message: err instanceof Error ? `Retry failed: ${err.message}` : 'Retry failed.',
       });
     } finally {
       setRetryingJob(false);
@@ -246,9 +245,7 @@ export function WebhooksPage({ triggerId, onSelectTrigger }: WebhooksPageProps) 
     ];
   }, [selectedJob]);
 
-  const triggersErrorMessage = triggersQuery.error
-    ? triggersQuery.error.message
-    : null;
+  const triggersErrorMessage = triggersQuery.error ? triggersQuery.error.message : null;
 
   return (
     <AdminAppShell
@@ -291,9 +288,7 @@ export function WebhooksPage({ triggerId, onSelectTrigger }: WebhooksPageProps) 
           }
         />
       }
-      inspectorTitle={
-        selectedJob ? `Delivery ${selectedJob.id.slice(0, 8)}` : 'Delivery'
-      }
+      inspectorTitle={selectedJob ? `Delivery ${selectedJob.id.slice(0, 8)}` : 'Delivery'}
       inspectorOpen={Boolean(selectedJob)}
       onInspectorOpenChange={(open) => {
         if (!open) {
@@ -328,10 +323,7 @@ export function WebhooksPage({ triggerId, onSelectTrigger }: WebhooksPageProps) 
                             gap: 'var(--space-xs)',
                           }}
                         >
-                          <Icon
-                            name={retryingJob ? 'loader' : 'rotate-cw'}
-                            size={14}
-                          />
+                          <Icon name={retryingJob ? 'loader' : 'rotate-cw'} size={14} />
                           <span>{retryingJob ? 'Retrying…' : 'Retry Job'}</span>
                         </span>
                       </Button>

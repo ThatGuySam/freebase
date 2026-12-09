@@ -380,7 +380,9 @@ export function WebhooksWorkspaceWidget({
     if (trigger.kind === 'data') {
       if (tableName !== (trigger.table_name ?? '')) return true;
       if (!sameStringSet(actions, trigger.actions ?? [])) return true;
-      if (!sameStringSet(parseWatchColumns(watchColumnsText), trigger.watch_columns ?? [])) {
+      if (
+        !sameStringSet(parseWatchColumns(watchColumnsText), trigger.watch_columns ?? [])
+      ) {
         return true;
       }
       if (filterJsonText.trim() !== formatFilterJson(trigger.filter).trim()) {
@@ -669,12 +671,7 @@ export function WebhooksWorkspaceWidget({
                   Create a data, auth, scheduled, or custom endpoint trigger to deliver
                   signed webhooks to your services.
                 </Text>
-                <Button
-                  type="button"
-                  kind="primary"
-                  small
-                  onClick={onCreateTriggerClick}
-                >
+                <Button type="button" kind="primary" small onClick={onCreateTriggerClick}>
                   <span className={styles.btnInline}>
                     <Icon name="plus" size={14} />
                     <span>New Trigger</span>
@@ -1054,12 +1051,7 @@ export function WebhooksWorkspaceWidget({
       label: 'Status',
       width: '110px',
       render: (job) => (
-        <Chip
-          label={job.status}
-          tone={getJobStatusTone(job.status)}
-          small
-          outlined
-        />
+        <Chip label={job.status} tone={getJobStatusTone(job.status)} small outlined />
       ),
     },
     {
@@ -1099,9 +1091,7 @@ export function WebhooksWorkspaceWidget({
       label: 'Created',
       width: '160px',
       render: (job) => (
-        <span className={styles.mutedCell}>
-          {formatTriggerDateTime(job.created_at)}
-        </span>
+        <span className={styles.mutedCell}>{formatTriggerDateTime(job.created_at)}</span>
       ),
     },
     {
@@ -1112,10 +1102,7 @@ export function WebhooksWorkspaceWidget({
       render: (job) => {
         const rowBusy = busyJobId === job.id;
         return (
-          <div
-            className={styles.rowActions}
-            onClick={(e) => e.stopPropagation()}
-          >
+          <div className={styles.rowActions} onClick={(e) => e.stopPropagation()}>
             {job.status === 'failed' ? (
               <IconButton
                 icon="rotate-cw"
@@ -1222,10 +1209,7 @@ export function WebhooksWorkspaceWidget({
           onClick={() => void jobsQuery.refetch()}
         >
           <span className={styles.btnInline}>
-            <Icon
-              name={jobsQuery.isFetching ? 'loader' : 'rotate-cw'}
-              size={14}
-            />
+            <Icon name={jobsQuery.isFetching ? 'loader' : 'rotate-cw'} size={14} />
             <span>{jobsQuery.isFetching ? 'Refreshing…' : 'Refresh'}</span>
           </span>
         </Button>
@@ -1235,8 +1219,8 @@ export function WebhooksWorkspaceWidget({
 
   const hasNotices = Boolean(
     loadError ||
-      (viewMode === 'config' && saveError) ||
-      (viewMode === 'jobs' && (jobsQuery.isError || jobActionError)),
+    (viewMode === 'config' && saveError) ||
+    (viewMode === 'jobs' && (jobsQuery.isError || jobActionError)),
   );
 
   const workspaceNotices = hasNotices ? (

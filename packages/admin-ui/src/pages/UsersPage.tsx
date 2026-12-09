@@ -30,10 +30,7 @@ const CATEGORY_LABELS: Record<UserCategory, string> = {
   suspended: 'Suspended',
 };
 
-function matchesCategory(
-  user: SystemUserRecord,
-  category: UserCategory,
-): boolean {
+function matchesCategory(user: SystemUserRecord, category: UserCategory): boolean {
   switch (category) {
     case 'all':
       return true;
@@ -174,8 +171,7 @@ export function UsersPage({ userId, onSelectUser }: UsersPageProps) {
   };
 
   const usersErrorMessage = usersQuery.error ? usersQuery.error.message : null;
-  const hasActiveFilters =
-    activeCategory !== 'all' || searchQuery.trim().length > 0;
+  const hasActiveFilters = activeCategory !== 'all' || searchQuery.trim().length > 0;
 
   const focusOverlayNode = selectedUser ? (
     <FocusPointOverlay

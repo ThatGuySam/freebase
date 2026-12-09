@@ -76,9 +76,7 @@ function saveViewMode(mode: UsersViewMode): void {
 }
 
 function getUserDisplayName(user: SystemUserRecord): string {
-  return user.email && user.email.trim().length > 0
-    ? user.email
-    : 'Unnamed account';
+  return user.email && user.email.trim().length > 0 ? user.email : 'Unnamed account';
 }
 
 function getUserInitial(user: SystemUserRecord): string {
@@ -97,8 +95,7 @@ function formatShortDate(iso: string): string {
   return date.toLocaleDateString(undefined, {
     month: 'short',
     day: 'numeric',
-    year:
-      date.getFullYear() === new Date().getFullYear() ? undefined : 'numeric',
+    year: date.getFullYear() === new Date().getFullYear() ? undefined : 'numeric',
   });
 }
 
@@ -164,8 +161,7 @@ export function UsersBrowserWidget({
     list.sort((a, b) => {
       if (sortRule.fieldId === 'created_at') {
         return (
-          (new Date(a.created_at).getTime() - new Date(b.created_at).getTime()) *
-          dir
+          (new Date(a.created_at).getTime() - new Date(b.created_at).getTime()) * dir
         );
       }
       if (sortRule.fieldId === 'email') {
@@ -212,9 +208,7 @@ export function UsersBrowserWidget({
                   <span className={styles.rowTitle} title={displayName}>
                     {displayName}
                   </span>
-                  {isSelf ? (
-                    <Chip label="You" tone="neutral" small outlined />
-                  ) : null}
+                  {isSelf ? <Chip label="You" tone="neutral" small outlined /> : null}
                 </div>
                 <span className={styles.rowSubname} title={user.id}>
                   {user.id.slice(0, 8)}
@@ -277,10 +271,7 @@ export function UsersBrowserWidget({
           const displayName = getUserDisplayName(user);
           const isSelf = signedInUserId === user.id;
           return (
-            <div
-              className={styles.rowActionGroup}
-              onClick={(e) => e.stopPropagation()}
-            >
+            <div className={styles.rowActionGroup} onClick={(e) => e.stopPropagation()}>
               <IconButton
                 icon="pencil"
                 size="sm"
@@ -406,9 +397,7 @@ export function UsersBrowserWidget({
                   role="button"
                   tabIndex={0}
                   aria-pressed={isSelected}
-                  className={
-                    isSelected ? styles.gridCardSelected : styles.gridCard
-                  }
+                  className={isSelected ? styles.gridCardSelected : styles.gridCard}
                   onClick={() => onSelectUser(user.id)}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' || e.key === ' ') {
@@ -421,9 +410,7 @@ export function UsersBrowserWidget({
                     <div className={styles.cardIdentity}>
                       <span
                         className={
-                          user.kind === 'ai'
-                            ? styles.avatarBadgeAi
-                            : styles.avatarBadge
+                          user.kind === 'ai' ? styles.avatarBadgeAi : styles.avatarBadge
                         }
                         aria-hidden
                       >
@@ -494,9 +481,7 @@ export function UsersBrowserWidget({
                       active={suspended}
                       outlined={!suspended}
                     />
-                    {isSelf ? (
-                      <Chip label="You" tone="neutral" small outlined />
-                    ) : null}
+                    {isSelf ? <Chip label="You" tone="neutral" small outlined /> : null}
                   </div>
 
                   <div className={styles.cardFooter}>

@@ -1,6 +1,4 @@
-import {
-  CollectionControls,
-} from '@ds/components/inputs/CollectionControls';
+import { CollectionControls } from '@ds/components/inputs/CollectionControls';
 import {
   PermissionsGrid,
   type PermissionsGridAction,
@@ -731,7 +729,12 @@ export function TablePermissionsWidget({
                     <div className={styles.noticeRow}>
                       <p className={styles.noticeText}>{schemaError}</p>
                       {onRetrySchema ? (
-                        <Button type="button" kind="primary" small onClick={onRetrySchema}>
+                        <Button
+                          type="button"
+                          kind="primary"
+                          small
+                          onClick={onRetrySchema}
+                        >
                           Retry
                         </Button>
                       ) : null}
