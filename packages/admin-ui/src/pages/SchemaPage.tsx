@@ -285,7 +285,6 @@ export function SchemaPage({
           onSelectTable={handleCanvasSelectTable}
           onOpenTableData={onOpenTableData}
           onOpenCreateTableModal={() => setCreateTableModalOpen(true)}
-          onOpenAddColumnModal={handleOpenAddColumnModal}
           onOpenRelationshipModal={handleOpenRelationshipModal}
           onSchemaChanged={invalidateSchema}
         />

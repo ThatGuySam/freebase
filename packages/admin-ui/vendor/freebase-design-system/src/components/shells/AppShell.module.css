@@ -45,11 +45,11 @@
 }
 
 .withSide.withBrainZone {
-  grid-template-columns: minmax(0, 260px) minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, var(--app-shell-side-width, 260px)) minmax(0, 1fr) auto;
 }
 
 .withSide.withoutBrainZone {
-  grid-template-columns: minmax(0, 260px) minmax(0, 1fr);
+  grid-template-columns: minmax(0, var(--app-shell-side-width, 260px)) minmax(0, 1fr);
 }
 
 .withoutSide.withBrainZone {
@@ -60,12 +60,53 @@
   grid-template-columns: minmax(0, 1fr);
 }
 
+.sideSlot {
+  position: relative;
+  min-height: 0;
+  min-width: 0;
+  max-height: 100%;
+  align-self: start;
+  display: flex;
+  flex-direction: column;
+}
+
 .side {
   min-height: 0;
   max-height: 100%;
-  align-self: start;
   overflow-y: auto;
   border-radius: var(--radius-xl);
+}
+
+.sideResizeHandle {
+  position: absolute;
+  top: 8px;
+  bottom: 8px;
+  right: -10px;
+  width: 10px;
+  cursor: col-resize;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  touch-action: none;
+  user-select: none;
+  outline: none;
+}
+
+.sideResizeHandle::after {
+  content: "";
+  width: 3px;
+  height: 32px;
+  border-radius: var(--radius-full);
+  background: transparent;
+  transition: background 120ms ease, height 120ms ease;
+}
+
+.sideResizeHandle:hover::after,
+.sideResizeHandle:focus-visible::after,
+.sideResizeHandle[data-resizing="true"]::after {
+  background: var(--border-accent);
+  height: 48px;
 }
 
 .main {

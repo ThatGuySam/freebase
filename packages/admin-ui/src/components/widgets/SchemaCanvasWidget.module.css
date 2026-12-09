@@ -139,7 +139,12 @@
 }
 
 .nodeShell {
-  width: 486px;
+  position: relative;
+  width: 100%;
+  height: auto;
+  min-width: 380px;
+  cursor: grab;
+  border-radius: var(--radius-lg);
 }
 
 .headerActionsGroup {
@@ -149,10 +154,10 @@
 }
 
 .rowHandle {
-  width: var(--space-sm);
-  height: var(--space-sm);
-  background: var(--bg-surface);
-  border: var(--input-border-width) solid var(--border-accent);
+  width: 10px;
+  height: 10px;
+  background: var(--fg-subdued);
+  border: 2px solid var(--bg-page);
   border-radius: var(--radius-full);
   transition:
     background var(--transition-fast),
@@ -161,23 +166,5 @@
 
 .rowHandle:hover {
   background: var(--semantic-primary);
-  border-color: var(--semantic-primary);
-}
-
-.dialogBody {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-md);
-}
-
-.fieldGroup {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-xs);
-}
-
-.fieldLabel {
-  font-size: var(--font-size-sm);
-  font-weight: var(--font-weight-semibold);
-  color: var(--fg-default);
+  border-color: var(--bg-page);
 }

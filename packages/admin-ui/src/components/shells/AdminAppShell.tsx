@@ -8,6 +8,7 @@ import { AppShell } from '@ds/components/shells/AppShell';
 import { UserAuthWidget, UserNavTrigger } from '@ds/components/widgets/UserAuthWidget';
 import type { ThemeId } from '@ds/styles/themes';
 import { useState, type ReactNode } from 'react';
+import { useUiStore } from '../../state/ui-store';
 import styles from './AdminAppShell.module.css';
 
 export type AdminModuleId =
@@ -56,9 +57,24 @@ export function AdminAppShell({
   children,
 }: AdminAppShellProps) {
   const [accountOpen, setAccountOpen] = useState(false);
+  const sidebarOpen = useUiStore((s) => s.sidebarOpen);
+  const setSidebarOpen = useUiStore((s) => s.setSidebarOpen);
+  const toggleSidebar = useUiStore((s) => s.toggleSidebar);
+  const sidebarWidth = useUiStore((s) => s.sidebarWidth);
+  const setSidebarWidth = useUiStore((s) => s.setSidebarWidth);
 
   const navigateModule = (moduleId: AdminModuleId) => {
+    if (moduleId === activeModule) {
+      if (accountOpen) {
+        setAccountOpen(false);
+        setSidebarOpen(true);
+      } else if (sideBar != null) {
+        toggleSidebar();
+      }
+      return;
+    }
     setAccountOpen(false);
+    setSidebarOpen(true);
     onSelectModule(moduleId);
   };
 
@@ -132,7 +148,7 @@ export function AdminAppShell({
         }}
       />
     </SideBar>
-  ) : sideBar != null ? (
+  ) : sidebarOpen && sideBar != null ? (
     <SideBar>{sideBar}</SideBar>
   ) : undefined;
 
@@ -175,6 +191,9 @@ export function AdminAppShell({
           />
         }
         sideBar={resolvedSideBar}
+        sideBarResizable
+        sideBarWidth={sidebarWidth}
+        onSideBarWidthChange={setSidebarWidth}
         brainZone={brainZoneNode}
       >
         <FocusPoint>{children}</FocusPoint>
