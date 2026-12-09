@@ -1,3 +1,6 @@
+import { FocusPointOverlay } from '@ds/components/containers/FocusPoint';
+import { AlertBanner } from '@ds/components/primitives/AlertBanner';
+import { Button } from '@ds/components/primitives/Button';
 import { Icon } from '@ds/components/primitives/Icon';
 import { ModuleSidebar, type SidebarRow } from '@ds/components/widgets/ModuleSidebar';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -7,10 +10,12 @@ import { createTable, fetchSchema } from '../api/schema';
 import type { ManagedColumnMetadata, ManagedTableMetadata } from '../api/types';
 import { SchemaInspectorPane } from '../components/displays/SchemaInspectorPane';
 import { DataColumnModal } from '../components/inputs/DataColumnModal';
+import { DataRowFormDrawer } from '../components/inputs/DataRowFormDrawer';
 import { InlineCreateTableFooter } from '../components/inputs/InlineCreateTableFooter';
 import { SchemaCreateTableModal } from '../components/inputs/SchemaCreateTableModal';
 import { SchemaRelationshipModal } from '../components/inputs/SchemaRelationshipModal';
 import { AdminAppShell } from '../components/shells/AdminAppShell';
+import { DataExplorerWidget } from '../components/widgets/DataExplorerWidget';
 import { SchemaCanvasWidget } from '../components/widgets/SchemaCanvasWidget';
 import { useAdminShellProps } from '../hooks/useAdminShellProps';
 
@@ -59,6 +64,7 @@ export function SchemaPage({
     open: boolean;
     sourceTable?: string;
     targetTable?: string;
+    sourceColumn?: string;
   }>({ open: false });
 
   const [columnModalState, setColumnModalState] = useState<{
@@ -67,6 +73,33 @@ export function SchemaPage({
     mode: 'create' | 'edit';
     column?: ManagedColumnMetadata;
   }>({ open: false, tableName: null, mode: 'create' });
+
+  const [dataOverlayState, setDataOverlayState] = useState<{
+    tableName: string;
+    filter?: string;
+  } | null>(null);
+
+  const [rowDrawerState, setRowDrawerState] = useState<
+    { mode: 'create' } | { mode: 'edit'; row: Record<string, unknown> } | null
+  >(null);
+
+  const overlayTable = useMemo(
+    () =>
+      dataOverlayState
+        ? allTables.find((t) => t.name === dataOverlayState.tableName)
+        : undefined,
+    [allTables, dataOverlayState],
+  );
+
+  const handleOpenTableDataOverlay = useCallback((tableName: string) => {
+    setRowDrawerState(null);
+    setDataOverlayState({ tableName });
+  }, []);
+
+  const handleCloseTableDataOverlay = useCallback(() => {
+    setRowDrawerState(null);
+    setDataOverlayState(null);
+  }, []);
 
   useEffect(() => {
     if (selectedTableName) {
@@ -198,11 +231,12 @@ export function SchemaPage({
   );
 
   const handleOpenRelationshipModal = useCallback(
-    (sourceTable?: string, targetTable?: string) => {
+    (sourceTable?: string, targetTable?: string, sourceColumn?: string) => {
       setRelModalState({
         open: true,
         sourceTable,
         targetTable,
+        sourceColumn,
       });
     },
     [],
@@ -240,7 +274,7 @@ export function SchemaPage({
       table={selectedTable}
       allTables={allTables}
       warnings={warnings}
-      onOpenTableData={onOpenTableData}
+      onOpenTableData={handleOpenTableDataOverlay}
       onAddColumn={() => handleOpenAddColumnModal(selectedTable)}
       onEditColumn={(col) => handleOpenEditColumnModal(selectedTable, col)}
       onOpenRelationshipModal={(source) => handleOpenRelationshipModal(source)}
@@ -250,8 +284,55 @@ export function SchemaPage({
           onSelectTable(undefined);
           setInspectorOpen(false);
         }
+        if (dataOverlayState?.tableName === deleted) {
+          handleCloseTableDataOverlay();
+        }
       }}
     />
+  ) : undefined;
+
+  const isRowDrawerActive = Boolean(overlayTable && rowDrawerState);
+
+  const focusOverlayNode = overlayTable ? (
+    <FocusPointOverlay
+      open
+      fullWidth
+      backLabel="Back to Schema"
+      ariaLabel={`${overlayTable.name} table data`}
+      onClose={handleCloseTableDataOverlay}
+      headerActions={
+        <Button
+          kind="info"
+          outlined
+          small
+          onClick={() => {
+            const target = overlayTable.name;
+            handleCloseTableDataOverlay();
+            onOpenTableData(target);
+          }}
+        >
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <Icon name="external-link" size={12} />
+            <span>Open in Data</span>
+          </span>
+        </Button>
+      }
+    >
+      <DataExplorerWidget
+        table={overlayTable}
+        allTables={allTables}
+        filter={dataOverlayState?.filter}
+        onChangeFilter={(nextFilter) =>
+          setDataOverlayState((prev) => (prev ? { ...prev, filter: nextFilter } : null))
+        }
+        onNavigateTable={(targetTable, targetFilter) => {
+          setRowDrawerState(null);
+          setDataOverlayState({ tableName: targetTable, filter: targetFilter });
+        }}
+        onOpenCreateRow={() => setRowDrawerState({ mode: 'create' })}
+        onOpenEditRow={(row) => setRowDrawerState({ mode: 'edit', row })}
+      />
+    </FocusPointOverlay>
   ) : undefined;
 
   return (
@@ -259,16 +340,68 @@ export function SchemaPage({
       <AdminAppShell
         {...shellProps}
         sideBar={sideBarNode}
+        topBarBanner={
+          loadErrorMessage ? (
+            <AlertBanner
+              variant="warning"
+              action={{
+                label: 'Retry',
+                onClick: () => {
+                  void schemaQuery.refetch();
+                },
+              }}
+            >
+              Failed to load schema: {loadErrorMessage}
+            </AlertBanner>
+          ) : undefined
+        }
+        focusOverlay={focusOverlayNode}
+        inspectorTitle={
+          isRowDrawerActive && rowDrawerState
+            ? rowDrawerState.mode === 'create'
+              ? `New ${overlayTable?.name ?? ''} row`
+              : `Edit ${overlayTable?.name ?? ''} row`
+            : 'Inspector'
+        }
         inspectorTabs={
-          selectedTable
-            ? [{ id: 'details', label: selectedTable.name, icon: 'table' }]
-            : undefined
+          isRowDrawerActive
+            ? [
+                {
+                  id: 'row',
+                  label: rowDrawerState?.mode === 'create' ? 'New row' : 'Edit row',
+                  icon: 'edit-2',
+                },
+              ]
+            : selectedTable
+              ? [{ id: 'details', label: selectedTable.name, icon: 'table' }]
+              : undefined
         }
         inspectorPanels={
-          selectedTable && inspectorNode ? { details: inspectorNode } : undefined
+          isRowDrawerActive && overlayTable && rowDrawerState
+            ? {
+                row: (
+                  <DataRowFormDrawer
+                    table={overlayTable}
+                    mode={rowDrawerState.mode}
+                    initialRow={
+                      rowDrawerState.mode === 'edit' ? rowDrawerState.row : undefined
+                    }
+                    onClose={() => setRowDrawerState(null)}
+                  />
+                ),
+              }
+            : selectedTable && inspectorNode
+              ? { details: inspectorNode }
+              : undefined
         }
-        inspectorOpen={Boolean(selectedTable) && inspectorOpen}
+        inspectorOpen={isRowDrawerActive || (Boolean(selectedTable) && inspectorOpen)}
         onInspectorOpenChange={(open) => {
+          if (isRowDrawerActive) {
+            if (!open) {
+              setRowDrawerState(null);
+            }
+            return;
+          }
           setInspectorOpen(open);
           if (!open) {
             onSelectTable(undefined);
@@ -283,7 +416,7 @@ export function SchemaPage({
           selectedTable={selectedTableName}
           focusRequestCounter={focusRequestCounter}
           onSelectTable={handleCanvasSelectTable}
-          onOpenTableData={onOpenTableData}
+          onOpenTableData={handleOpenTableDataOverlay}
           onOpenCreateTableModal={() => setCreateTableModalOpen(true)}
           onOpenRelationshipModal={handleOpenRelationshipModal}
           onSchemaChanged={invalidateSchema}
@@ -307,6 +440,7 @@ export function SchemaPage({
         tables={allTables}
         defaultSourceTable={relModalState.sourceTable}
         defaultTargetTable={relModalState.targetTable}
+        defaultSourceColumn={relModalState.sourceColumn}
         onCreated={invalidateSchema}
       />
 

@@ -48,10 +48,11 @@ export function ErdFieldEditor({
       className="nodrag"
       style={{
         display: "grid",
-        gridTemplateColumns: "68px minmax(110px, 1.3fr) minmax(104px, 1fr) 124px 28px",
+        gridTemplateColumns: "68px minmax(110px, 1.3fr) minmax(96px, 1fr) 124px 30px",
         alignItems: "center",
-        columnGap: 10,
-        padding: "8px 18px",
+        columnGap: 12,
+        padding: "10px 20px",
+        boxSizing: "border-box",
         background: "var(--bg-page)",
       }}
     >
@@ -74,8 +75,8 @@ export function ErdFieldEditor({
         small
         value={column.name}
         autoFocus={autoFocusName}
-        placeholder="field_name"
-        aria-label="Field name"
+        placeholder="column_name"
+        aria-label="Column name"
         onChange={(e) => onChange({ name: e.target.value })}
       />
 

@@ -2,8 +2,6 @@ import * as dagre from '@dagrejs/dagre';
 import { Button } from '@ds/components/primitives/Button';
 import { Icon } from '@ds/components/primitives/Icon';
 import { IconButton } from '@ds/components/primitives/IconButton';
-import { Input } from '@ds/components/primitives/Input';
-import { Notice } from '@ds/components/primitives/Notice';
 import { Spinner } from '@ds/components/primitives/Spinner';
 import { parseIndexFields } from '@ds/components/displays/ErdIndexRow';
 import {
@@ -43,6 +41,7 @@ import type {
   ManagedTableMetadata,
   UpdateFieldRequest,
 } from '../../api/types';
+import { useNotificationsStore } from '../../state/notifications-store';
 import { useUiStore, type NodePosition } from '../../state/ui-store';
 import styles from './SchemaCanvasWidget.module.css';
 
@@ -52,7 +51,7 @@ const EXTENSIBLE_SYSTEM_TABLES = new Set([
   'system_roles',
 ]);
 
-const NODE_WIDTH = 486;
+const NODE_WIDTH = 540;
 
 function estimateNodeHeight(table: ManagedTableMetadata): number {
   const headerHeight = 52;
@@ -216,6 +215,30 @@ function erdTypeToManagedFieldType(erdType: string): ManagedFieldType {
   }
 }
 
+function isLinkableSourceColumn(
+  pgCol: ManagedColumnMetadata | undefined,
+  col: ErdColumnDef,
+): boolean {
+  if (col.keyKind === 'fk' || col.keyKind === 'pk') {
+    return true;
+  }
+  if (!pgCol) {
+    return false;
+  }
+  const udt = pgCol.udtName.toLowerCase();
+  return udt === 'uuid' || udt === 'int8' || udt === 'int4';
+}
+
+function isLinkableTargetColumn(
+  pgCol: ManagedColumnMetadata | undefined,
+  col: ErdColumnDef,
+): boolean {
+  if (col.keyKind === 'pk') {
+    return true;
+  }
+  return Boolean(pgCol && (pgCol.isPrimaryKey || pgCol.unique));
+}
+
 interface TableCommitPayload {
   nextName?: string;
   nextColumns?: ErdColumnDef[];
@@ -277,7 +300,7 @@ const ErdTableNode = memo(function ErdTableNode({
     <div className={styles.nodeShell}>
       <NodeResizer
         isVisible={isHighlighted}
-        minWidth={380}
+        minWidth={520}
         color="var(--semantic-primary)"
       />
       <ErdTableWidget
@@ -305,32 +328,44 @@ const ErdTableNode = memo(function ErdTableNode({
           queueCommitPatch({ nextIndexes });
           requestAnimationFrame(() => updateNodeInternals(id));
         }}
-        renderRowHandles={(col) => (
-          <>
-            <Handle
-              type="target"
-              position={Position.Left}
-              id={col.name}
-              className={styles.rowHandle}
-              style={{
-                left: -6,
-                top: '50%',
-                transform: 'translateY(-50%)',
-              }}
-            />
-            <Handle
-              type="source"
-              position={Position.Right}
-              id={col.name}
-              className={styles.rowHandle}
-              style={{
-                right: -6,
-                top: '50%',
-                transform: 'translateY(-50%)',
-              }}
-            />
-          </>
-        )}
+        renderRowHandles={(col) => {
+          const pgCol = data.table.columns.find((c) => c.name === col.name);
+          const showTarget = isLinkableTargetColumn(pgCol, col);
+          const showSource = isLinkableSourceColumn(pgCol, col);
+          if (!showTarget && !showSource) {
+            return null;
+          }
+          return (
+            <>
+              {showTarget ? (
+                <Handle
+                  type="target"
+                  position={Position.Left}
+                  id={col.name}
+                  className={styles.rowHandle}
+                  style={{
+                    left: -6,
+                    top: '50%',
+                    transform: 'translateY(-50%)',
+                  }}
+                />
+              ) : null}
+              {showSource ? (
+                <Handle
+                  type="source"
+                  position={Position.Right}
+                  id={col.name}
+                  className={styles.rowHandle}
+                  style={{
+                    right: -6,
+                    top: '50%',
+                    transform: 'translateY(-50%)',
+                  }}
+                />
+              ) : null}
+            </>
+          );
+        }}
       />
     </div>
   );
@@ -350,7 +385,11 @@ export interface SchemaCanvasWidgetProps {
   onSelectTable: (tableName: string | undefined) => void;
   onOpenTableData: (tableName: string) => void;
   onOpenCreateTableModal: () => void;
-  onOpenRelationshipModal: (sourceTable?: string, targetTable?: string) => void;
+  onOpenRelationshipModal: (
+    sourceTable?: string,
+    targetTable?: string,
+    sourceColumn?: string,
+  ) => void;
   onSchemaChanged: () => Promise<void>;
 }
 
@@ -373,51 +412,21 @@ function SchemaCanvasInner({
   const setErdPositions = useUiStore((s) => s.setErdPositions);
   const renameErdPosition = useUiStore((s) => s.renameErdPosition);
 
-  const searchInputRef = useRef<HTMLInputElement>(null);
-  const [canvasSearch, setCanvasSearch] = useState('');
   const [refreshing, setRefreshing] = useState(false);
-  const [bannerError, setBannerError] = useState<string | null>(null);
 
-  // Press `?` anywhere outside dialogs, popovers, or editable fields to focus canvas search
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== '?' || e.metaKey || e.ctrlKey || e.altKey) {
-        return;
-      }
-      if (
-        document.querySelector('[role="dialog"]') ||
-        document.querySelector('[data-ds-popover-panel="true"]')
-      ) {
-        return;
-      }
-      const active = document.activeElement;
-      if (
-        active instanceof HTMLInputElement ||
-        active instanceof HTMLTextAreaElement ||
-        active instanceof HTMLSelectElement ||
-        (active instanceof HTMLElement &&
-          (active.isContentEditable || active.getAttribute('contenteditable') === 'true'))
-      ) {
-        return;
-      }
-      e.preventDefault();
-      searchInputRef.current?.focus();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+  const reportSchemaError = useCallback((message: string) => {
+    useNotificationsStore.getState().pushNotification({
+      id: 'schema-update-error',
+      variant: 'warning',
+      message,
+    });
   }, []);
 
-  const filteredTables = useMemo(() => {
-    const q = canvasSearch.trim().toLowerCase();
-    if (!q) {
-      return visibleTables;
-    }
-    return visibleTables.filter(
-      (t) =>
-        t.name.toLowerCase().includes(q) ||
-        t.columns.some((c) => c.name.toLowerCase().includes(q)),
-    );
-  }, [visibleTables, canvasSearch]);
+  const clearSchemaError = useCallback(() => {
+    useNotificationsStore.getState().dismissNotification('schema-update-error');
+  }, []);
+
+  const filteredTables = visibleTables;
 
   const edges = useMemo<Edge[]>(() => {
     const tableByName = new Map(filteredTables.map((t) => [t.name, t]));
@@ -446,7 +455,7 @@ function SchemaCanvasInner({
           ...(sourceCol && sourceCols.has(sourceCol) ? { sourceHandle: sourceCol } : {}),
           target: targetTable.name,
           ...(targetCol && targetCols.has(targetCol) ? { targetHandle: targetCol } : {}),
-          zIndex: highlighted ? 10 : 1,
+          zIndex: highlighted ? -1 : -2,
           style: {
             stroke: strokeColor,
             strokeWidth: highlighted ? 2.5 : 1.75,
@@ -480,7 +489,7 @@ function SchemaCanvasInner({
               target: targetTable.name,
               ...(targetPk && targetCols.has(targetPk) ? { targetHandle: targetPk } : {}),
               label: rel.name,
-              zIndex: highlighted ? 10 : 1,
+              zIndex: highlighted ? -1 : -2,
               style: {
                 stroke: strokeColor,
                 strokeWidth: highlighted ? 2.25 : 1.6,
@@ -547,7 +556,7 @@ function SchemaCanvasInner({
       initialColumns: ErdColumnDef[],
       payload: TableCommitPayload,
     ) => {
-      setBannerError(null);
+      clearSchemaError();
       let currentTableName = table.name;
       const canRename = !table.isSystem && !table.isView;
 
@@ -637,7 +646,7 @@ function SchemaCanvasInner({
 
         await onSchemaChanged();
       } catch (err) {
-        setBannerError(
+        reportSchemaError(
           err instanceof Error ? err.message : 'Failed to save table changes.',
         );
         await onSchemaChanged();
@@ -676,7 +685,7 @@ function SchemaCanvasInner({
     return filteredTables.map((table, index) => {
       const pos = Object.hasOwn(resolvedPositions, table.name)
         ? resolvedPositions[table.name]
-        : { x: (index % 3) * 560, y: Math.floor(index / 3) * 380 };
+        : { x: (index % 3) * 620, y: Math.floor(index / 3) * 400 };
       return {
         id: table.name,
         type: 'erdTable',
@@ -751,12 +760,12 @@ function SchemaCanvasInner({
       return;
     }
     setRefreshing(true);
-    setBannerError(null);
+    clearSchemaError();
     try {
       await refreshSchema();
       await onSchemaChanged();
     } catch (err) {
-      setBannerError(err instanceof Error ? err.message : 'Failed to refresh schema.');
+      reportSchemaError(err instanceof Error ? err.message : 'Failed to refresh schema.');
     } finally {
       setRefreshing(false);
     }
@@ -765,40 +774,23 @@ function SchemaCanvasInner({
   const handleConnect = useCallback(
     (connection: Connection) => {
       if (connection.source && connection.target) {
-        onOpenRelationshipModal(connection.source, connection.target);
+        const srcTable = filteredTables.find((t) => t.name === connection.source);
+        const srcHandle = connection.sourceHandle ?? undefined;
+        const isSrcPk = Boolean(srcHandle && srcTable?.primaryKey.includes(srcHandle));
+        onOpenRelationshipModal(
+          connection.source,
+          connection.target,
+          isSrcPk ? undefined : srcHandle,
+        );
       }
     },
-    [onOpenRelationshipModal],
+    [filteredTables, onOpenRelationshipModal],
   );
 
   return (
     <div className={styles.root}>
       {/* Top Toolbar */}
       <div className={styles.toolbar}>
-        <div className={styles.searchWrap}>
-          <Input
-            ref={searchInputRef}
-            small
-            value={canvasSearch}
-            placeholder="? to search"
-            aria-label="Filter schema tables"
-            prefix={<Icon name="search" size={14} />}
-            suffix={
-              canvasSearch ? (
-                <button
-                  type="button"
-                  className={styles.clearSearchBtn}
-                  aria-label="Clear search"
-                  onClick={() => setCanvasSearch('')}
-                >
-                  <Icon name="x" size={12} />
-                </button>
-              ) : undefined
-            }
-            onChange={(e) => setCanvasSearch(e.target.value)}
-          />
-        </div>
-
         <div className={styles.toolbarActions}>
           <Button
             kind="info"
@@ -847,40 +839,6 @@ function SchemaCanvasInner({
         </div>
       </div>
 
-      {/* Schema Load Error Banner (when cached tables exist) */}
-      {loadError && filteredTables.length > 0 ? (
-        <div className={styles.bannerArea}>
-          <Notice type="danger" title="Failed to load schema">
-            <div className={styles.bannerRow}>
-              <p className={styles.bannerText}>{loadError}</p>
-              {onRetry ? (
-                <Button kind="primary" small onClick={onRetry}>
-                  Retry
-                </Button>
-              ) : null}
-            </div>
-          </Notice>
-        </div>
-      ) : null}
-
-      {/* Dismissible Server Error Banner */}
-      {bannerError ? (
-        <div className={styles.bannerArea}>
-          <Notice type="danger" title="Schema update failed">
-            <div className={styles.bannerRow}>
-              <p className={styles.bannerText}>{bannerError}</p>
-              <IconButton
-                icon="x"
-                size="sm"
-                variant="ghost"
-                label="Dismiss schema error"
-                onClick={() => setBannerError(null)}
-              />
-            </div>
-          </Notice>
-        </div>
-      ) : null}
-
       {/* React Flow Canvas */}
       <div className={styles.canvasArea}>
         {isLoading ? (
@@ -890,9 +848,9 @@ function SchemaCanvasInner({
         ) : loadError && filteredTables.length === 0 ? (
           <div className={styles.emptyOverlay}>
             <div className={styles.emptyCard}>
-              <Notice type="danger" title="Failed to load schema">
-                <p className={styles.bannerText}>{loadError}</p>
-              </Notice>
+              <Icon name="warning" size={24} color="var(--fg-subdued)" />
+              <p className={styles.emptyTitle}>Failed to load schema</p>
+              <p className={styles.emptyDesc}>{loadError}</p>
               {onRetry ? (
                 <Button kind="primary" small onClick={onRetry}>
                   Retry
@@ -904,22 +862,17 @@ function SchemaCanvasInner({
           <div className={styles.emptyOverlay}>
             <div className={styles.emptyCard}>
               <Icon name="network" size={24} color="var(--fg-subdued)" />
-              <p className={styles.emptyTitle}>
-                {canvasSearch.trim() ? 'No matching tables' : 'No user tables yet'}
-              </p>
+              <p className={styles.emptyTitle}>No user tables yet</p>
               <p className={styles.emptyDesc}>
-                {canvasSearch.trim()
-                  ? `No tables or columns matched "${canvasSearch}".`
-                  : 'Create your first table or switch to "All (+ System)" in the sidebar to inspect built-in tables.'}
+                Create your first table or switch to &quot;All (+ System)&quot; in the
+                sidebar to inspect built-in tables.
               </p>
-              {!canvasSearch.trim() ? (
-                <Button kind="primary" small onClick={onOpenCreateTableModal}>
-                  <span className={styles.btnInline}>
-                    <Icon name="plus" size={13} />
-                    <span>New Table</span>
-                  </span>
-                </Button>
-              ) : null}
+              <Button kind="primary" small onClick={onOpenCreateTableModal}>
+                <span className={styles.btnInline}>
+                  <Icon name="plus" size={13} />
+                  <span>New Table</span>
+                </span>
+              </Button>
             </div>
           </div>
         ) : null}
@@ -942,6 +895,7 @@ function SchemaCanvasInner({
             });
           }}
           onConnect={handleConnect}
+          elevateEdgesOnSelect={false}
           fitView
           fitViewOptions={{ padding: 0.16, maxZoom: 1 }}
           minZoom={0.1}

@@ -77,11 +77,10 @@
   border-radius: var(--radius-xl);
 }
 
-.sideResizeHandle {
+.resizeHandle {
   position: absolute;
   top: 8px;
   bottom: 8px;
-  right: -10px;
   width: 10px;
   cursor: col-resize;
   z-index: 5;
@@ -93,7 +92,7 @@
   outline: none;
 }
 
-.sideResizeHandle::after {
+.resizeHandle::after {
   content: "";
   width: 3px;
   height: 32px;
@@ -102,11 +101,19 @@
   transition: background 120ms ease, height 120ms ease;
 }
 
-.sideResizeHandle:hover::after,
-.sideResizeHandle:focus-visible::after,
-.sideResizeHandle[data-resizing="true"]::after {
+.resizeHandle:hover::after,
+.resizeHandle:focus-visible::after,
+.resizeHandle[data-resizing="true"]::after {
   background: var(--border-accent);
   height: 48px;
+}
+
+.sideResizeHandle {
+  right: -10px;
+}
+
+.brainZoneResizeHandle {
+  left: -10px;
 }
 
 .main {
@@ -115,7 +122,20 @@
   flex-direction: column;
 }
 
+.brainZoneSlot {
+  position: relative;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.brainZoneSlot:not(:has(> .brainZone > aside)) .brainZoneResizeHandle {
+  display: none;
+}
+
 .brainZone {
+  flex: 1;
   min-height: 0;
   display: flex;
   flex-direction: column;

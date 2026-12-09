@@ -2,12 +2,15 @@ import { BrainZone, type BrainZoneTab } from '@ds/components/containers/BrainZon
 import { FocusPoint } from '@ds/components/containers/FocusPoint';
 import { Navigator, type NavigatorItem } from '@ds/components/containers/Navigator';
 import { SideBar } from '@ds/components/containers/SideBar';
+import { TopBar } from '@ds/components/containers/TopBar';
+import { AlertBanner } from '@ds/components/primitives/AlertBanner';
 import { Icon } from '@ds/components/primitives/Icon';
 import { Logo } from '@ds/components/primitives/Logo';
 import { AppShell } from '@ds/components/shells/AppShell';
 import { UserAuthWidget, UserNavTrigger } from '@ds/components/widgets/UserAuthWidget';
 import type { ThemeId } from '@ds/styles/themes';
 import { useState, type ReactNode } from 'react';
+import { useNotificationsStore } from '../../state/notifications-store';
 import { useUiStore } from '../../state/ui-store';
 import styles from './AdminAppShell.module.css';
 
@@ -36,6 +39,8 @@ export interface AdminAppShellProps {
   inspector?: ReactNode;
   inspectorOpen?: boolean;
   onInspectorOpenChange?: (open: boolean) => void;
+  topBarBanner?: ReactNode;
+  focusOverlay?: ReactNode;
   children: ReactNode;
 }
 
@@ -54,14 +59,20 @@ export function AdminAppShell({
   inspector,
   inspectorOpen,
   onInspectorOpenChange,
+  topBarBanner,
+  focusOverlay,
   children,
 }: AdminAppShellProps) {
   const [accountOpen, setAccountOpen] = useState(false);
+  const notifications = useNotificationsStore((s) => s.notifications);
+  const dismissNotification = useNotificationsStore((s) => s.dismissNotification);
   const sidebarOpen = useUiStore((s) => s.sidebarOpen);
   const setSidebarOpen = useUiStore((s) => s.setSidebarOpen);
   const toggleSidebar = useUiStore((s) => s.toggleSidebar);
   const sidebarWidth = useUiStore((s) => s.sidebarWidth);
   const setSidebarWidth = useUiStore((s) => s.setSidebarWidth);
+  const brainZoneWidth = useUiStore((s) => s.brainZoneWidth);
+  const setBrainZoneWidth = useUiStore((s) => s.setBrainZoneWidth);
 
   const navigateModule = (moduleId: AdminModuleId) => {
     if (moduleId === activeModule) {
@@ -168,9 +179,26 @@ export function AdminAppShell({
     </BrainZone>
   ) : undefined;
 
+  const activeNotification = notifications.at(-1);
+
+  const resolvedTopBarBanner =
+    topBarBanner ??
+    (activeNotification ? (
+      <AlertBanner
+        variant={activeNotification.variant}
+        action={activeNotification.action}
+        onDismiss={() => dismissNotification(activeNotification.id)}
+      >
+        {activeNotification.message}
+      </AlertBanner>
+    ) : undefined);
+
   return (
     <div className={styles.viewport}>
       <AppShell
+        topBar={
+          resolvedTopBarBanner ? <TopBar banner={resolvedTopBarBanner} /> : undefined
+        }
         navigator={
           <Navigator
             logo={<Logo variant="monogram" />}
@@ -195,8 +223,11 @@ export function AdminAppShell({
         sideBarWidth={sidebarWidth}
         onSideBarWidthChange={setSidebarWidth}
         brainZone={brainZoneNode}
+        brainZoneResizable
+        brainZoneWidth={brainZoneWidth}
+        onBrainZoneWidthChange={setBrainZoneWidth}
       >
-        <FocusPoint>{children}</FocusPoint>
+        <FocusPoint overlay={focusOverlay}>{children}</FocusPoint>
       </AppShell>
     </div>
   );

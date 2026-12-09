@@ -11,11 +11,13 @@ export interface UiState {
   theme: ThemeId;
   sidebarOpen: boolean;
   sidebarWidth: number;
+  brainZoneWidth: number;
   erdPositions: Record<string, NodePosition>;
   setTheme: (theme: ThemeId) => void;
   setSidebarOpen: (open: boolean) => void;
   toggleSidebar: () => void;
   setSidebarWidth: (width: number) => void;
+  setBrainZoneWidth: (width: number) => void;
   setErdPosition: (tableName: string, pos: NodePosition) => void;
   setErdPositions: (positions: Record<string, NodePosition>) => void;
   renameErdPosition: (oldName: string, newName: string) => void;
@@ -28,6 +30,7 @@ export const useUiStore = create<UiState>()(
       theme: 'grayscale',
       sidebarOpen: true,
       sidebarWidth: 260,
+      brainZoneWidth: 320,
       erdPositions: {},
       setTheme: () => {
         applyTheme('grayscale');
@@ -36,6 +39,7 @@ export const useUiStore = create<UiState>()(
       setSidebarOpen: (open) => set({ sidebarOpen: open }),
       toggleSidebar: () => set((state) => ({ sidebarOpen: !state.sidebarOpen })),
       setSidebarWidth: (width) => set({ sidebarWidth: width }),
+      setBrainZoneWidth: (width) => set({ brainZoneWidth: width }),
       setErdPosition: (tableName, pos) =>
         set((state) => ({
           erdPositions: {

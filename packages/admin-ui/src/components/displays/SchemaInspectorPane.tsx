@@ -361,10 +361,26 @@ export function SchemaInspectorPane({
           {table.columns.map((col) => {
             const fk = fkByColumn.get(col.name);
             const canModifyCol = editable && !col.isPrimaryKey && !col.isSystem;
+            const hasTags =
+              col.isPrimaryKey ||
+              Boolean(fk) ||
+              (col.unique && !col.isPrimaryKey) ||
+              (col.indexed && !col.isPrimaryKey) ||
+              col.nullable ||
+              col.isSystem;
             return (
               <div key={col.name} className={styles.colItem}>
                 <div className={styles.colTopRow}>
-                  <span className={styles.colName}>{col.name}</span>
+                  <div className={styles.colMain}>
+                    <span className={styles.colName}>{col.name}</span>
+                    <span className={styles.colType}>
+                      {fk
+                        ? `${col.type} → ${fk.referencedTable}`
+                        : col.isEnum && col.enumValues
+                          ? `enum (${col.enumValues.join(' | ')})`
+                          : col.type}
+                    </span>
+                  </div>
                   {canModifyCol ? (
                     <div className={styles.colActions}>
                       <IconButton
@@ -384,31 +400,24 @@ export function SchemaInspectorPane({
                     </div>
                   ) : null}
                 </div>
-                <div className={styles.colTypeRow}>
-                  <span className={styles.colType}>
-                    {fk
-                      ? `${col.type} → ${fk.referencedTable}`
-                      : col.isEnum && col.enumValues
-                        ? `enum (${col.enumValues.join(' | ')})`
-                        : col.type}
-                  </span>
-                </div>
-                <div className={styles.tagsRow}>
-                  {col.isPrimaryKey ? <Chip small label="PK" tone="primary" /> : null}
-                  {fk ? <Chip small label="FK" tone="warning" /> : null}
-                  {col.unique && !col.isPrimaryKey ? (
-                    <Chip small label="unique" tone="info" outlined />
-                  ) : null}
-                  {col.indexed && !col.isPrimaryKey ? (
-                    <Chip small label="indexed" tone="neutral" outlined />
-                  ) : null}
-                  {col.nullable ? (
-                    <Chip small label="nullable" tone="neutral" outlined />
-                  ) : null}
-                  {col.isSystem ? (
-                    <Chip small label="system" tone="neutral" outlined />
-                  ) : null}
-                </div>
+                {hasTags ? (
+                  <div className={styles.tagsRow}>
+                    {col.isPrimaryKey ? <Chip small label="PK" tone="primary" /> : null}
+                    {fk ? <Chip small label="FK" tone="warning" /> : null}
+                    {col.unique && !col.isPrimaryKey ? (
+                      <Chip small label="unique" tone="info" outlined />
+                    ) : null}
+                    {col.indexed && !col.isPrimaryKey ? (
+                      <Chip small label="indexed" tone="neutral" outlined />
+                    ) : null}
+                    {col.nullable ? (
+                      <Chip small label="nullable" tone="neutral" outlined />
+                    ) : null}
+                    {col.isSystem ? (
+                      <Chip small label="system" tone="neutral" outlined />
+                    ) : null}
+                  </div>
+                ) : null}
               </div>
             );
           })}

@@ -311,6 +311,27 @@ export function DataPage({ table, filter, onSelectTable }: DataPageProps) {
             ]
           : undefined
       }
+      topBarBanner={
+        pageError ? (
+          <AlertBanner variant="warning" onDismiss={() => setPageError(null)}>
+            {pageError}
+          </AlertBanner>
+        ) : schemaQuery.error ? (
+          <AlertBanner
+            variant="warning"
+            action={{
+              label: 'Retry',
+              onClick: () => {
+                void schemaQuery.refetch();
+              },
+            }}
+          >
+            {schemaQuery.error instanceof Error
+              ? schemaQuery.error.message
+              : 'Failed to load database schema.'}
+          </AlertBanner>
+        ) : undefined
+      }
       inspector={
         drawerState && activeTable ? (
           <DataRowFormDrawer
@@ -322,28 +343,8 @@ export function DataPage({ table, filter, onSelectTable }: DataPageProps) {
         ) : undefined
       }
     >
-      {pageError ? (
-        <AlertBanner variant="warning" onDismiss={() => setPageError(null)}>
-          {pageError}
-        </AlertBanner>
-      ) : null}
-
       {schemaQuery.isLoading ? (
         <Spinner size={28} blockHeight={320} label="Loading schema" />
-      ) : schemaQuery.error ? (
-        <AlertBanner
-          variant="warning"
-          action={{
-            label: 'Retry',
-            onClick: () => {
-              void schemaQuery.refetch();
-            },
-          }}
-        >
-          {schemaQuery.error instanceof Error
-            ? schemaQuery.error.message
-            : 'Failed to load database schema.'}
-        </AlertBanner>
       ) : activeTable ? (
         <DataExplorerWidget
           table={activeTable}

@@ -134,6 +134,15 @@
   gap: var(--space-xs);
 }
 
+.colMain {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--space-xs);
+  min-width: 0;
+  flex: 1;
+}
+
 .colActions {
   display: inline-flex;
   align-items: center;
@@ -147,13 +156,6 @@
   font-weight: var(--font-weight-semibold);
   color: var(--fg-default);
   word-break: break-all;
-}
-
-.colTypeRow {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-xs);
 }
 
 .colType {

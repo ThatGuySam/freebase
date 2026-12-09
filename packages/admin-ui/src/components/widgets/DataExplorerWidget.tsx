@@ -41,8 +41,8 @@ export interface DataExplorerWidgetProps {
   onNavigateTable: (targetTable: string, targetFilter?: string) => void;
   onOpenCreateRow: () => void;
   onOpenEditRow: (row: Record<string, unknown>) => void;
-  onRequestRenameTable: (tableName: string) => void;
-  onRequestDeleteTable: (tableName: string) => void;
+  onRequestRenameTable?: (tableName: string) => void;
+  onRequestDeleteTable?: (tableName: string) => void;
 }
 
 const PAGE_LIMIT = 50;
@@ -494,17 +494,17 @@ export function DataExplorerWidget({
               <Icon name="rotate-cw" size={14} />
               <span>Refresh rows</span>
             </DropdownItem>
-            {isUserTable ? (
-              <>
-                <DropdownItem onClick={() => onRequestRenameTable(table.name)}>
-                  <Icon name="edit-2" size={14} />
-                  <span>Rename table</span>
-                </DropdownItem>
-                <DropdownItem danger onClick={() => onRequestDeleteTable(table.name)}>
-                  <Icon name="trash-2" size={14} />
-                  <span>Delete table</span>
-                </DropdownItem>
-              </>
+            {isUserTable && onRequestRenameTable ? (
+              <DropdownItem onClick={() => onRequestRenameTable(table.name)}>
+                <Icon name="edit-2" size={14} />
+                <span>Rename table</span>
+              </DropdownItem>
+            ) : null}
+            {isUserTable && onRequestDeleteTable ? (
+              <DropdownItem danger onClick={() => onRequestDeleteTable(table.name)}>
+                <Icon name="trash-2" size={14} />
+                <span>Delete table</span>
+              </DropdownItem>
             ) : null}
           </DropdownMenu>
         </div>

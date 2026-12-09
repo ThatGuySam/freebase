@@ -413,7 +413,7 @@ export function ErdTableWidget({
           alignItems: "center",
           justifyContent: "space-between",
           gap: 12,
-          padding: "12px 18px",
+          padding: "14px 20px",
           background: "var(--tint-primary)",
           borderBottom: "1px solid var(--border-default)",
           borderRadius: `${innerRadius} ${innerRadius} 0 0`,
@@ -524,7 +524,7 @@ export function ErdTableWidget({
             display: "flex",
             alignItems: "center",
             justifyContent: "space-between",
-            padding: "8px 18px",
+            padding: "12px 20px",
             borderBottom: "1px solid var(--border-subtle)",
             background: "var(--bg-page)",
           }}
@@ -532,11 +532,11 @@ export function ErdTableWidget({
           <Button kind="primary" secondary small onClick={handleAddField}>
             <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
               <Icon name="plus" size={12} />
-              <span>Add field</span>
+              <span>Add column</span>
             </span>
           </Button>
           <Text preset="caption" color="subdued">
-            {activeColumns.length} {activeColumns.length === 1 ? "field" : "fields"}
+            {activeColumns.length} {activeColumns.length === 1 ? "column" : "columns"}
           </Text>
         </div>
       )}
@@ -545,7 +545,7 @@ export function ErdTableWidget({
       <div
         className="nodrag"
         style={{
-          padding: "6px 14px",
+          padding: "10px 18px",
           background: "var(--bg-normal)",
           borderRadius: `0 0 ${innerRadius} ${innerRadius}`,
         }}

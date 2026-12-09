@@ -31,18 +31,20 @@ export function ErdFieldRow({
   column,
   active = false,
 }: ErdFieldRowProps) {
-  const displayType = column.fkTarget
-    ? `ref → ${column.fkTarget}`
-    : normalizeErdType(column.type);
+  const displayType =
+    column.keyKind === "fk" && column.fkTarget
+      ? `ref → ${column.fkTarget}`
+      : normalizeErdType(column.type);
 
   return (
     <div
       style={{
         display: "grid",
-        gridTemplateColumns: "68px minmax(110px, 1.3fr) minmax(104px, 1fr) 124px",
+        gridTemplateColumns: "68px minmax(110px, 1.3fr) minmax(96px, 1fr) 124px",
         alignItems: "center",
-        columnGap: 10,
-        padding: "10px 18px",
+        columnGap: 12,
+        padding: "10px 20px",
+        boxSizing: "border-box",
         fontFamily: "var(--font-mono)",
         background: active ? "var(--tint-primary)" : "var(--bg-page)",
       }}
