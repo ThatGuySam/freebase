@@ -22,6 +22,7 @@ import { PermissionsPage } from './pages/PermissionsPage';
 import { SchemaPage } from './pages/SchemaPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { UsersPage } from './pages/UsersPage';
+import { WebhooksPage } from './pages/WebhooksPage';
 import { queryClient } from './query-client';
 import { useAuthStore } from './state/auth-store';
 
@@ -372,17 +373,24 @@ const permissionsRoute = createRoute({
 const webhooksRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/webhooks',
+  validateSearch: (search: Record<string, unknown>): { triggerId?: string } => {
+    const triggerId = optionalString(search.triggerId);
+    return triggerId ? { triggerId } : {};
+  },
   component: function WebhooksRouteComponent() {
-    const shellProps = useAdminShellProps('webhooks');
+    const navigate = useNavigate();
+    const { triggerId } = webhooksRoute.useSearch();
     return (
       <RequireAuth>
-        <AdminAppShell {...shellProps}>
-          <ComingSoonWidget
-            title="Webhooks & Triggers"
-            description="Trigger rules, custom automation endpoints, and delivery job logs are coming soon."
-            icon="repeat"
-          />
-        </AdminAppShell>
+        <WebhooksPage
+          triggerId={triggerId}
+          onSelectTrigger={(nextTriggerId) => {
+            void navigate({
+              to: '/webhooks',
+              search: nextTriggerId ? { triggerId: nextTriggerId } : {},
+            });
+          }}
+        />
       </RequireAuth>
     );
   },

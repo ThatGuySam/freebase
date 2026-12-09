@@ -15,4 +15,6 @@ export const queryKeys = {
   tableSwitches: ['system-tables'] as const,
   health: ['system-health'] as const,
   authConfig: ['system-auth-config'] as const,
+  triggers: ['system-triggers'] as const,
+  jobs: (triggerId?: string) => ['system-jobs', triggerId ?? 'all'] as const,
 };
