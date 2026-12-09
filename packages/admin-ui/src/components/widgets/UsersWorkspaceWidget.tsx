@@ -665,7 +665,11 @@ export function UsersWorkspaceWidget({
 
   const headerActions = (
     <>
-      <span className={styles.saveIndicator} data-status={saveStatus} aria-live="polite">
+      <span
+        className={styles.saveIndicator}
+        data-status={saveStatus}
+        aria-live="polite"
+      >
         {statusLabel}
       </span>
 
@@ -761,7 +765,12 @@ export function UsersWorkspaceWidget({
         <Notice type="danger" title="Failed to load roles and policies">
           <div className={styles.noticeRow}>
             <p className={styles.noticeText}>{retainedAccessQueryError}</p>
-            <Button type="button" kind="primary" small onClick={handleRetryAccessQueries}>
+            <Button
+              type="button"
+              kind="primary"
+              small
+              onClick={handleRetryAccessQueries}
+            >
               Retry
             </Button>
           </div>
@@ -1071,7 +1080,11 @@ export function UsersWorkspaceWidget({
         layout="padded"
       >
         <div className={styles.workspace}>
-          <RecordFormWidget fields={fields} readOnly={!isEditing} disabled={isSaving} />
+          <RecordFormWidget
+            fields={fields}
+            readOnly={!isEditing}
+            disabled={isSaving}
+          />
         </div>
       </ModuleWorkspace>
 

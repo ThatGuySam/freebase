@@ -290,7 +290,11 @@ export function SettingsWorkspaceWidget({ section }: SettingsWorkspaceWidgetProp
       badges={
         <Chip
           label={
-            settingsQuery.isPending ? 'LOADING' : globalEnabled ? 'ONLINE' : 'PAUSED'
+            settingsQuery.isPending
+              ? 'LOADING'
+              : globalEnabled
+                ? 'ONLINE'
+                : 'PAUSED'
           }
           tone={globalEnabled ? 'neutral' : 'warning'}
           small
@@ -374,7 +378,9 @@ export function SettingsWorkspaceWidget({ section }: SettingsWorkspaceWidgetProp
           <div className={styles.cardTitleBar}>
             <div className={styles.singletonTitleRow}>
               <Text preset="heading-lg">Realtime Engine</Text>
-              <span className={styles.monoBadge}>system_settings.websockets_enabled</span>
+              <span className={styles.monoBadge}>
+                system_settings.websockets_enabled
+              </span>
             </div>
             <span className={styles.endpointHint}>/system/websockets</span>
           </div>
@@ -455,7 +461,9 @@ export function SettingsWorkspaceWidget({ section }: SettingsWorkspaceWidgetProp
             <div className={styles.tableTitleStack}>
               <div className={styles.singletonTitleRow}>
                 <Text preset="heading-lg">Per-Table Broadcasts</Text>
-                <span className={styles.monoBadge}>system_tables.websockets_enabled</span>
+                <span className={styles.monoBadge}>
+                  system_tables.websockets_enabled
+                </span>
               </div>
               <Text preset="body-sm" color="muted">
                 Each table is off by default — opt tables in to broadcast INSERT, UPDATE,

@@ -83,7 +83,10 @@ function generateHexSecret(byteLength = 16): string {
 
 function isTriggerKind(value: string): value is TriggerKind {
   return (
-    value === 'data' || value === 'auth' || value === 'schedule' || value === 'endpoint'
+    value === 'data' ||
+    value === 'auth' ||
+    value === 'schedule' ||
+    value === 'endpoint'
   );
 }
 
@@ -123,7 +126,10 @@ export function CreateTriggerModal({
     [writableTables],
   );
 
-  const activeUsers = useMemo(() => users.filter((u) => u.status === 'active'), [users]);
+  const activeUsers = useMemo(
+    () => users.filter((u) => u.status === 'active'),
+    [users],
+  );
 
   const userOptions = useMemo<SelectOption[]>(
     () =>
@@ -446,7 +452,9 @@ export function CreateTriggerModal({
                 ))}
               </div>
               {authActions.length === 0 ? (
-                <span className={styles.errorText}>Select at least one auth event.</span>
+                <span className={styles.errorText}>
+                  Select at least one auth event.
+                </span>
               ) : null}
             </div>
           ) : null}
@@ -521,7 +529,10 @@ export function CreateTriggerModal({
 
               {endpointAuth === 'secret' ? (
                 <div className={styles.field}>
-                  <label className={styles.label} htmlFor="create-trigger-webhook-secret">
+                  <label
+                    className={styles.label}
+                    htmlFor="create-trigger-webhook-secret"
+                  >
                     Webhook Secret
                   </label>
                   <div className={styles.inputWithAction}>

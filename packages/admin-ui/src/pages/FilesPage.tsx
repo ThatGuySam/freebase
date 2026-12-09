@@ -55,7 +55,8 @@ function matchesCategory(file: SystemFileRecord, category: FileCategory): boolea
   }
   const normalized = file.mime_type.toLowerCase();
   const isImage = normalized.startsWith('image/');
-  const isMedia = normalized.startsWith('audio/') || normalized.startsWith('video/');
+  const isMedia =
+    normalized.startsWith('audio/') || normalized.startsWith('video/');
   if (category === 'image') {
     return isImage;
   }
@@ -127,7 +128,10 @@ export function FilesPage({ fileId, onSelectFile }: FilesPageProps) {
       const normalized = file.mime_type.toLowerCase();
       if (normalized.startsWith('image/')) {
         image += 1;
-      } else if (normalized.startsWith('audio/') || normalized.startsWith('video/')) {
+      } else if (
+        normalized.startsWith('audio/') ||
+        normalized.startsWith('video/')
+      ) {
         media += 1;
       } else {
         doc += 1;
@@ -150,7 +154,9 @@ export function FilesPage({ fileId, onSelectFile }: FilesPageProps) {
       if (trimmedSearch.length === 0) {
         return true;
       }
-      const inFilename = file.original_filename.toLowerCase().includes(trimmedSearch);
+      const inFilename = file.original_filename
+        .toLowerCase()
+        .includes(trimmedSearch);
       const inTitle = (file.title ?? '').toLowerCase().includes(trimmedSearch);
       const inMime = file.mime_type.toLowerCase().includes(trimmedSearch);
       return inFilename || inTitle || inMime;
@@ -222,7 +228,9 @@ export function FilesPage({ fileId, onSelectFile }: FilesPageProps) {
         id: 'file-download-error',
         variant: 'warning',
         message:
-          err instanceof Error ? `Download failed: ${err.message}` : 'Download failed.',
+          err instanceof Error
+            ? `Download failed: ${err.message}`
+            : 'Download failed.',
       });
     } finally {
       setOverlayDownloading(false);
@@ -311,14 +319,7 @@ export function FilesPage({ fileId, onSelectFile }: FilesPageProps) {
           {formatHumanBytes(storageStats.totalBytes)}
         </Text>
       </div>
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          gap: 'var(--space-xs)',
-          flexWrap: 'wrap',
-        }}
-      >
+      <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-xs)', flexWrap: 'wrap' }}>
         {storageStats.localCount > 0 || storageStats.s3Count === 0 ? (
           <Chip label="LOCAL · ./storage" tone="info" small outlined />
         ) : null}
@@ -344,9 +345,7 @@ export function FilesPage({ fileId, onSelectFile }: FilesPageProps) {
       ariaLabel={`Preview ${previewFile.title ?? previewFile.original_filename}`}
       onClose={() => setPreviewFileId(null)}
       headerActions={
-        <div
-          style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--space-xs)' }}
-        >
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--space-xs)' }}>
           <Button
             type="button"
             outlined
@@ -417,11 +416,17 @@ export function FilesPage({ fileId, onSelectFile }: FilesPageProps) {
           <ModuleSidebar
             title="Files"
             tabs={storageStats.hasBothDrivers ? STORAGE_TABS : undefined}
-            activeTab={storageStats.hasBothDrivers ? effectiveStorageFilter : undefined}
+            activeTab={
+              storageStats.hasBothDrivers ? effectiveStorageFilter : undefined
+            }
             onTabChange={
               storageStats.hasBothDrivers
                 ? (nextId) => {
-                    if (nextId === 'all' || nextId === 'local' || nextId === 's3') {
+                    if (
+                      nextId === 'all' ||
+                      nextId === 'local' ||
+                      nextId === 's3'
+                    ) {
                       setStorageFilter(nextId);
                     }
                   }

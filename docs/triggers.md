@@ -271,7 +271,7 @@ When a new row lands in `tasks`, AWS Lambda catches our signed `POST`, verifies 
 
 ### 1. Deploy the Lambda Function URL handler (`index.mjs` / TypeScript)
 
-Create a Node.js 22 Lambda (`nodejs22.x`) with **Function URL** enabled (`Auth type: NONE` — your signing secret handles auth) and set `SIGNING_SECRET` in its environment variables:
+Create a Node 20+ Lambda with **Function URL** enabled (`Auth type: NONE` — your signing secret handles auth) and set `SIGNING_SECRET` in its environment variables:
 
 ```typescript
 import { createHmac, timingSafeEqual } from 'node:crypto';

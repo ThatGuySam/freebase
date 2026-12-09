@@ -80,7 +80,9 @@ function saveViewMode(mode: FilesViewMode): void {
 }
 
 function getDisplayName(file: SystemFileRecord): string {
-  return file.title && file.title.trim().length > 0 ? file.title : file.original_filename;
+  return file.title && file.title.trim().length > 0
+    ? file.title
+    : file.original_filename;
 }
 
 function formatShortDate(iso: string): string {
@@ -91,7 +93,8 @@ function formatShortDate(iso: string): string {
   return date.toLocaleDateString(undefined, {
     month: 'short',
     day: 'numeric',
-    year: date.getFullYear() === new Date().getFullYear() ? undefined : 'numeric',
+    year:
+      date.getFullYear() === new Date().getFullYear() ? undefined : 'numeric',
   });
 }
 
@@ -154,7 +157,9 @@ export function FilesWorkspaceWidget({
         id: 'files-upload',
         variant: 'warning',
         message:
-          err instanceof Error ? `Upload failed: ${err.message}` : 'File upload failed.',
+          err instanceof Error
+            ? `Upload failed: ${err.message}`
+            : 'File upload failed.',
       });
     },
   });
@@ -199,7 +204,9 @@ export function FilesWorkspaceWidget({
         id: 'file-download-error',
         variant: 'warning',
         message:
-          err instanceof Error ? `Download failed: ${err.message}` : 'Download failed.',
+          err instanceof Error
+            ? `Download failed: ${err.message}`
+            : 'Download failed.',
       });
     }
   }, []);
@@ -213,7 +220,8 @@ export function FilesWorkspaceWidget({
     list.sort((a, b) => {
       if (sortRule.fieldId === 'created_at') {
         return (
-          (new Date(a.created_at).getTime() - new Date(b.created_at).getTime()) * dir
+          (new Date(a.created_at).getTime() - new Date(b.created_at).getTime()) *
+          dir
         );
       }
       if (sortRule.fieldId === 'name') {
@@ -251,7 +259,10 @@ export function FilesWorkspaceWidget({
                   {displayName}
                 </span>
                 {hasDistinctTitle ? (
-                  <span className={styles.rowSubname} title={file.original_filename}>
+                  <span
+                    className={styles.rowSubname}
+                    title={file.original_filename}
+                  >
                     {file.original_filename}
                   </span>
                 ) : null}
@@ -406,7 +417,10 @@ export function FilesWorkspaceWidget({
             onClick={() => fileInputRef.current?.click()}
           >
             <span className={styles.buttonInner}>
-              <Icon name={uploadMutation.isPending ? 'loader' : 'plus'} size={14} />
+              <Icon
+                name={uploadMutation.isPending ? 'loader' : 'plus'}
+                size={14}
+              />
               <span>{uploadMutation.isPending ? 'Adding…' : 'New file'}</span>
             </span>
           </Button>
@@ -478,7 +492,10 @@ export function FilesWorkspaceWidget({
             {sortedFiles.map((file) => {
               const isSelected = file.id === activeFileId;
               const displayName = getDisplayName(file);
-              const extension = getFileExtension(file.original_filename, file.mime_type);
+              const extension = getFileExtension(
+                file.original_filename,
+                file.mime_type,
+              );
 
               return (
                 <div
@@ -486,7 +503,9 @@ export function FilesWorkspaceWidget({
                   role="button"
                   tabIndex={0}
                   aria-pressed={isSelected}
-                  className={isSelected ? styles.gridCardSelected : styles.gridCard}
+                  className={
+                    isSelected ? styles.gridCardSelected : styles.gridCard
+                  }
                   onClick={() => onSelectFile(file.id)}
                   onDoubleClick={() => onOpenPreview(file.id)}
                   onKeyDown={(e) => {
