@@ -15,8 +15,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "lint": "eslint packages testing scripts && pnpm --filter @freebase-fun/admin-ui lint:css",
-    "format": "prettier --write \"packages/**/*.{ts,tsx,css}\" \"testing/**/*.ts\" \"scripts/**/*.ts\" \"docs/**/*.md\" \"README.md\" \"TODO.md\" \"CHANGELOG.md\"",
-    "format:check": "prettier --check \"packages/**/*.{ts,tsx,css}\" \"testing/**/*.ts\" \"scripts/**/*.ts\" \"docs/**/*.md\" \"README.md\" \"TODO.md\" \"CHANGELOG.md\"",
+    "format": "eslint --config eslint.style.config.js packages testing scripts --fix",
+    "format:check": "eslint --config eslint.style.config.js packages testing scripts && pnpm --filter @freebase-fun/admin-ui lint:css",
     "docs:generate": "tsx scripts/generate-reference-docs.ts",
     "docs:check": "tsx scripts/generate-reference-docs.ts --check",
     "dev": "pnpm --filter @freebase-fun/server dev",
@@ -25,10 +25,12 @@
     "seed:wipe": "tsx scripts/mvp-seed.ts wipe",
     "start": "pnpm --filter @freebase-fun/server start",
     "db:up": "docker compose -f docker-compose.dev.yml up -d postgres",
-    "db:down": "docker compose -f docker-compose.dev.yml down"
+    "db:down": "docker compose -f docker-compose.dev.yml down",
+    "test:style": "node --test tooling/eslint-layout.test.js"
   },
   "devDependencies": {
     "@eslint/js": "^9.21.0",
+    "@stylistic/eslint-plugin": "~5.10.0",
     "@types/cors": "^2.8.17",
     "@types/express": "^5.0.0",
     "@types/node": "^22.13.5",
@@ -37,9 +39,9 @@
     "eslint": "^9.21.0",
     "eslint-import-resolver-typescript": "^3.8.3",
     "eslint-plugin-boundaries": "^5.0.1",
+    "prettier": "^3.5.2",
     "supertest": "^7.0.0",
     "tsx": "^4.19.3",
-    "prettier": "^3.5.2",
     "typescript": "^5.7.3",
     "typescript-eslint": "^8.25.0",
     "vitest": "^3.0.7"

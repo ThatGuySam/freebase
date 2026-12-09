@@ -4,3 +4,7 @@ coverage/
 storage/
 packages/admin-ui/vendor/
 pnpm-lock.yaml
+# Layout is checked by eslint.style.config.js; preserve authored line breaks.
+**/*.ts
+**/*.tsx
+**/*.md
