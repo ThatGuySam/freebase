@@ -20,6 +20,7 @@ export interface SchemaRelationshipModalProps {
   tables: ManagedTableMetadata[];
   defaultSourceTable?: string;
   defaultTargetTable?: string;
+  defaultSourceColumn?: string;
   onCreated: () => Promise<void> | void;
 }
 
@@ -56,6 +57,7 @@ export function SchemaRelationshipModal({
   tables,
   defaultSourceTable,
   defaultTargetTable,
+  defaultSourceColumn,
   onCreated,
 }: SchemaRelationshipModalProps) {
   const eligibleTables = useMemo(
@@ -124,8 +126,8 @@ export function SchemaRelationshipModal({
     setKind('many-to-one');
     setSourceTable(resolvedSource);
     setTargetTable(resolvedTarget);
-    setSourceColumn(suggestFkColumnName(resolvedTarget));
-    setSourceColumnDirty(false);
+    setSourceColumn(defaultSourceColumn || suggestFkColumnName(resolvedTarget));
+    setSourceColumnDirty(Boolean(defaultSourceColumn));
     setNullable(true);
     setOnDelete('restrict');
     setJunctionTable('');
@@ -137,7 +139,14 @@ export function SchemaRelationshipModal({
     setAllowedTables(resolvedTarget ? [resolvedTarget] : []);
     setBusy(false);
     setError(null);
-  }, [open, eligibleTables, referencableTables, defaultSourceTable, defaultTargetTable]);
+  }, [
+    open,
+    eligibleTables,
+    referencableTables,
+    defaultSourceTable,
+    defaultTargetTable,
+    defaultSourceColumn,
+  ]);
 
   const handleTargetChange = (nextTarget: string) => {
     setTargetTable(nextTarget);

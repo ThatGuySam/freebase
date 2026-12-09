@@ -8,8 +8,11 @@ export * from "./styles/themes";
 export * from "./hooks/useMicRecorder";
 
 // ── Components (L1–L5) ──
-export { FocusPoint } from "./components/containers/FocusPoint";
-export type { FocusPointProps } from "./components/containers/FocusPoint";
+export { FocusPoint, FocusPointOverlay } from "./components/containers/FocusPoint";
+export type {
+  FocusPointProps,
+  FocusPointOverlayProps,
+} from "./components/containers/FocusPoint";
 export { Navigator } from "./components/containers/Navigator";
 export type { NavigatorItem, NavigatorProps } from "./components/containers/Navigator";
 export { SideBar } from "./components/containers/SideBar";
@@ -456,6 +459,14 @@ export { LessonWidget } from "./components/widgets/LessonWidget";
 export type { LessonStep, LessonEntry, LessonWidgetProps } from "./components/widgets/LessonWidget";
 export { ModuleSidebar } from "./components/widgets/ModuleSidebar";
 export type { SidebarRow, ModuleSidebarProps } from "./components/widgets/ModuleSidebar";
+export { ModuleWorkspace } from "./components/widgets/ModuleWorkspace";
+export type { ModuleWorkspaceLayout, ModuleWorkspaceProps } from "./components/widgets/ModuleWorkspace";
+export { RecordFormWidget } from "./components/widgets/RecordFormWidget";
+export type {
+  RecordFieldType,
+  RecordFieldDef,
+  RecordFormWidgetProps,
+} from "./components/widgets/RecordFormWidget";
 export { CollectionTableWidget } from "./components/widgets/CollectionTableWidget";
 export type {
   CollectionTableState,
@@ -583,7 +594,15 @@ export type { UsersTableRow, UsersTableProps } from "./components/inputs/UsersTa
 export { RoleTreeView } from "./components/inputs/RoleTreeView";
 export type { RoleTreeNode, RoleTreeViewProps } from "./components/inputs/RoleTreeView";
 export { PermissionsGrid } from "./components/inputs/PermissionsGrid";
-export type { GridAction, GridPermission, PermissionsGridProps } from "./components/inputs/PermissionsGrid";
+export type {
+  GridAction,
+  GridPermission,
+  PermissionsGridAction,
+  PermissionsGridGroup,
+  PermissionsGridProps,
+} from "./components/inputs/PermissionsGrid";
+export { ViewModeToggle } from "./components/inputs/ViewModeToggle";
+export type { ViewModeOption, ViewModeToggleProps } from "./components/inputs/ViewModeToggle";
 export { RuleEditor } from "./components/inputs/RuleEditor";
 export type { RuleEditorProps } from "./components/inputs/RuleEditor";
 export { ExploreHub } from "./components/widgets/ExploreHub";

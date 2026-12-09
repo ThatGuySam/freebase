@@ -12,18 +12,6 @@ AI Instructions:
 
 # Beta Release (Experimental Open-Source Launch)
 
-### Blank-Machine Dogfood Run & Public Launch
-
-> goal: Before open sourcing, test the published Beta like a brand-new user. Fix critical snags, backlog the rest.
-
-- [x] Bundle and serve the Admin UI in the Docker image (`/system/studio`)
-- [x] Move vendored design system into the repo and rename off Freetalk
-- [x] Connect Cursor over HTTP MCP (`/system/mcp`) and build a tiny demo app
-- [x] Fix every rough edge that trips you up
-- [x] Update MCP & quickstart docs to match Admin Studio + Cursor setup
-- [ ] Flip `freebase-fun/freebase` to Public
-      **Definition of Done:** A stranger can go from zero to a working app in under 5 minutes using cursor.
-
 ### V1 Registry Push & Site Launch
 
 > goal: Cut a stable V1 release once Beta feedback and Dev-to-Prod are solid.
@@ -34,28 +22,28 @@ AI Instructions:
 - [ ] Publish `freebase-mcp` to npm (`npx freebase-mcp`)
 - [ ] Add `SECURITY.md` for private vulnerability reporting
 - [ ] Remove the pre-beta warning from `README.md`
-- [ ] Launch Mktg + Docs Site
-  - [ ] Point `freebase.fun` DNS to AWS Route 53
-  - [ ] Point `freebase.fun` to GitHub Pages
+- [ ] Launch Mktg / Docs Site
+  - [ ] Setup DNS to AWS Route 53
+  - [ ] Point freebase.fun to GitHub Pages
 
 --- ## Backlog ## ---
 
 ### Admin UI Polish
 
 > goal: Check over every part of the UI and improve.
-
-- [ ] Boot up dev on a clean setup and click every Admin UI screen
-  - [ ] Build core Beta screens
-    - [ ] Login
-      - [ ] Optional Clerk `<SignIn />` swap for Admin Studio when configured
-      - [ ] "Request access" flow on invite-only login (emails an admin)
-      - [ ] Full login card redesign polish
-    - [ ] Tables, columns, and links (skip ERD polish for beta)
-    - [ ] Content — table-style data browsing & editing
-    - [ ] Users, roles, and policies
-    - [ ] File management
-    - [ ] System settings
-          **Definition of Done:** Admins can manage tables, rows, files, users, roles, policies, and settings in the browser.
+  - [ ] Login
+    - [ ] Optional Clerk `<SignIn />` swap for Admin Studio when configured
+    - [ ] "Request access" flow on invite-only login (emails an admin)
+    - [ ] Full login card redesign polish
+  - [ ] Content — table-style data browsing & editing
+    - [x] Click-to-edit inline cells & shared column read-only locks (`ui_config` on `system_tables`)
+  - [ ] File management
+  - [ ] Users
+  - [ ] Roles and Policies
+  - [ ] Webhooks
+  - [ ] Settings
+  - [ ] Docs
+        **Definition of Done:** Admins can manage tables, rows, files, users, roles, policies, and settings in the browser.
 
 ### Post-V1 Roadmap
 

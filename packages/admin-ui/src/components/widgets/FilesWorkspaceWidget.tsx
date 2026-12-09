@@ -1,204 +1,619 @@
+import { DataTable, type DataColumn } from '@ds/components/displays/DataTable';
+import {
+  CollectionControls,
+  type CollectionSortField,
+  type CollectionSortRule,
+} from '@ds/components/inputs/CollectionControls';
+import {
+  ViewModeToggle,
+  type ViewModeOption,
+} from '@ds/components/inputs/ViewModeToggle';
 import { Button } from '@ds/components/primitives/Button';
-import { Card } from '@ds/components/primitives/Card';
 import { Chip } from '@ds/components/primitives/Chip';
+import { ConfirmDialog } from '@ds/components/primitives/ConfirmDialog';
 import { DropZone } from '@ds/components/primitives/DropZone';
 import { Icon } from '@ds/components/primitives/Icon';
-import { Notice } from '@ds/components/primitives/Notice';
-import { Reveal } from '@ds/components/primitives/Reveal';
+import { IconButton } from '@ds/components/primitives/IconButton';
 import { Text } from '@ds/components/primitives/Text';
+import { ModuleWorkspace } from '@ds/components/widgets/ModuleWorkspace';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useState } from 'react';
-import { uploadFile } from '../../api/files';
+import { type DragEvent, useCallback, useMemo, useRef, useState } from 'react';
+import { deleteFile, fetchFileContentBlob, uploadFile } from '../../api/files';
 import { queryKeys } from '../../api/query-keys';
 import type { SystemFileRecord } from '../../api/types';
-import { FileQuickPreview } from '../displays/FileQuickPreview';
+import { useNotificationsStore } from '../../state/notifications-store';
+import {
+  FileThumbnail,
+  formatHumanBytes,
+  getFileExtension,
+} from '../displays/FileQuickPreview';
 import styles from './FilesWorkspaceWidget.module.css';
+
+export type FilesViewMode = 'grid' | 'list';
 
 export interface FilesWorkspaceWidgetProps {
   files: SystemFileRecord[];
-  activeFile?: SystemFileRecord;
+  totalFilesCount: number;
+  categoryLabel: string;
+  activeFileId?: string;
   isLoading: boolean;
-  loadError: string | null;
-  onRetryLoad: () => void;
-  uploadOpen: boolean;
-  onToggleUpload: () => void;
-  detailsOpen: boolean;
-  onToggleDetails: () => void;
-  onSelectFile: (fileId: string | undefined) => void;
+  searchQuery: string;
+  onSearchChange: (value: string) => void;
+  onClearFilters: () => void;
+  hasActiveFilters: boolean;
+  onSelectFile: (fileId: string) => void;
+  onOpenPreview: (fileId: string) => void;
+  onDeletedFile: (deletedId: string) => void;
+}
+
+const VIEW_MODE_STORAGE_KEY = 'freebase:files:view-mode';
+
+const SORT_FIELDS: readonly CollectionSortField[] = [
+  { id: 'created_at', label: 'Date', kind: 'date' },
+  { id: 'name', label: 'Name', kind: 'alpha' },
+  { id: 'size_bytes', label: 'Size', kind: 'numeric' },
+];
+
+const VIEW_MODE_OPTIONS: readonly ViewModeOption<FilesViewMode>[] = [
+  { value: 'grid', label: 'Grid view', icon: 'layout-dashboard' },
+  { value: 'list', label: 'List view', icon: 'list' },
+];
+
+function loadViewMode(): FilesViewMode {
+  try {
+    const stored = localStorage.getItem(VIEW_MODE_STORAGE_KEY);
+    if (stored === 'grid' || stored === 'list') {
+      return stored;
+    }
+  } catch {
+    /* ignore storage errors */
+  }
+  return 'grid';
+}
+
+function saveViewMode(mode: FilesViewMode): void {
+  try {
+    localStorage.setItem(VIEW_MODE_STORAGE_KEY, mode);
+  } catch {
+    /* ignore storage errors */
+  }
+}
+
+function getDisplayName(file: SystemFileRecord): string {
+  return file.title && file.title.trim().length > 0
+    ? file.title
+    : file.original_filename;
+}
+
+function formatShortDate(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) {
+    return iso;
+  }
+  return date.toLocaleDateString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    year:
+      date.getFullYear() === new Date().getFullYear() ? undefined : 'numeric',
+  });
 }
 
 export function FilesWorkspaceWidget({
   files,
-  activeFile,
+  totalFilesCount,
+  categoryLabel,
+  activeFileId,
   isLoading,
-  loadError,
-  onRetryLoad,
-  uploadOpen,
-  onToggleUpload,
-  detailsOpen,
-  onToggleDetails,
+  searchQuery,
+  onSearchChange,
+  onClearFilters,
+  hasActiveFilters,
   onSelectFile,
+  onOpenPreview,
+  onDeletedFile,
 }: FilesWorkspaceWidgetProps) {
   const queryClient = useQueryClient();
-  const [uploadError, setUploadError] = useState<string | null>(null);
-  const [lastLoadError, setLastLoadError] = useState('');
-  const [lastUploadError, setLastUploadError] = useState('');
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const dragDepthRef = useRef(0);
 
-  useEffect(() => {
-    if (loadError) {
-      setLastLoadError(loadError);
-    }
-  }, [loadError]);
+  const [sortRule, setSortRule] = useState<CollectionSortRule | null>({
+    fieldId: 'created_at',
+    direction: 'desc',
+  });
+  const [viewMode, setViewMode] = useState<FilesViewMode>(loadViewMode);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<SystemFileRecord | null>(null);
 
-  useEffect(() => {
-    if (uploadError) {
-      setLastUploadError(uploadError);
-    }
-  }, [uploadError]);
+  const handleViewModeChange = (nextMode: FilesViewMode) => {
+    setViewMode(nextMode);
+    saveViewMode(nextMode);
+  };
 
   const uploadMutation = useMutation({
     mutationFn: async (incomingFiles: File[]) => {
-      let latestUploaded: SystemFileRecord | undefined;
+      const uploaded: SystemFileRecord[] = [];
       for (const item of incomingFiles) {
-        latestUploaded = await uploadFile({ file: item });
+        uploaded.push(await uploadFile({ file: item }));
       }
-      return latestUploaded;
+      return uploaded;
     },
-    onMutate: () => {
-      setUploadError(null);
-    },
-    onSuccess: async (latestUploaded) => {
+    onSuccess: async (uploaded) => {
       await queryClient.invalidateQueries({ queryKey: queryKeys.files() });
-      if (latestUploaded) {
-        onSelectFile(latestUploaded.id);
+      const latest = uploaded.at(-1);
+      if (latest) {
+        onSelectFile(latest.id);
       }
+      useNotificationsStore.getState().pushNotification({
+        id: 'files-upload',
+        variant: 'info',
+        message:
+          uploaded.length === 1 && latest
+            ? `Uploaded ${latest.original_filename}.`
+            : `Uploaded ${uploaded.length} files.`,
+      });
     },
     onError: (err: unknown) => {
-      setUploadError(err instanceof Error ? err.message : 'File upload failed.');
+      useNotificationsStore.getState().pushNotification({
+        id: 'files-upload',
+        variant: 'warning',
+        message:
+          err instanceof Error
+            ? `Upload failed: ${err.message}`
+            : 'File upload failed.',
+      });
     },
   });
 
-  const localCount = files.filter((item) => item.storage === 'local').length;
-  const s3Count = files.filter((item) => item.storage === 's3').length;
-  const showDropZone = uploadOpen || files.length === 0;
+  const deleteMutation = useMutation({
+    mutationFn: (target: SystemFileRecord) => deleteFile(target.id),
+    onSuccess: async (_data, target) => {
+      await queryClient.invalidateQueries({ queryKey: queryKeys.files() });
+      onDeletedFile(target.id);
+      setDeleteTarget(null);
+      useNotificationsStore.getState().pushNotification({
+        id: 'file-delete',
+        variant: 'info',
+        message: `Deleted ${target.original_filename}.`,
+      });
+    },
+    onError: (err: unknown) => {
+      useNotificationsStore.getState().pushNotification({
+        id: 'file-delete',
+        variant: 'warning',
+        message:
+          err instanceof Error
+            ? `Failed to delete file: ${err.message}`
+            : 'Failed to delete file.',
+      });
+    },
+  });
 
-  const summaryParts: string[] = [
-    `${files.length} ${files.length === 1 ? 'file' : 'files'}`,
-  ];
-  if (localCount > 0) {
-    summaryParts.push('Local dev disk ./storage');
-  }
-  if (s3Count > 0) {
-    summaryParts.push(`${s3Count} on S3`);
-  }
+  const handleDownload = useCallback(async (file: SystemFileRecord) => {
+    try {
+      const blob = await fetchFileContentBlob(file.id, true);
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = file.original_filename;
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err: unknown) {
+      useNotificationsStore.getState().pushNotification({
+        id: 'file-download-error',
+        variant: 'warning',
+        message:
+          err instanceof Error
+            ? `Download failed: ${err.message}`
+            : 'Download failed.',
+      });
+    }
+  }, []);
+
+  const sortedFiles = useMemo(() => {
+    if (!sortRule) {
+      return files;
+    }
+    const dir = sortRule.direction === 'asc' ? 1 : -1;
+    const list = [...files];
+    list.sort((a, b) => {
+      if (sortRule.fieldId === 'created_at') {
+        return (
+          (new Date(a.created_at).getTime() - new Date(b.created_at).getTime()) *
+          dir
+        );
+      }
+      if (sortRule.fieldId === 'name') {
+        return (
+          getDisplayName(a).localeCompare(getDisplayName(b), undefined, {
+            sensitivity: 'base',
+          }) * dir
+        );
+      }
+      if (sortRule.fieldId === 'size_bytes') {
+        return (Number(a.size_bytes) - Number(b.size_bytes)) * dir;
+      }
+      return 0;
+    });
+    return list;
+  }, [files, sortRule]);
+
+  const tableColumns = useMemo<DataColumn<SystemFileRecord>[]>(
+    () => [
+      {
+        key: 'name',
+        label: 'Name',
+        cellClassName: styles.tdName,
+        render: (file) => {
+          const displayName = getDisplayName(file);
+          const hasDistinctTitle =
+            file.title !== null &&
+            file.title.trim().length > 0 &&
+            file.title.trim() !== file.original_filename;
+          return (
+            <div className={styles.nameCell}>
+              <FileThumbnail file={file} size="sm" fit="cover" />
+              <div className={styles.nameStack}>
+                <span className={styles.rowTitle} title={displayName}>
+                  {displayName}
+                </span>
+                {hasDistinctTitle ? (
+                  <span
+                    className={styles.rowSubname}
+                    title={file.original_filename}
+                  >
+                    {file.original_filename}
+                  </span>
+                ) : null}
+              </div>
+            </div>
+          );
+        },
+      },
+      {
+        key: 'mime_type',
+        label: 'Type',
+        cellClassName: styles.tdMono,
+        render: (file) => file.mime_type,
+      },
+      {
+        key: 'size_bytes',
+        label: 'Size',
+        cellClassName: styles.tdMuted,
+        render: (file) => formatHumanBytes(file.size_bytes),
+      },
+      {
+        key: 'storage',
+        label: 'Storage',
+        render: (file) => (
+          <Chip
+            label={file.storage === 'local' ? 'LOCAL' : 'S3'}
+            tone={file.storage === 'local' ? 'info' : 'neutral'}
+            small
+            outlined
+          />
+        ),
+      },
+      {
+        key: 'created_at',
+        label: 'Created',
+        cellClassName: styles.tdMuted,
+        render: (file) => formatShortDate(file.created_at),
+      },
+      {
+        key: 'actions',
+        label: 'Actions',
+        align: 'right',
+        width: '112px',
+        render: (file) => {
+          const displayName = getDisplayName(file);
+          return (
+            <div
+              className={styles.rowActionGroup}
+              onClick={(e) => e.stopPropagation()}
+              onDoubleClick={(e) => e.stopPropagation()}
+            >
+              <IconButton
+                icon="eye"
+                size="sm"
+                variant="ghost"
+                label={`Preview ${displayName}`}
+                onClick={() => onOpenPreview(file.id)}
+              />
+              <IconButton
+                icon="download"
+                size="sm"
+                variant="ghost"
+                label={`Download ${displayName}`}
+                onClick={() => {
+                  void handleDownload(file);
+                }}
+              />
+              <IconButton
+                icon="trash-2"
+                size="sm"
+                variant="ghost"
+                label={`Delete ${displayName}`}
+                onClick={() => setDeleteTarget(file)}
+              />
+            </div>
+          );
+        },
+      },
+    ],
+    [handleDownload, onOpenPreview],
+  );
+
+  const handleDragEnter = (e: DragEvent<HTMLDivElement>) => {
+    if (!e.dataTransfer.types.includes('Files')) {
+      return;
+    }
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setIsDraggingFiles(true);
+  };
+
+  const handleDragOver = (e: DragEvent<HTMLDivElement>) => {
+    if (!e.dataTransfer.types.includes('Files')) {
+      return;
+    }
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+  };
+
+  const handleDragLeave = (e: DragEvent<HTMLDivElement>) => {
+    if (!e.dataTransfer.types.includes('Files')) {
+      return;
+    }
+    e.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setIsDraggingFiles(false);
+    }
+  };
+
+  const handleDrop = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    dragDepthRef.current = 0;
+    setIsDraggingFiles(false);
+    const dropped = Array.from(e.dataTransfer.files);
+    if (dropped.length > 0 && !uploadMutation.isPending) {
+      uploadMutation.mutate(dropped);
+    }
+  };
 
   return (
-    <div className={styles.workspace}>
-      <div className={styles.topBar}>
-        <div className={styles.titleGroup}>
-          <Text preset="heading-xl">
-            {activeFile
-              ? activeFile.title && activeFile.title.trim().length > 0
-                ? activeFile.title
-                : activeFile.original_filename
-              : 'Files'}
-          </Text>
-          <div className={styles.summaryRow}>
-            <Text preset="body-sm" color="muted">
-              {summaryParts.join(' · ')}
-            </Text>
-            {activeFile ? (
-              <Chip
-                label={activeFile.storage === 'local' ? 'LOCAL · ./storage' : 'S3'}
-                tone={activeFile.storage === 'local' ? 'info' : 'neutral'}
-                small
-                outlined
-              />
-            ) : null}
-          </div>
-        </div>
+    <div
+      className={styles.workspace}
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        className={styles.hiddenFileInput}
+        onChange={(e) => {
+          const picked = e.target.files ? Array.from(e.target.files) : [];
+          if (picked.length > 0) {
+            uploadMutation.mutate(picked);
+          }
+          e.target.value = '';
+        }}
+      />
 
-        <div className={styles.topActions}>
-          {activeFile ? (
-            <Button type="button" outlined={!detailsOpen} small onClick={onToggleDetails}>
-              <span className={styles.buttonInner}>
-                <Icon name="layers" size={14} />
-                <span>{detailsOpen ? 'Hide details' : 'Details'}</span>
-              </span>
-            </Button>
-          ) : null}
-          <Button type="button" outlined={!uploadOpen} small onClick={onToggleUpload}>
+      <ModuleWorkspace
+        layout="padded"
+        title={categoryLabel}
+        count={`${sortedFiles.length} ${sortedFiles.length === 1 ? 'file' : 'files'}`}
+        actions={
+          <Button
+            type="button"
+            small
+            disabled={uploadMutation.isPending}
+            onClick={() => fileInputRef.current?.click()}
+          >
             <span className={styles.buttonInner}>
-              <Icon name="upload" size={14} />
-              <span>{uploadOpen ? 'Hide uploader' : 'Upload files'}</span>
+              <Icon
+                name={uploadMutation.isPending ? 'loader' : 'plus'}
+                size={14}
+              />
+              <span>{uploadMutation.isPending ? 'Adding…' : 'New file'}</span>
             </span>
           </Button>
-        </div>
-      </div>
-
-      <Reveal open={Boolean(loadError)} spaced="lg">
-        <Notice type="danger" title="Failed to load files">
-          <div className={styles.summaryRow}>
-            <Text preset="body-sm">{loadError ?? lastLoadError}</Text>
-            <Button type="button" outlined small onClick={onRetryLoad}>
-              Retry
-            </Button>
-          </div>
-        </Notice>
-      </Reveal>
-
-      <Reveal open={showDropZone} spaced="lg">
-        <div className={styles.uploadSection}>
-          <Reveal open={Boolean(uploadError)}>
-            <div className={styles.uploadErrorWrap}>
-              <Notice type="danger" title="Upload failed">
-                <Text preset="body-sm">{uploadError ?? lastUploadError}</Text>
-              </Notice>
-            </div>
-          </Reveal>
-          <DropZone
-            multiple
-            disabled={uploadMutation.isPending}
-            label={
-              uploadMutation.isPending
-                ? 'Uploading to storage…'
-                : 'Drop files here or click to upload'
-            }
-            hint="Multipart upload to POST /system/files/upload"
-            onFiles={(selected) => {
-              uploadMutation.mutate(selected);
+        }
+        toolbar={
+          <CollectionControls
+            search={{
+              value: searchQuery,
+              onChange: onSearchChange,
+              placeholder: 'Search files…',
+              label: 'Search files',
+            }}
+            sort={{
+              value: sortRule,
+              fields: SORT_FIELDS,
+              onChange: setSortRule,
+              label: 'Sort files',
             }}
           />
-        </div>
-      </Reveal>
+        }
+        toolbarEnd={
+          <ViewModeToggle
+            options={VIEW_MODE_OPTIONS}
+            value={viewMode}
+            onChange={handleViewModeChange}
+          />
+        }
+      >
+        {isLoading ? (
+          <div className={styles.emptyState}>
+            <Icon name="loader" size={22} color="var(--fg-muted)" />
+            <Text preset="body-sm" color="muted">
+              Loading files…
+            </Text>
+          </div>
+        ) : totalFilesCount === 0 ? (
+          <div className={styles.emptyDropWrap}>
+            <DropZone
+              multiple
+              disabled={uploadMutation.isPending}
+              label={
+                uploadMutation.isPending
+                  ? 'Adding to storage…'
+                  : 'Drop files here or click to add'
+              }
+              hint="Images, audio, video, PDFs, or any document"
+              onFiles={(selected) => {
+                uploadMutation.mutate(selected);
+              }}
+            />
+          </div>
+        ) : sortedFiles.length === 0 ? (
+          <div className={styles.emptyState}>
+            <span className={styles.emptyIconCircle} aria-hidden>
+              <Icon name="folder-open" size={22} color="var(--fg-muted)" />
+            </span>
+            <Text preset="label-base">No files match the current filter</Text>
+            <Text preset="body-sm" color="muted">
+              Try a different search term or switch categories.
+            </Text>
+            {hasActiveFilters ? (
+              <Button type="button" outlined small onClick={onClearFilters}>
+                Clear filters
+              </Button>
+            ) : null}
+          </div>
+        ) : viewMode === 'grid' ? (
+          <div className={styles.grid}>
+            {sortedFiles.map((file) => {
+              const isSelected = file.id === activeFileId;
+              const displayName = getDisplayName(file);
+              const extension = getFileExtension(
+                file.original_filename,
+                file.mime_type,
+              );
 
-      {isLoading ? (
-        <div className={styles.mainStage}>
-          <Card>
-            <div className={styles.emptySelection}>
-              <Icon name="loader" size={22} color="var(--fg-muted)" />
-              <Text preset="body-sm" color="muted">
-                Loading files…
-              </Text>
-            </div>
-          </Card>
-        </div>
-      ) : activeFile ? (
-        <div className={styles.mainStage}>
-          <FileQuickPreview file={activeFile} />
-        </div>
-      ) : files.length > 0 ? (
-        <div className={styles.mainStage}>
-          <Card>
-            <div className={styles.emptySelection}>
-              <Icon name="folder" size={22} color="var(--fg-muted)" />
-              <Text preset="body-sm" color="muted">
-                Select a file from the sidebar to inspect its preview and metadata.
-              </Text>
-            </div>
-          </Card>
+              return (
+                <div
+                  key={file.id}
+                  role="button"
+                  tabIndex={0}
+                  aria-pressed={isSelected}
+                  className={
+                    isSelected ? styles.gridCardSelected : styles.gridCard
+                  }
+                  onClick={() => onSelectFile(file.id)}
+                  onDoubleClick={() => onOpenPreview(file.id)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      onSelectFile(file.id);
+                    }
+                  }}
+                >
+                  <div className={styles.cardThumbBox}>
+                    <FileThumbnail file={file} size="md" fit="cover" />
+                    <div
+                      className={styles.cardQuickActions}
+                      onClick={(e) => e.stopPropagation()}
+                      onDoubleClick={(e) => e.stopPropagation()}
+                    >
+                      <button
+                        type="button"
+                        className={styles.quickActionBtn}
+                        aria-label={`Preview ${displayName}`}
+                        title="Preview"
+                        onClick={() => onOpenPreview(file.id)}
+                      >
+                        <Icon name="eye" size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        className={styles.quickActionBtn}
+                        aria-label={`Download ${displayName}`}
+                        title="Download"
+                        onClick={() => {
+                          void handleDownload(file);
+                        }}
+                      >
+                        <Icon name="download" size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        className={styles.quickActionBtn}
+                        aria-label={`Delete ${displayName}`}
+                        title="Delete"
+                        onClick={() => setDeleteTarget(file)}
+                      >
+                        <Icon name="trash-2" size={13} />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className={styles.cardBody}>
+                    <span className={styles.cardTitle} title={displayName}>
+                      {displayName}
+                    </span>
+                    <span className={styles.cardSubtitle}>
+                      {formatHumanBytes(file.size_bytes)} · {extension} ·{' '}
+                      {formatShortDate(file.created_at)}
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <DataTable<SystemFileRecord>
+            columns={tableColumns}
+            rows={sortedFiles}
+            rowKey={(file) => file.id}
+            activeRowKey={activeFileId}
+            onRowClick={(file) => onSelectFile(file.id)}
+            onRowDoubleClick={(file) => onOpenPreview(file.id)}
+          />
+        )}
+      </ModuleWorkspace>
+
+      {isDraggingFiles ? (
+        <div className={styles.dragOverlay} aria-live="polite">
+          <div className={styles.dragOverlayCard}>
+            <span className={styles.dragOverlayIcon} aria-hidden>
+              <Icon name="upload-cloud" size={28} />
+            </span>
+            <Text preset="heading-lg">Drop files to add</Text>
+            <Text preset="body-sm" color="muted">
+              Release to add to Freebase storage
+            </Text>
+          </div>
         </div>
       ) : null}
+
+      <ConfirmDialog
+        open={Boolean(deleteTarget)}
+        onOpenChange={(open) => {
+          if (!open) {
+            setDeleteTarget(null);
+          }
+        }}
+        title="Delete file?"
+        description={
+          deleteTarget
+            ? `Permanently delete "${deleteTarget.original_filename}" from ${deleteTarget.storage === 'local' ? 'local ./storage' : 'S3'} and system_files? This cannot be undone.`
+            : ''
+        }
+        confirmLabel="Delete file"
+        variant="destructive"
+        onConfirm={async () => {
+          if (deleteTarget) {
+            await deleteMutation.mutateAsync(deleteTarget);
+          }
+        }}
+      />
     </div>
   );
 }

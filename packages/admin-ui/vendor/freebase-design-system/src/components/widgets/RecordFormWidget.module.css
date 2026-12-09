@@ -1,0 +1,145 @@
+.form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-md);
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-sm) var(--space-md);
+  width: 100%;
+}
+
+.fieldFull {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.fieldHalf {
+  grid-column: span 1;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.labelRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-xs);
+}
+
+.label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.lockBadge {
+  display: inline-flex;
+  align-items: center;
+  color: var(--fg-subdued);
+  opacity: 0.75;
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+}
+
+.textarea {
+  min-height: 92px;
+  resize: vertical;
+}
+
+.inertInput {
+  background: var(--bg-subtle);
+  border-color: var(--border-subtle);
+  color: var(--fg-subdued);
+  cursor: default;
+}
+
+.inertInput:focus,
+.inertInput:focus-within {
+  border-color: var(--border-default);
+  box-shadow: none;
+}
+
+.inertBox {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-xs);
+  min-height: 32px;
+  padding: 4px 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  box-sizing: border-box;
+}
+
+.boolBox {
+  display: flex;
+  align-items: center;
+  min-height: 32px;
+}
+
+.copyBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg-subdued);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: color 120ms ease, background-color 120ms ease;
+}
+
+.copyBtn:hover {
+  color: var(--fg-default);
+  background: var(--bg-normal);
+}
+
+.hintText {
+  font-size: var(--font-size-xs);
+  color: var(--fg-subdued);
+}
+
+.errorText {
+  font-size: var(--font-size-xs);
+  color: var(--semantic-danger);
+}
+
+.footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-sm);
+  padding-top: var(--space-xs);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.footerExtra {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-xs);
+}
+
+.footerActions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-xs);
+  margin-left: auto;
+}

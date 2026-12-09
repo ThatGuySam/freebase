@@ -5,6 +5,7 @@ import type {
   SingleResponse,
   SystemSettingsRecord,
   SystemTableSwitchRecord,
+  TableUiConfig,
 } from './types';
 
 export async function fetchSettings(): Promise<SystemSettingsRecord> {
@@ -38,6 +39,20 @@ export async function updateTableSwitch(
     {
       method: 'PATCH',
       body: { websockets_enabled: websocketsEnabled },
+    },
+  );
+  return res.data;
+}
+
+export async function updateTableUiConfig(
+  id: string,
+  uiConfig: TableUiConfig,
+): Promise<SystemTableSwitchRecord> {
+  const res = await apiRequest<SingleResponse<SystemTableSwitchRecord>>(
+    `/system/tables/${encodeURIComponent(id)}`,
+    {
+      method: 'PATCH',
+      body: { ui_config: uiConfig },
     },
   );
   return res.data;

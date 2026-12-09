@@ -53,6 +53,7 @@ Before writing a line, ask: *would a technical co-founder actually say this out 
     - General Purpose implementations that are modular & extensible.
   - We don't have to build everything today. But today's work sets the foundation for tomorrow.
 - **Plan for the UX. The User Story.** State the dev ex. Make sure it's good.
+- **NEVER delete anything on GitHub.** Only delete local branches; leave remote cleanup to the user.
 
 ## Hypothetical Examples of Good vs Bad Writing
 

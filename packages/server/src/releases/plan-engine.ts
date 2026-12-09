@@ -537,6 +537,27 @@ function diffRealtime(
       });
     }
   }
+
+  const allUiTables = Array.from(
+    new Set([
+      ...Object.keys(current.tableUiConfigs ?? {}),
+      ...Object.keys(desired.tableUiConfigs ?? {}),
+    ]),
+  ).sort(compareLex);
+
+  for (const tableName of allUiTables) {
+    const curUi = current.tableUiConfigs?.[tableName] ?? {};
+    const desUi = desired.tableUiConfigs?.[tableName] ?? {};
+    if (JSON.stringify(curUi) !== JSON.stringify(desUi)) {
+      changes.push({
+        kind: 'table_ui_config',
+        action: 'update',
+        target: `tableUiConfigs.${tableName}`,
+        destructive: false,
+        details: { from: curUi, to: desUi },
+      });
+    }
+  }
 }
 
 function diffTriggers(

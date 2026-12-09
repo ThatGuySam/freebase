@@ -80,6 +80,66 @@ export interface PolymorphicRelationConfig {
 export type RelationSchema =
   ManyToOneRelation | OneToManyRelation | ManyToManyRelation | PolymorphicRelation;
 
+export interface TableUiConfig {
+  readonlyColumns?: string[];
+  [key: string]: unknown;
+}
+
+export function normalizeTableUiConfig(raw: unknown): TableUiConfig {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {};
+  }
+  const obj = raw as Record<string, unknown>;
+  const result: TableUiConfig = {};
+  for (const [key, value] of Object.entries(obj)) {
+    if (key === 'readonlyColumns') {
+      if (Array.isArray(value)) {
+        const cleaned = Array.from(
+          new Set(
+            value
+              .filter((item): item is string => typeof item === 'string')
+              .map((item) => item.trim())
+              .filter((item) => item.length > 0),
+          ),
+        );
+        if (cleaned.length > 0) {
+          result.readonlyColumns = cleaned;
+        }
+      }
+    } else if (value !== undefined) {
+      result[key] = value;
+    }
+  }
+  return result;
+}
+
+export function validateTableUiConfigInput(
+  raw: unknown,
+): { ok: true; value: TableUiConfig } | { ok: false; message: string } {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {
+      ok: false,
+      message: 'Column "ui_config" on table "system_tables" must be a JSON object',
+    };
+  }
+  const obj = raw as Record<string, unknown>;
+  if (obj.readonlyColumns !== undefined) {
+    if (
+      !Array.isArray(obj.readonlyColumns) ||
+      obj.readonlyColumns.some(
+        (item) => typeof item !== 'string' || item.trim().length === 0,
+      )
+    ) {
+      return {
+        ok: false,
+        message:
+          'Column "ui_config.readonlyColumns" on table "system_tables" must be an array of non-empty strings',
+      };
+    }
+  }
+  return { ok: true, value: normalizeTableUiConfig(obj) };
+}
+
 export interface TableSchema {
   name: string;
   schemaName: string;
@@ -88,7 +148,9 @@ export interface TableSchema {
   isSystem: boolean;
   isView: boolean;
   isInternal: boolean; // true for system_sessions, system_password_resets, system_identities, system_auth_codes, system_relations
+  systemTableId?: string;
   websocketsEnabled?: boolean;
+  uiConfig?: TableUiConfig;
   primaryKey: string[];
   columns: ReadonlyMap<string, ColumnSchema>;
   foreignKeys: ForeignKeyMetadata[];

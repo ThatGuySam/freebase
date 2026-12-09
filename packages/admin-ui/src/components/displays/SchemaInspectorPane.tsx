@@ -7,10 +7,10 @@ import { Icon } from '@ds/components/primitives/Icon';
 import { IconButton } from '@ds/components/primitives/IconButton';
 import { Notice } from '@ds/components/primitives/Notice';
 import { Select, type SelectOption } from '@ds/components/primitives/Select';
+import { Tooltip } from '@ds/components/primitives/Tooltip';
 import { useEffect, useMemo, useState } from 'react';
 import { FreebaseApiError } from '../../api/client';
 import {
-  deleteField,
   deleteRelationship,
   deleteTable,
   updateRelationship,
@@ -31,8 +31,6 @@ export interface SchemaInspectorPaneProps {
   allTables: ManagedTableMetadata[];
   warnings: SchemaWarning[];
   onOpenTableData: (tableName: string) => void;
-  onAddColumn: () => void;
-  onEditColumn: (column: ManagedColumnMetadata) => void;
   onOpenRelationshipModal: (sourceTable: string) => void;
   onSchemaChanged: () => Promise<void>;
   onTableDeleted: (deletedTable: string) => void;
@@ -74,8 +72,6 @@ export function SchemaInspectorPane({
   allTables,
   warnings,
   onOpenTableData,
-  onAddColumn,
-  onEditColumn,
   onOpenRelationshipModal,
   onSchemaChanged,
   onTableDeleted,
@@ -85,9 +81,6 @@ export function SchemaInspectorPane({
   const isUserTable = !table.isSystem && !table.isView;
 
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-
-  // Column Drop confirmation state
-  const [pendingColDrop, setPendingColDrop] = useState<string | null>(null);
 
   // Relationship Delete confirmation state
   const [pendingRelDelete, setPendingRelDelete] =
@@ -105,23 +98,12 @@ export function SchemaInspectorPane({
 
   useEffect(() => {
     setErrorMessage(null);
-    setPendingColDrop(null);
     setPendingRelDelete(null);
     setEditingPolyName(null);
     setPolyDraftTargets([]);
     setPolySaveBusy(false);
     setConfirmDropTableOpen(false);
   }, [table.name]);
-
-  const fkByColumn = useMemo(() => {
-    const map = new Map<string, ManagedForeignKeyMetadata>();
-    for (const fk of table.foreignKeys) {
-      for (const colName of fk.columns) {
-        map.set(colName, fk);
-      }
-    }
-    return map;
-  }, [table.foreignKeys]);
 
   const columnMap = useMemo(() => {
     const map = new Map<string, ManagedColumnMetadata>();
@@ -166,24 +148,6 @@ export function SchemaInspectorPane({
       return false;
     }
     return !fk.columns.some((colName) => columnMap.get(colName)?.isSystem === true);
-  };
-
-  const handleConfirmColumnDrop = async () => {
-    if (!pendingColDrop) {
-      return;
-    }
-    const targetCol = pendingColDrop;
-    setErrorMessage(null);
-    try {
-      await deleteField(table.name, targetCol, {
-        confirmDelete: true,
-      });
-      setPendingColDrop(null);
-      await onSchemaChanged();
-    } catch (err) {
-      setPendingColDrop(null);
-      setErrorMessage(err instanceof Error ? err.message : 'Failed to delete column.');
-    }
   };
 
   const handleUpdateFkOnDelete = async (
@@ -340,82 +304,7 @@ export function SchemaInspectorPane({
         </Notice>
       ) : null}
 
-      {/* 1. Columns */}
-      <section className={styles.section}>
-        <div className={styles.sectionHeader}>
-          <h4 className={styles.sectionTitle}>
-            <Icon name="code" size={13} />
-            <span>Columns ({table.columns.length})</span>
-          </h4>
-          {editable ? (
-            <Button kind="info" outlined small onClick={onAddColumn}>
-              <span className={styles.btnInline}>
-                <Icon name="plus" size={12} />
-                <span>Add column</span>
-              </span>
-            </Button>
-          ) : null}
-        </div>
-
-        <div className={styles.list}>
-          {table.columns.map((col) => {
-            const fk = fkByColumn.get(col.name);
-            const canModifyCol = editable && !col.isPrimaryKey && !col.isSystem;
-            return (
-              <div key={col.name} className={styles.colItem}>
-                <div className={styles.colTopRow}>
-                  <span className={styles.colName}>{col.name}</span>
-                  {canModifyCol ? (
-                    <div className={styles.colActions}>
-                      <IconButton
-                        icon="edit-2"
-                        size="sm"
-                        variant="ghost"
-                        label={`Edit column ${col.name}`}
-                        onClick={() => onEditColumn(col)}
-                      />
-                      <IconButton
-                        icon="trash-2"
-                        size="sm"
-                        variant="ghost"
-                        label={`Delete column ${col.name}`}
-                        onClick={() => setPendingColDrop(col.name)}
-                      />
-                    </div>
-                  ) : null}
-                </div>
-                <div className={styles.colTypeRow}>
-                  <span className={styles.colType}>
-                    {fk
-                      ? `${col.type} → ${fk.referencedTable}`
-                      : col.isEnum && col.enumValues
-                        ? `enum (${col.enumValues.join(' | ')})`
-                        : col.type}
-                  </span>
-                </div>
-                <div className={styles.tagsRow}>
-                  {col.isPrimaryKey ? <Chip small label="PK" tone="primary" /> : null}
-                  {fk ? <Chip small label="FK" tone="warning" /> : null}
-                  {col.unique && !col.isPrimaryKey ? (
-                    <Chip small label="unique" tone="info" outlined />
-                  ) : null}
-                  {col.indexed && !col.isPrimaryKey ? (
-                    <Chip small label="indexed" tone="neutral" outlined />
-                  ) : null}
-                  {col.nullable ? (
-                    <Chip small label="nullable" tone="neutral" outlined />
-                  ) : null}
-                  {col.isSystem ? (
-                    <Chip small label="system" tone="neutral" outlined />
-                  ) : null}
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      </section>
-
-      {/* 2. Relationships & Foreign Keys */}
+      {/* 1. Relationships & Foreign Keys */}
       <section className={styles.section}>
         <div className={styles.sectionHeader}>
           <h4 className={styles.sectionTitle}>
@@ -486,7 +375,24 @@ export function SchemaInspectorPane({
                       })
                     }
                   />
-                ) : null}
+                ) : (
+                  <Tooltip
+                    side="left"
+                    content={
+                      table.isView
+                        ? 'Read-only view — relationships cannot be deleted'
+                        : 'Built-in system relationship — cannot be deleted'
+                    }
+                  >
+                    <IconButton
+                      icon="trash-2"
+                      size="sm"
+                      variant="ghost"
+                      disabled
+                      label="Built-in system relationship cannot be deleted"
+                    />
+                  </Tooltip>
+                )}
               </div>
               <p className={styles.relSubtle}>{fk.constraintName}</p>
               <div className={styles.relRuleRow}>
@@ -623,7 +529,21 @@ export function SchemaInspectorPane({
               <span className={styles.relPath}>
                 {rel.name} → {rel.targetTable}
               </span>
-              <Chip small label="M2M" tone="primary" outlined />
+              <div className={styles.relActions}>
+                <Chip small label="M2M" tone="primary" outlined />
+                <Tooltip
+                  side="left"
+                  content={`Managed via ${rel.junctionTable} — delete its FK there to unlink`}
+                >
+                  <IconButton
+                    icon="trash-2"
+                    size="sm"
+                    variant="ghost"
+                    disabled
+                    label={`Managed via ${rel.junctionTable}`}
+                  />
+                </Tooltip>
+              </div>
             </div>
             <p className={styles.relSubtle}>via {rel.junctionTable}</p>
           </div>
@@ -676,25 +596,6 @@ export function SchemaInspectorPane({
           </div>
         </section>
       ) : null}
-
-      {/* Column Drop ConfirmDialog */}
-      <ConfirmDialog
-        open={pendingColDrop !== null}
-        onOpenChange={(open) => {
-          if (!open) {
-            setPendingColDrop(null);
-          }
-        }}
-        variant="destructive"
-        title={pendingColDrop ? `Drop column "${pendingColDrop}"?` : 'Drop column?'}
-        description={
-          pendingColDrop
-            ? `Permanently delete column "${pendingColDrop}" and all of its stored values from "${table.name}"?`
-            : undefined
-        }
-        confirmLabel="Delete column"
-        onConfirm={handleConfirmColumnDrop}
-      />
 
       {/* Relationship Delete Dialog (supports dropColumn checkbox + 409 confirmDelete) */}
       <Dialog

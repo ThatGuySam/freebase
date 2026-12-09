@@ -68,7 +68,7 @@ export function ErdIndexEditor({
         small
         value={selectedFields}
         options={options}
-        placeholder="Select fields…"
+        placeholder="Select columns…"
         onSelect={handleSelectField}
         onRemove={handleRemoveField}
       />

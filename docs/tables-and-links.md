@@ -1,6 +1,15 @@
 # Tables, Columns & Relationships
 
-Bring an existing Postgres database or build your schema over HTTP — both create standard Postgres tables, columns, constraints, and indexes. There is no shadow metadata file to drift out of sync: edit tables through `/system/schema/*` or straight in `psql`, and the server keeps REST routes and OpenAPI docs aligned without restarting.
+Bring an existing Postgres database or build your schema over HTTP — both create standard Postgres tables, columns, constraints, and indexes.
+
+### Why There Is No Shadow `system_columns` Table
+
+Freebase has **no shadow copy of your columns**. Postgres itself is the only source of truth:
+
+- When you add, rename, or delete a column in Freebase, the API edits the real Postgres table directly.
+- When the server boots or refreshes, it asks Postgres what tables and columns exist right now and builds the REST API and OpenAPI docs from that.
+- Freebase only keeps extra `system_*` tables for things Postgres does not track natively — like permissions (`system_policies`), polymorphic links (`system_relations`), or per-table switches and Studio UI settings (`system_tables`).
+- **End result:** Nothing drifts out of sync, and you can point Freebase at any existing Postgres database and it works right away.
 
 Every `/system/schema/*` endpoint requires an admin token (`is_admin: true`). Non-admins receive `404 NOT_FOUND` and views stay read-only (`403 READ_ONLY_VIEW`).
 

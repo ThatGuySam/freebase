@@ -1,17 +1,25 @@
-import { InputBoolean } from '@ds/components/inputs/InputBoolean';
 import {
   InputSelectMultipleDropdown,
   type DropdownOption,
 } from '@ds/components/inputs/InputSelectMultipleDropdown';
+import {
+  ViewModeToggle,
+  type ViewModeOption,
+} from '@ds/components/inputs/ViewModeToggle';
 import { Button } from '@ds/components/primitives/Button';
 import { Card } from '@ds/components/primitives/Card';
+import { Chip } from '@ds/components/primitives/Chip';
 import { ConfirmDialog } from '@ds/components/primitives/ConfirmDialog';
 import { Icon } from '@ds/components/primitives/Icon';
 import { IconButton } from '@ds/components/primitives/IconButton';
-import { Input } from '@ds/components/primitives/Input';
 import { Notice } from '@ds/components/primitives/Notice';
 import { Reveal } from '@ds/components/primitives/Reveal';
 import { Text } from '@ds/components/primitives/Text';
+import { ModuleWorkspace } from '@ds/components/widgets/ModuleWorkspace';
+import {
+  RecordFormWidget,
+  type RecordFieldDef,
+} from '@ds/components/widgets/RecordFormWidget';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -33,11 +41,14 @@ import { FREEBASE_BASE_URL } from '../../api/client';
 import { queryKeys } from '../../api/query-keys';
 import type { SystemUserRecord } from '../../api/types';
 import { useAuthStore } from '../../state/auth-store';
-import {
-  UserDetailToolbar,
-  type UserDetailSaveStatus,
-} from '../inputs/UserDetailToolbar';
 import styles from './UsersWorkspaceWidget.module.css';
+
+type UserSaveStatus = 'saved' | 'dirty' | 'saving' | 'error';
+
+const EDIT_MODE_OPTIONS: readonly ViewModeOption<'edit' | 'locked'>[] = [
+  { value: 'edit', label: 'Edit mode', icon: 'pencil' },
+  { value: 'locked', label: 'Locked (read-only)', icon: 'lock' },
+];
 
 export interface UsersWorkspaceWidgetProps {
   user: SystemUserRecord | null;
@@ -241,18 +252,27 @@ export function UsersWorkspaceWidget({
 
   if (isLoading) {
     return (
-      <div className={styles.emptyState}>
-        <Text preset="body-sm" color="muted">
-          Loading users…
-        </Text>
-      </div>
+      <ModuleWorkspace
+        icon={<Icon name="users" size={16} />}
+        title="Users"
+        layout="padded"
+      >
+        <div className={styles.emptyState}>
+          <Text preset="body-sm" color="muted">
+            Loading users…
+          </Text>
+        </div>
+      </ModuleWorkspace>
     );
   }
 
   if (loadError && !user) {
     return (
-      <div className={styles.emptyState}>
-        <div className={styles.errorBox}>
+      <ModuleWorkspace
+        icon={<Icon name="users" size={16} />}
+        title="Users"
+        layout="padded"
+        notices={
           <Notice type="danger" title="Failed to load users">
             <div className={styles.noticeRow}>
               <p className={styles.noticeText}>{loadError}</p>
@@ -263,32 +283,52 @@ export function UsersWorkspaceWidget({
               ) : null}
             </div>
           </Notice>
+        }
+      >
+        <div className={styles.emptyState}>
+          <Text preset="body-sm" color="muted">
+            Unable to display user details until the user list loads.
+          </Text>
         </div>
-      </div>
+      </ModuleWorkspace>
     );
   }
 
   if (!user) {
     return (
-      <div className={styles.emptyState}>
-        <Card>
-          <div className={styles.emptyBody}>
-            <span className={styles.emptyIcon} aria-hidden>
-              <Icon name="users" size={20} color="var(--fg-muted)" />
+      <ModuleWorkspace
+        icon={<Icon name="users" size={16} />}
+        title="Users"
+        layout="padded"
+        actions={
+          <Button kind="primary" small onClick={onCreateUserClick}>
+            <span className={styles.btnInline}>
+              <Icon name="user-plus" size={14} />
+              <span>New User</span>
             </span>
-            <Text preset="heading-lg">No user selected</Text>
-            <Text preset="body-sm" color="muted">
-              Choose an account in the sidebar or create a new human user or AI agent.
-            </Text>
-            <Button kind="primary" onClick={onCreateUserClick}>
-              <span className={styles.btnInline}>
-                <Icon name="user-plus" size={14} />
-                <span>New User</span>
+          </Button>
+        }
+      >
+        <div className={styles.emptyState}>
+          <Card>
+            <div className={styles.emptyBody}>
+              <span className={styles.emptyIcon} aria-hidden>
+                <Icon name="users" size={20} color="var(--fg-muted)" />
               </span>
-            </Button>
-          </div>
-        </Card>
-      </div>
+              <Text preset="heading-lg">No user selected</Text>
+              <Text preset="body-sm" color="muted">
+                Choose an account in the sidebar or create a new human user or AI agent.
+              </Text>
+              <Button kind="primary" onClick={onCreateUserClick}>
+                <span className={styles.btnInline}>
+                  <Icon name="user-plus" size={14} />
+                  <span>New User</span>
+                </span>
+              </Button>
+            </div>
+          </Card>
+        </div>
+      </ModuleWorkspace>
     );
   }
 
@@ -316,13 +356,22 @@ export function UsersWorkspaceWidget({
   const isDirty = accountDirty || rolesDirty || policiesDirty;
   const fieldsLocked = !isEditing || isSaving;
 
-  const saveStatus: UserDetailSaveStatus = isSaving
+  const saveStatus: UserSaveStatus = isSaving
     ? 'saving'
     : accountError || accessError
       ? 'error'
       : isDirty
         ? 'dirty'
         : 'saved';
+
+  const statusLabel =
+    saveStatus === 'saving'
+      ? 'Saving…'
+      : saveStatus === 'error'
+        ? 'Save failed'
+        : saveStatus === 'dirty'
+          ? 'Unsaved changes'
+          : 'Saved';
 
   const handleDiscard = () => {
     if (isSaving) {
@@ -585,62 +634,398 @@ export function UsersWorkspaceWidget({
   };
 
   const userDisplayLabel = user.email ?? user.id.slice(0, 8);
+  const hasNotices = Boolean(
+    loadError || accountError || accessQueryErrorMessage || accessError,
+  );
 
-  return (
-    <div className={styles.root}>
-      <UserDetailToolbar
-        title={user.email ?? 'Unnamed account'}
-        userId={user.id}
-        kind={user.kind}
-        isAdmin={isAdmin}
-        isSuspended={isSuspended}
-        isCurrentSession={isCurrentSessionUser}
-        isEditing={isEditing}
-        onToggleEditing={() => setIsEditing((prev) => !prev)}
-        isDirty={isDirty}
-        isSaving={isSaving}
-        hasValidationError={passwordTooShort}
-        saveStatus={saveStatus}
-        onDiscard={handleDiscard}
-        onDelete={() => setDeleteDialogOpen(true)}
-        onSave={() => void handleSave()}
+  const headerBadges = (
+    <>
+      <code className={styles.userId} title={user.id}>
+        {user.id.slice(0, 8)}
+      </code>
+      <Chip
+        label={user.kind === 'ai' ? 'AI Agent · MCP' : 'Human'}
+        tone="neutral"
+        small
+        outlined={user.kind === 'human'}
       />
+      {isAdmin ? <Chip label="Admin" tone="neutral" small active /> : null}
+      <Chip
+        label={isSuspended ? 'Suspended' : 'Active'}
+        tone="neutral"
+        small
+        active={isSuspended}
+        outlined={!isSuspended}
+      />
+      {isCurrentSessionUser ? (
+        <Chip label="Current session" tone="neutral" small outlined />
+      ) : null}
+    </>
+  );
 
-      <div className={styles.scrollBody}>
-        <div className={styles.workspace}>
-          <Reveal open={Boolean(loadError)} duration={500}>
-            <div className={styles.revealBottomPad}>
-              <Notice type="danger" title="Failed to refresh users">
-                <div className={styles.noticeRow}>
-                  <p className={styles.noticeText}>{retainedLoadError}</p>
-                  {onRetryLoad ? (
-                    <Button type="button" kind="primary" small onClick={onRetryLoad}>
-                      Retry
-                    </Button>
-                  ) : null}
-                </div>
+  const headerActions = (
+    <>
+      <span
+        className={styles.saveIndicator}
+        data-status={saveStatus}
+        aria-live="polite"
+      >
+        {statusLabel}
+      </span>
+
+      <div className={isSaving ? styles.toggleDisabled : undefined}>
+        <ViewModeToggle
+          options={EDIT_MODE_OPTIONS}
+          value={isEditing ? 'edit' : 'locked'}
+          ariaLabel="Edit mode"
+          onChange={(mode) => {
+            if (!isSaving) {
+              setIsEditing(mode === 'edit');
+            }
+          }}
+        />
+      </div>
+
+      <span className={styles.actionDivider} aria-hidden />
+
+      {isDirty ? (
+        <Button
+          type="button"
+          kind="info"
+          outlined
+          small
+          disabled={isSaving}
+          onClick={handleDiscard}
+        >
+          <span className={styles.btnInline}>
+            <Icon name="undo-2" size={13} />
+            <span>Discard</span>
+          </span>
+        </Button>
+      ) : null}
+
+      <span
+        title={
+          isCurrentSessionUser
+            ? 'Cannot delete your own active admin session'
+            : 'Delete user'
+        }
+      >
+        <IconButton
+          icon="trash-2"
+          size="sm"
+          variant="ghost"
+          disabled={isCurrentSessionUser || isSaving}
+          label={
+            isCurrentSessionUser
+              ? 'Cannot delete your own active admin session'
+              : 'Delete user'
+          }
+          onClick={() => setDeleteDialogOpen(true)}
+        />
+      </span>
+
+      <Button
+        type="button"
+        kind="primary"
+        small
+        disabled={!isDirty || isSaving || passwordTooShort}
+        onClick={() => void handleSave()}
+      >
+        <span className={styles.btnInline}>
+          <Icon name="check" size={14} />
+          <span>{isSaving ? 'Saving…' : 'Save'}</span>
+        </span>
+      </Button>
+    </>
+  );
+
+  const workspaceNotices = hasNotices ? (
+    <>
+      <Reveal open={Boolean(loadError)} duration={500}>
+        <Notice type="danger" title="Failed to refresh users">
+          <div className={styles.noticeRow}>
+            <p className={styles.noticeText}>{retainedLoadError}</p>
+            {onRetryLoad ? (
+              <Button type="button" kind="primary" small onClick={onRetryLoad}>
+                Retry
+              </Button>
+            ) : null}
+          </div>
+        </Notice>
+      </Reveal>
+
+      <Reveal open={Boolean(accountError)} duration={500}>
+        <Notice type="danger" title="Update failed">
+          <p className={styles.noticeText}>{retainedAccountError}</p>
+        </Notice>
+      </Reveal>
+
+      <Reveal open={Boolean(accessQueryErrorMessage)} duration={500}>
+        <Notice type="danger" title="Failed to load roles and policies">
+          <div className={styles.noticeRow}>
+            <p className={styles.noticeText}>{retainedAccessQueryError}</p>
+            <Button
+              type="button"
+              kind="primary"
+              small
+              onClick={handleRetryAccessQueries}
+            >
+              Retry
+            </Button>
+          </div>
+        </Notice>
+      </Reveal>
+
+      <Reveal open={Boolean(accessError)} duration={500}>
+        <Notice type="danger" title="Access update error">
+          <p className={styles.noticeText}>{retainedAccessError}</p>
+        </Notice>
+      </Reveal>
+    </>
+  ) : undefined;
+
+  const fields: RecordFieldDef[] = [
+    {
+      name: 'email',
+      label: 'Email',
+      type: 'email',
+      value: email,
+      placeholder: 'user@acme.dev',
+      width: 'full',
+      onChange: (next) => {
+        setEmail(typeof next === 'string' ? next : '');
+        setAccountError(null);
+      },
+    },
+    {
+      name: 'is_admin',
+      label: 'Admin Access',
+      type: 'boolean',
+      value: isAdmin,
+      readOnly: isCurrentSessionUser,
+      booleanLabel: isAdmin ? 'Enabled' : 'Disabled',
+      width: 'half',
+      hint: 'Full schema, DDL, and system table access.',
+      onChange: (next) => {
+        setIsAdmin(Boolean(next));
+        setAccountError(null);
+      },
+    },
+    {
+      name: 'is_suspended',
+      label: 'Suspended',
+      type: 'boolean',
+      value: isSuspended,
+      readOnly: isCurrentSessionUser,
+      booleanLabel: isSuspended ? 'Suspended' : 'Active',
+      width: 'half',
+      hint: isCurrentSessionUser
+        ? 'Active session cannot demote or suspend itself.'
+        : 'Instant cutoff on HTTP & live WebSockets.',
+      onChange: (next) => {
+        setIsSuspended(Boolean(next));
+        setAccountError(null);
+      },
+    },
+    ...(!accessQueryErrorMessage
+      ? [
+          {
+            name: 'assigned_roles',
+            label: 'Assigned Roles',
+            type: 'custom' as const,
+            value: draftRoleIds,
+            width: 'half' as const,
+            hint: 'Allow-only union with public and direct policies.',
+            render: () => (
+              <div className={fieldsLocked ? styles.dropdownLocked : undefined}>
+                <InputSelectMultipleDropdown
+                  value={draftRoleIds}
+                  options={roleOptions}
+                  placeholder={
+                    rolesQuery.isLoading
+                      ? 'Loading roles…'
+                      : roleOptions.length === 0
+                        ? 'No roles available'
+                        : 'Select roles…'
+                  }
+                  open={fieldsLocked ? false : undefined}
+                  onToggleOpen={fieldsLocked ? () => undefined : undefined}
+                  onSelect={handleSelectRole}
+                  onRemove={handleRemoveRole}
+                />
+              </div>
+            ),
+          },
+          {
+            name: 'direct_policies',
+            label: 'Direct Policy Grants',
+            type: 'custom' as const,
+            value: draftPolicyIds,
+            width: 'half' as const,
+            hint: 'Extra policies attached directly to this user.',
+            render: () => (
+              <div className={fieldsLocked ? styles.dropdownLocked : undefined}>
+                <InputSelectMultipleDropdown
+                  value={draftPolicyIds}
+                  options={policyOptions}
+                  placeholder={
+                    policiesQuery.isLoading
+                      ? 'Loading policies…'
+                      : policyOptions.length === 0
+                        ? 'No policies available'
+                        : 'Select policies…'
+                  }
+                  open={fieldsLocked ? false : undefined}
+                  onToggleOpen={fieldsLocked ? () => undefined : undefined}
+                  onSelect={handleSelectPolicy}
+                  onRemove={handleRemovePolicy}
+                />
+              </div>
+            ),
+          },
+        ]
+      : []),
+    {
+      name: 'id',
+      label: 'User ID',
+      type: 'text',
+      value: user.id,
+      readOnly: true,
+      mono: true,
+      copyable: true,
+      width: 'half',
+    },
+    {
+      name: 'created_at',
+      label: 'Created',
+      type: 'text',
+      value: formatDateTime(user.created_at),
+      readOnly: true,
+      width: 'half',
+    },
+    ...(user.kind === 'human'
+      ? [
+          {
+            name: 'new_password',
+            label: 'New Password',
+            type: 'password' as const,
+            value: newPassword,
+            placeholder: 'Leave blank to keep current (8+ chars)',
+            width: 'full' as const,
+            error: passwordTooShort
+              ? 'Password must be at least 8 characters.'
+              : undefined,
+            hint: 'Changing password revokes existing browser sessions.',
+            onChange: (next: unknown) => {
+              setNewPassword(typeof next === 'string' ? next : '');
+              setAccountError(null);
+            },
+          },
+        ]
+      : []),
+    {
+      name: 'api_token',
+      label: 'Static API Token',
+      type: 'custom',
+      value: freshTokenSecret ?? latestToken?.token_prefix ?? '',
+      width: 'full',
+      render: () => (
+        <div className={styles.tokenField}>
+          <div className={styles.tokenInlineRow}>
+            <div className={styles.tokenDisplayBox}>
+              {freshTokenSecret ? (
+                <>
+                  <code className={styles.tokenSecretText}>{freshTokenSecret}</code>
+                  <button
+                    type="button"
+                    className={styles.inlineCopyBtn}
+                    onClick={() => void handleCopyToken()}
+                  >
+                    <Icon name={copiedToken ? 'check' : 'copy'} size={13} />
+                    <span>{copiedToken ? 'Copied' : 'Copy'}</span>
+                  </button>
+                </>
+              ) : latestToken ? (
+                <>
+                  <code className={styles.tokenMaskedText}>
+                    {latestToken.token_prefix}••••••••••••
+                  </code>
+                  <span className={styles.tokenMeta}>
+                    {latestToken.last_used_at
+                      ? `Used ${formatDateTime(latestToken.last_used_at)}`
+                      : 'Unused'}
+                  </span>
+                </>
+              ) : (
+                <span className={styles.tokenPlaceholder}>
+                  {tokensQuery.isLoading ? 'Loading…' : 'No active token'}
+                </span>
+              )}
+            </div>
+
+            <div className={styles.tokenActions}>
+              <Button
+                type="button"
+                kind="primary"
+                outlined
+                small
+                disabled={tokenBusy || Boolean(tokensQueryErrorMessage)}
+                onClick={() => void handleGenerateToken()}
+              >
+                <span className={styles.btnInline}>
+                  <Icon name={hasActiveToken ? 'rotate-cw' : 'plus'} size={14} />
+                  <span>
+                    {tokenBusy
+                      ? 'Generating…'
+                      : hasActiveToken
+                        ? 'Regenerate'
+                        : 'Generate'}
+                  </span>
+                </span>
+              </Button>
+
+              {hasActiveToken ? (
+                <span title="Revoke active API token">
+                  <IconButton
+                    icon="trash-2"
+                    size="sm"
+                    variant="ghost"
+                    disabled={tokenBusy}
+                    label="Revoke active API token"
+                    onClick={() => void handleClearTokens()}
+                  />
+                </span>
+              ) : null}
+            </div>
+          </div>
+
+          <span className={styles.hint}>
+            Bearer <code>freebase_...</code> token for REST, WebSockets, and{' '}
+            <code>/system/mcp</code>.
+          </span>
+
+          <Reveal open={Boolean(freshTokenSecret)} duration={500}>
+            <div className={styles.revealTopPad}>
+              <Notice type="info" title="Copy this token now — it is only shown once">
+                <p className={styles.noticeText}>
+                  Only the SHA-256 hash is stored in Postgres. Regenerating or leaving
+                  this user will hide the raw secret.
+                </p>
               </Notice>
             </div>
           </Reveal>
 
-          <Reveal open={Boolean(accountError)} duration={500}>
-            <div className={styles.revealBottomPad}>
-              <Notice type="danger" title="Update failed">
-                <p className={styles.noticeText}>{retainedAccountError}</p>
-              </Notice>
-            </div>
-          </Reveal>
-
-          <Reveal open={Boolean(accessQueryErrorMessage)} duration={500}>
-            <div className={styles.revealBottomPad}>
-              <Notice type="danger" title="Failed to load roles and policies">
+          <Reveal open={Boolean(tokensQueryErrorMessage)} duration={500}>
+            <div className={styles.revealTopPad}>
+              <Notice type="danger" title="Failed to load API token">
                 <div className={styles.noticeRow}>
-                  <p className={styles.noticeText}>{retainedAccessQueryError}</p>
+                  <p className={styles.noticeText}>{retainedTokensQueryError}</p>
                   <Button
                     type="button"
                     kind="primary"
                     small
-                    onClick={handleRetryAccessQueries}
+                    onClick={() => void tokensQuery.refetch()}
                   >
                     Retry
                   </Button>
@@ -649,298 +1034,59 @@ export function UsersWorkspaceWidget({
             </div>
           </Reveal>
 
-          <Reveal open={Boolean(accessError)} duration={500}>
-            <div className={styles.revealBottomPad}>
-              <Notice type="danger" title="Access update error">
-                <p className={styles.noticeText}>{retainedAccessError}</p>
+          <Reveal open={Boolean(tokenError)} duration={500}>
+            <div className={styles.revealTopPad}>
+              <Notice type="danger" title="Token error">
+                <p className={styles.noticeText}>{retainedTokenError}</p>
               </Notice>
             </div>
           </Reveal>
 
-          <div className={styles.formGrid}>
-            {/* Email — half width */}
-            <div className={styles.fieldHalf}>
-              <label className={styles.label} htmlFor="edit-user-email">
-                Email
-              </label>
-              <Input
-                id="edit-user-email"
-                type="email"
-                value={email}
-                placeholder="user@acme.dev"
-                disabled={fieldsLocked}
-                onChange={(e) => {
-                  setEmail(e.target.value);
-                  setAccountError(null);
-                }}
-              />
-            </div>
-
-            {/* Password (human only) — half width */}
-            {user.kind === 'human' ? (
-              <div className={styles.fieldHalf}>
-                <label className={styles.label} htmlFor="edit-user-password">
-                  New Password
-                </label>
-                <Input
-                  id="edit-user-password"
-                  type="password"
-                  value={newPassword}
-                  placeholder="Leave blank to keep current (8+ chars)"
-                  disabled={fieldsLocked}
-                  onChange={(e) => {
-                    setNewPassword(e.target.value);
-                    setAccountError(null);
-                  }}
-                />
-                {passwordTooShort ? (
-                  <span className={styles.validationText}>
-                    Password must be at least 8 characters.
-                  </span>
-                ) : (
-                  <span className={styles.hint}>
-                    Changing password revokes existing browser sessions.
-                  </span>
-                )}
+          {user.kind === 'ai' ? (
+            <div className={styles.mcpSnippetBlock}>
+              <div className={styles.mcpSnippetHeader}>
+                <span className={styles.mcpSnippetTitle}>Cursor / MCP Config</span>
+                <button
+                  type="button"
+                  className={styles.inlineCopyBtn}
+                  onClick={() => void handleCopyMcpConfig()}
+                >
+                  <Icon name={copiedMcpConfig ? 'check' : 'copy'} size={13} />
+                  <span>{copiedMcpConfig ? 'Copied JSON' : 'Copy JSON'}</span>
+                </button>
               </div>
-            ) : null}
-
-            {/* Static API Token — full width for AI users (shows MCP snippet) or when revealing one-time secret */}
-            <div
-              className={
-                freshTokenSecret || user.kind === 'ai'
-                  ? styles.fieldFull
-                  : styles.fieldHalf
-              }
-            >
-              <span className={styles.label}>Static API Token</span>
-              <div className={styles.tokenInlineRow}>
-                <div className={styles.tokenDisplayBox}>
-                  {freshTokenSecret ? (
-                    <>
-                      <code className={styles.tokenSecretText}>{freshTokenSecret}</code>
-                      <button
-                        type="button"
-                        className={styles.inlineCopyBtn}
-                        onClick={() => void handleCopyToken()}
-                      >
-                        <Icon name={copiedToken ? 'check' : 'copy'} size={13} />
-                        <span>{copiedToken ? 'Copied' : 'Copy'}</span>
-                      </button>
-                    </>
-                  ) : latestToken ? (
-                    <>
-                      <code className={styles.tokenMaskedText}>
-                        {latestToken.token_prefix}••••••••••••
-                      </code>
-                      <span className={styles.tokenMeta}>
-                        {latestToken.last_used_at
-                          ? `Used ${formatDateTime(latestToken.last_used_at)}`
-                          : 'Unused'}
-                      </span>
-                    </>
-                  ) : (
-                    <span className={styles.tokenPlaceholder}>
-                      {tokensQuery.isLoading ? 'Loading…' : 'No active token'}
-                    </span>
-                  )}
-                </div>
-
-                <div className={styles.tokenActions}>
-                  <Button
-                    type="button"
-                    kind="primary"
-                    outlined
-                    small
-                    disabled={tokenBusy || Boolean(tokensQueryErrorMessage)}
-                    onClick={() => void handleGenerateToken()}
-                  >
-                    <span className={styles.btnInline}>
-                      <Icon name={hasActiveToken ? 'rotate-cw' : 'plus'} size={14} />
-                      <span>
-                        {tokenBusy
-                          ? 'Generating…'
-                          : hasActiveToken
-                            ? 'Regenerate'
-                            : 'Generate'}
-                      </span>
-                    </span>
-                  </Button>
-
-                  {hasActiveToken ? (
-                    <span title="Revoke active API token">
-                      <IconButton
-                        icon="trash-2"
-                        size="sm"
-                        variant="ghost"
-                        disabled={tokenBusy}
-                        label="Revoke active API token"
-                        onClick={() => void handleClearTokens()}
-                      />
-                    </span>
-                  ) : null}
-                </div>
-              </div>
+              <pre className={styles.mcpSnippetCode}>
+                <code>{mcpConfigJson}</code>
+              </pre>
               <span className={styles.hint}>
-                Bearer <code>freebase_...</code> token for REST, WebSockets, and{' '}
-                <code>/system/mcp</code>.
-              </span>
-
-              <Reveal open={Boolean(freshTokenSecret)} duration={500}>
-                <div className={styles.revealTopPad}>
-                  <Notice type="info" title="Copy this token now — it is only shown once">
-                    <p className={styles.noticeText}>
-                      Only the SHA-256 hash is stored in Postgres. Regenerating or leaving
-                      this user will hide the raw secret.
-                    </p>
-                  </Notice>
-                </div>
-              </Reveal>
-
-              <Reveal open={Boolean(tokensQueryErrorMessage)} duration={500}>
-                <div className={styles.revealTopPad}>
-                  <Notice type="danger" title="Failed to load API token">
-                    <div className={styles.noticeRow}>
-                      <p className={styles.noticeText}>{retainedTokensQueryError}</p>
-                      <Button
-                        type="button"
-                        kind="primary"
-                        small
-                        onClick={() => void tokensQuery.refetch()}
-                      >
-                        Retry
-                      </Button>
-                    </div>
-                  </Notice>
-                </div>
-              </Reveal>
-
-              <Reveal open={Boolean(tokenError)} duration={500}>
-                <div className={styles.revealTopPad}>
-                  <Notice type="danger" title="Token error">
-                    <p className={styles.noticeText}>{retainedTokenError}</p>
-                  </Notice>
-                </div>
-              </Reveal>
-
-              {user.kind === 'ai' ? (
-                <div className={styles.mcpSnippetBlock}>
-                  <div className={styles.mcpSnippetHeader}>
-                    <span className={styles.mcpSnippetTitle}>Cursor / MCP Config</span>
-                    <button
-                      type="button"
-                      className={styles.inlineCopyBtn}
-                      onClick={() => void handleCopyMcpConfig()}
-                    >
-                      <Icon name={copiedMcpConfig ? 'check' : 'copy'} size={13} />
-                      <span>{copiedMcpConfig ? 'Copied JSON' : 'Copy JSON'}</span>
-                    </button>
-                  </div>
-                  <pre className={styles.mcpSnippetCode}>
-                    <code>{mcpConfigJson}</code>
-                  </pre>
-                  <span className={styles.hint}>
-                    Paste into <code>~/.cursor/mcp.json</code> (global) or{' '}
-                    <code>.cursor/mcp.json</code> (this project, gitignored).
-                  </span>
-                </div>
-              ) : null}
-            </div>
-
-            <div className={styles.dividerFull} />
-
-            {/* Administrator & Suspended — half + half */}
-            <div className={styles.fieldHalf}>
-              <span className={styles.label}>Admin Access</span>
-              <InputBoolean
-                checked={isAdmin}
-                disabled={fieldsLocked || isCurrentSessionUser}
-                label={isAdmin ? 'Enabled' : 'Disabled'}
-                onChange={(checked) => {
-                  setIsAdmin(checked);
-                  setAccountError(null);
-                }}
-              />
-              <span className={styles.hint}>
-                Full schema, DDL, and system table access.
+                Paste into <code>~/.cursor/mcp.json</code> (global) or{' '}
+                <code>.cursor/mcp.json</code> (this project, gitignored).
               </span>
             </div>
-
-            <div className={styles.fieldHalf}>
-              <span className={styles.label}>Suspended</span>
-              <InputBoolean
-                checked={isSuspended}
-                disabled={fieldsLocked || isCurrentSessionUser}
-                label={isSuspended ? 'Suspended' : 'Active'}
-                onChange={(checked) => {
-                  setIsSuspended(checked);
-                  setAccountError(null);
-                }}
-              />
-              <span className={styles.hint}>
-                {isCurrentSessionUser
-                  ? 'Active session cannot demote or suspend itself.'
-                  : 'Instant cutoff on HTTP & live WebSockets.'}
-              </span>
-            </div>
-
-            <div className={styles.dividerFull} />
-
-            {/* Roles & Direct Policies — half + half */}
-            {!accessQueryErrorMessage ? (
-              <>
-                <div className={styles.fieldHalf}>
-                  <span className={styles.label}>Assigned Roles</span>
-                  <div className={fieldsLocked ? styles.dropdownLocked : undefined}>
-                    <InputSelectMultipleDropdown
-                      value={draftRoleIds}
-                      options={roleOptions}
-                      placeholder={
-                        rolesQuery.isLoading
-                          ? 'Loading roles…'
-                          : roleOptions.length === 0
-                            ? 'No roles available'
-                            : 'Select roles…'
-                      }
-                      open={fieldsLocked ? false : undefined}
-                      onToggleOpen={fieldsLocked ? () => undefined : undefined}
-                      onSelect={handleSelectRole}
-                      onRemove={handleRemoveRole}
-                    />
-                  </div>
-                  <span className={styles.hint}>
-                    Allow-only union with public and direct policies.
-                  </span>
-                </div>
-
-                <div className={styles.fieldHalf}>
-                  <span className={styles.label}>Direct Policy Grants</span>
-                  <div className={fieldsLocked ? styles.dropdownLocked : undefined}>
-                    <InputSelectMultipleDropdown
-                      value={draftPolicyIds}
-                      options={policyOptions}
-                      placeholder={
-                        policiesQuery.isLoading
-                          ? 'Loading policies…'
-                          : policyOptions.length === 0
-                            ? 'No policies available'
-                            : 'Select policies…'
-                      }
-                      open={fieldsLocked ? false : undefined}
-                      onToggleOpen={fieldsLocked ? () => undefined : undefined}
-                      onSelect={handleSelectPolicy}
-                      onRemove={handleRemovePolicy}
-                    />
-                  </div>
-                  <span className={styles.hint}>
-                    Extra policies attached directly to this user.
-                  </span>
-                </div>
-              </>
-            ) : null}
-          </div>
+          ) : null}
         </div>
-      </div>
+      ),
+    },
+  ];
+
+  return (
+    <>
+      <ModuleWorkspace
+        icon={<Icon name={user.kind === 'ai' ? 'sparkles' : 'user'} size={16} />}
+        title={user.email ?? 'Unnamed account'}
+        badges={headerBadges}
+        actions={headerActions}
+        notices={workspaceNotices}
+        layout="padded"
+      >
+        <div className={styles.workspace}>
+          <RecordFormWidget
+            fields={fields}
+            readOnly={!isEditing}
+            disabled={isSaving}
+          />
+        </div>
+      </ModuleWorkspace>
 
       <ConfirmDialog
         open={deleteDialogOpen}
@@ -951,6 +1097,6 @@ export function UsersWorkspaceWidget({
         confirmLabel="Delete user"
         onConfirm={handleConfirmDelete}
       />
-    </div>
+    </>
   );
 }

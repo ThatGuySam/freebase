@@ -1,77 +1,61 @@
-.root {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  width: 100%;
-  background: var(--bg-page);
-  border: 1px solid var(--border-default);
-  border-radius: var(--radius-lg);
-  overflow: hidden;
+/* ── Header Badges & Actions ── */
+
+.userId {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  line-height: var(--line-height-tight);
+  color: var(--fg-subdued);
+  padding: var(--space-2xs) var(--space-xs);
+  border-radius: var(--radius-sm);
+  background: var(--bg-normal);
 }
 
-.scrollBody {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
+.saveIndicator {
+  font-family: var(--font-sans);
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-medium);
+  line-height: var(--line-height-normal);
+  color: var(--fg-subdued);
+  white-space: nowrap;
+  margin-right: var(--space-2xs);
+  transition: color var(--transition-fast, 125ms cubic-bezier(0.4, 0, 0.2, 1));
 }
 
-/* Left-aligned form container with 2-column half/full auto-width tracks */
+.saveIndicator[data-status='dirty'] {
+  color: var(--fg-default);
+}
+
+.saveIndicator[data-status='saving'] {
+  color: var(--fg-muted);
+}
+
+.saveIndicator[data-status='error'] {
+  color: var(--fg-default);
+  font-weight: var(--font-weight-semibold);
+}
+
+.saveIndicator[data-status='saved'] {
+  color: var(--fg-subdued);
+}
+
+.toggleDisabled {
+  opacity: 0.5;
+  pointer-events: none;
+}
+
+.actionDivider {
+  width: 1px;
+  height: var(--space-lg);
+  background: var(--border-default);
+  margin: 0 var(--space-2xs);
+}
+
+/* Left-aligned form container */
 .workspace {
   display: flex;
   flex-direction: column;
-  padding: var(--space-xl) var(--space-2xl);
   max-width: 820px;
   width: 100%;
-}
-
-.formGrid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  column-gap: var(--space-xl);
-  row-gap: var(--space-lg);
-  align-items: start;
-}
-
-@media (max-width: 720px) {
-  .workspace {
-    padding: var(--space-lg);
-  }
-
-  .formGrid {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-
-.fieldHalf {
-  grid-column: span 1;
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-xs);
-  min-width: 0;
-}
-
-.fieldFull {
-  grid-column: 1 / -1;
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-xs);
-  min-width: 0;
-}
-
-/* Collapse empty full-width error slots so they don't add extra row-gap when closed */
-.fieldFull:empty {
-  display: none;
-}
-
-.dividerFull {
-  grid-column: 1 / -1;
-  height: 1px;
-  background: var(--border-subtle);
-}
-
-.revealBottomPad {
-  padding-bottom: var(--space-md);
 }
 
 .revealTopPad {
@@ -105,27 +89,20 @@
   border: 1px solid var(--border-default);
 }
 
-.label {
-  font-size: var(--font-size-sm);
-  font-weight: var(--font-weight-semibold);
-  line-height: var(--line-height-normal);
-  color: var(--fg-default);
-}
-
 .hint {
   font-size: var(--font-size-xs);
   line-height: var(--line-height-normal);
   color: var(--fg-muted);
 }
 
-.validationText {
-  font-size: var(--font-size-xs);
-  font-weight: var(--font-weight-medium);
-  line-height: var(--line-height-normal);
-  color: var(--fg-accent);
-}
-
 /* ── Inline Static API Token ── */
+
+.tokenField {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+  min-width: 0;
+}
 
 .tokenInlineRow {
   display: flex;
@@ -230,11 +207,6 @@
   display: inline-flex;
   align-items: center;
   gap: var(--space-xs);
-}
-
-.errorBox {
-  width: 100%;
-  max-width: 560px;
 }
 
 .noticeRow {

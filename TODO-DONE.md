@@ -2,6 +2,19 @@
 
 > Finished milestones moved from [`TODO.md`](TODO.md). Architecture & roadmap: [`docs/architecture.md`](docs/architecture.md)
 
+
+### Blank-Machine Dogfood Run & Public Launch
+
+> goal: Before open sourcing, test the published Beta like a brand-new user. Fix critical snags, backlog the rest.
+
+- [x] Bundle and serve the Admin UI in the Docker image (`/system/studio`)
+- [x] Move vendored design system into the repo and rename off Freetalk
+- [x] Connect Cursor over HTTP MCP (`/system/mcp`) and build a tiny demo app
+- [x] Fix every rough edge that trips you up
+- [x] Update MCP & quickstart docs to match Admin Studio + Cursor setup
+- [x] Flip `freebase-fun/freebase` to Public
+      **Definition of Done:** A stranger can go from zero to a working app in under 5 minutes using cursor.
+
 ### Dev-to-Prod Workflow (Completed 2026-12-03)
 
 > goal: Ship schema and config from Dev to Prod (`Snapshot → Plan → Apply`) over HTTP or MCP. Zero migration files.

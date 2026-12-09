@@ -1,0 +1,272 @@
+.workspace {
+  display: flex;
+  flex-direction: column;
+  flex: 1 0 auto;
+  width: 100%;
+  min-height: 100%;
+}
+
+.buttonInner {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-xs);
+}
+
+/* ── Empty States ── */
+
+.emptyState {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-sm);
+  text-align: center;
+  padding: var(--space-3xl) var(--space-lg);
+}
+
+.emptyIconCircle {
+  width: var(--space-3xl);
+  height: var(--space-3xl);
+  border-radius: var(--radius-full);
+  display: grid;
+  place-items: center;
+  background: var(--bg-normal);
+  border: 1px solid var(--border-subtle);
+}
+
+/* ── Grid View ── */
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(248px, 1fr));
+  gap: var(--space-md);
+}
+
+.gridCard,
+.gridCardSelected {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+  padding: var(--space-md);
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  cursor: pointer;
+  transition:
+    border-color var(--transition-fast),
+    box-shadow var(--transition-fast);
+}
+
+.gridCard:hover {
+  border-color: var(--border-default);
+  box-shadow: var(--shadow-card);
+}
+
+.gridCard:focus-visible,
+.gridCardSelected:focus-visible {
+  outline: 2px solid var(--interactive-focus);
+  outline-offset: 1px;
+}
+
+.gridCardSelected {
+  border-color: var(--interactive-focus);
+  box-shadow: 0 0 0 1px var(--interactive-focus);
+}
+
+.cardTopRow {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-sm);
+}
+
+.cardIdentity {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+  min-width: 0;
+  flex: 1;
+}
+
+.avatarBadge,
+.avatarBadgeAi {
+  width: 36px;
+  height: 36px;
+  border-radius: var(--radius-full);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-semibold);
+  border: 1px solid var(--border-subtle);
+}
+
+.avatarBadge {
+  background: var(--bg-normal);
+  color: var(--fg-default);
+}
+
+.avatarBadgeAi {
+  background: var(--bg-normal);
+  color: var(--fg-default);
+  border-color: var(--border-default);
+}
+
+.avatarSm,
+.avatarSmAi {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-full);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-semibold);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-normal);
+  color: var(--fg-default);
+}
+
+.avatarSmAi {
+  border-color: var(--border-default);
+}
+
+.cardQuickActions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2xs);
+  opacity: 0;
+  transition: opacity var(--transition-fast);
+  flex-shrink: 0;
+}
+
+.gridCard:hover .cardQuickActions,
+.gridCard:focus-within .cardQuickActions,
+.gridCardSelected:hover .cardQuickActions,
+.gridCardSelected:focus-within .cardQuickActions {
+  opacity: 1;
+}
+
+.quickActionBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg-muted);
+  cursor: pointer;
+  transition: background var(--transition-fast), color var(--transition-fast);
+}
+
+.quickActionBtn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--fg-default);
+}
+
+.quickActionBtn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.cardNameBlock {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 2px;
+}
+
+.cardTitle {
+  font-size: var(--font-size-md);
+  font-weight: var(--font-weight-medium);
+  color: var(--fg-default);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cardMonoId {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  color: var(--fg-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cardChips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2xs);
+}
+
+.cardFooter {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-xs);
+  padding-top: var(--space-xs);
+  border-top: 1px solid var(--border-subtle);
+  font-size: var(--font-size-xs);
+  color: var(--fg-muted);
+}
+
+/* ── List View Cell Helpers ── */
+
+.tdName {
+  max-width: 340px;
+}
+
+.tdMuted {
+  font-size: var(--font-size-xs);
+  color: var(--fg-muted);
+}
+
+.nameCell {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+  min-width: 0;
+}
+
+.nameStack {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.rowTitleRow {
+  display: flex;
+  align-items: center;
+  gap: var(--space-xs);
+  min-width: 0;
+}
+
+.rowTitle {
+  font-size: var(--font-size-md);
+  font-weight: var(--font-weight-medium);
+  color: var(--fg-default);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rowSubname {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  color: var(--fg-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rowActionGroup {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2xs);
+}

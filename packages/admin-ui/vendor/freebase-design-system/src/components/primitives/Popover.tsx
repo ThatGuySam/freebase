@@ -43,6 +43,7 @@ export interface PopoverProps {
   maxHeight?: number;
   portal?: boolean;
   panelClassName?: string;
+  anchorClassName?: string;
   id?: string;
   role?: string;
   ariaLabel?: string;
@@ -60,6 +61,7 @@ export function Popover({
   maxHeight = 320,
   portal = true,
   panelClassName,
+  anchorClassName,
   id,
   role,
   ariaLabel,
@@ -195,7 +197,10 @@ export function Popover({
   ) : null;
 
   return (
-    <div ref={anchorRef} className={styles.anchor}>
+    <div
+      ref={anchorRef}
+      className={[styles.anchor, anchorClassName].filter(Boolean).join(" ")}
+    >
       {trigger}
       {portal && panel && typeof document !== "undefined"
         ? createPortal(panel, document.body)

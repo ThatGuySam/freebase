@@ -25,6 +25,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Caller-scoped OpenAPI 3.1 spec (`GET /system/openapi.json`) and self-hosted interactive API docs (`GET /system/docs`).
 - Admin UI MVP (`@baas/admin-ui` in `packages/admin-ui`, built on Vite, TanStack Router & Query, Zustand, React Flow, and `@freetalk/design-system` in grayscale under strict L1–L5 boundaries): sign-in/sign-up/password-reset flows, spreadsheet-style Data browser with 3-dot cell actions and FK jumps, interactive React Flow ERD Schema builder, local/S3 Files manager with inline previews, Human & AI Users workspace with top L4 toolbar, 2-column auto-width form, and inline `baas_...` API token generator, role-centric Collection × CRUD Roles & Permissions matrix with locked `admin` view and `BrainZone` custom rule editor, `system_settings` + locked per-table WebSocket switches, and disposable `pnpm seed:mvp` / `pnpm seed:wipe` fixtures.
 - Plain-English guides in `docs/`, auto-generated API reference (`docs/reference.md`), production Docker image, and Postgres 14/17 CI test suite.
+- Admin Studio inline cell editing and shared per-table Studio column locks (`system_tables.ui_config.readonlyColumns`), synced automatically on column rename/delete and carried through Dev → Prod release snapshots.
 
 ### Changed
 

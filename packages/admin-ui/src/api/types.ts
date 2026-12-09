@@ -143,12 +143,19 @@ export interface PolymorphicRelation {
 export type RelationSchema =
   ManyToOneRelation | OneToManyRelation | ManyToManyRelation | PolymorphicRelation;
 
+export interface TableUiConfig {
+  readonlyColumns?: string[];
+  [key: string]: unknown;
+}
+
 export interface ManagedTableMetadata {
   name: string;
   routePath: string;
   isSystem: boolean;
   isView: boolean;
+  systemTableId?: string;
   websocketsEnabled: boolean;
+  uiConfig?: TableUiConfig;
   primaryKey: string[];
   columns: ManagedColumnMetadata[];
   foreignKeys: ManagedForeignKeyMetadata[];
