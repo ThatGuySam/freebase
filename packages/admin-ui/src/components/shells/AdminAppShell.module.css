@@ -1,0 +1,14 @@
+.viewport {
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  background: var(--bg-page);
+  color: var(--fg-default);
+}
+
+.topBarBanner {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+  flex-wrap: wrap;
+}

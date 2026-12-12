@@ -1,75 +1,51 @@
 ---
-AI Instructions: Always use the same short, punchy - plain English writing style you see in the doc.
+AI Instructions:
+  - Always use the same short, punchy - plain English. Match the writing style you see in the doc.
+  - New features and changes go on new branches.
+  - Follow SemVer. Track changes as we go, flag whether each batch is a patch, minor, or major bump, and confirm the version bump with me before tagging/releasing.
 ---
 
 # TODO
 
-> Session rules: `.cursor/rules/TODO.md` · Vision & specs: `docs/architecture.md` · Done: `TODO-DONE.md`
+> Session rules: `.cursor/rules/todo/RULE.md`
+> Vision & specs: `docs/architecture.md`
+> Move finished projects over to: `TODO-DONE.md`
 
-# V1: Public Release Checklist
+# Beta Release (Experimental Open-Source Launch)
 
-### Admin UI & Docs Site
+### V1 Registry Push & Site Launch
 
-> goal: Build the Admin UI. Ship a hosted docs site from `docs/`.
+> goal: Cut a stable V1 release once Beta feedback and Dev-to-Prod are solid.
 
-- [ ] Wireframe Admin UI (use AI Canvas)
-- [ ] Build core Admin UI screens
-  - [ ] Login
-  - [ ] Content — table-style data browsing & editing
-  - [ ] File management
-  - [ ] Users
-  - [ ] Roles & policies
-  - [ ] System settings
-  - [ ] Data Schema / ERD Canvas — visual schema editor + data browsing
-- [ ] Build public docs site (our `docs/` Markdown + live OpenAPI explorer)
-      Definition of Done: Admins can browse/edit data, manage tables and links visually, manage users/roles/policies in the browser, and read the hosted docs site.
-
-### Public Release & Registry Push
-
-> goal: Pick a real public name, wire up GitHub CI, and ship the V1 Docker image.
-
-- [ ] Pick final public name and align every prefix
-  - [ ] replace `Backend-in-a-Box`, `@baas/*`, `baas_` tokens, `baas-mcp`, and `BAAS_*` env vars
-- [x] Connect GitHub remote and verify CI on Postgres 14 + 17
-- [ ] Publish tagged V1 Docker image (GHCR / Docker Hub)
-      Definition of Done: Public repo is live with green CI on Postgres 14 and 17, and `docker pull` runs V1 cleanly.
+- [ ] Publish the V1 Docker image
+      Definition of Done: `docker pull` runs stable V1 cleanly with green CI on Postgres 14 + 17.
+- [ ] Add basic brute-force protection on auth routes (login, password reset, magic-link, signup)
+- [ ] Publish `freebase-mcp` to npm (`npx freebase-mcp`)
+- [ ] Add `SECURITY.md` for private vulnerability reporting
+- [ ] Remove the pre-beta warning from `README.md`
+- [ ] Launch Mktg / Docs Site
+  - [ ] Setup DNS to AWS Route 53
+  - [ ] Point freebase.fun to GitHub Pages
 
 --- ## Backlog ## ---
 
-### Email Advanced
+### Admin UI Polish
 
-> goal: Decide what's worth building to turn basic email into a full email service.
-> Guiding principle: Don't reinvent SES, SendGrid, Postmark, Mailgun, etc. We should provide minimal services to have 1st class emailing.
+> goal: Check over every part of the UI and improve.
 
-- [ ] Reusable templates
-  - [ ] fill-in-the-blank vs full logic, stored in Postgres
-  - [ ] let admins customize auth emails without breaking reset links
-- [ ] More providers & config
-  - [ ] SES, SendGrid, Postmark, Mailgun, etc.
-  - [ ] harden custom `webhook` forwarding
-  - [ ] code + `.env` vs `system_` table so admins can configure providers in the UI
-- [ ] Bounce & spam webhooks
-  - [ ] auto-block bad addresses
-  - [ ] decide if bounces should fire Triggers
-- [ ] Anti-spam & rate limits
-  - [ ] send caps and bot guardrails (approved templates, domains, or existing users only)
-  - [ ] plug into platform-wide rate limiting
-- [ ] Nice-to-haves
-  - [ ] custom `from`/`replyTo`, CC/BCC, `system_files` attachments, idempotency keys
-        Definition of Done: Clear call on what to build next and what to skip.
-
-### API & Naming Cleanup
-
-> goal: Clean up awkward names so the API reads like plain English and matches Postgres 1-to-1.
-
-- [ ] Rename "fields" to "columns" everywhere to match Postgres
-- [ ] Swap jargon (`filename_download` -> `original_filename`, etc.)
-- [ ] Pick one style for system routes (no more mixing `api-tokens` and `api_tokens`)
-- [ ] Simplify nested queries (swap `deep` + underscores for a clean `include` style)
-- [ ] Tidy up polymorphic selection and pagination flags (`count` / `cursor`)
-- [ ] Align filter placeholders and nested write verbs with our docs
-- [ ] Keep README and specs focused on our core strengths (AI + MCP, single-query engine, Postgres as source of truth)
-      Definition of Done: Names and query params feel clean and consistent across the API, MCP, OpenAPI, and tests.
+- [ ] Login
+  - [ ] Optional Clerk `<SignIn />` swap for Admin Studio when configured
+  - [ ] "Request access" flow on invite-only login (emails an admin)
+  - [ ] Full login card redesign polish
+- [ ] Content — table-style data browsing & editing
+  - [x] Click-to-edit inline cells & shared column read-only locks (`ui_config` on `system_tables`)
+- [x] File management
+- [ ] Users
+- [ ] Roles and Policies
+- [ ] Webhooks
+- [ ] Settings
+- [ ] Docs
+      **Definition of Done:** Admins can manage tables, rows, files, users, roles, policies, and settings in the browser.
 
 ### Post-V1 Roadmap
 
@@ -79,11 +55,12 @@ AI Instructions: Always use the same short, punchy - plain English writing style
 - [ ] **Column validation & cell rules**
   - rules for what a column can hold (formats, ranges, choices)
   - conditional rules based on other columns or row state
-- [ ] **Rate Limiting**
 - [ ] **Temporary access & approval flows**
   - expiring role and policy grants (`expires_at`) with automatic live WebSocket cutoff
   - lightweight access sign-offs vs Trigger + Email recipes
   - policy lookup dedup and optional caching vs keeping live revocation instant
+- [ ] **Self-serve AI agents**
+  - let any user create an AI agent capped at their own access
 - [ ] **Payments**
   - Stripe out of the box, easy to plug in other providers later
 - [ ] **Direct webhooks**
@@ -98,13 +75,8 @@ AI Instructions: Always use the same short, punchy - plain English writing style
   - figure out what else in the API needs rebranding
 - [ ] **Platform extensibility**
   - keep adding new services, system tables, and UIs dead simple
-- [ ] **Dev-to-prod workflow**
-  - smooth schema migrations across environments
-  - git-tracked `system_` config export/import (CLI, API, or MCP)
-  - safe `system_` table upgrades across releases
-- [ ] **Speed & safety guardrails**
-  - per-user and per-IP rate limits
-  - optional Redis/Valkey caching (weighed against keeping deploys simple)
+- [ ] **Rate Limiting**
+- [ ] **Redis/Valkey caching** (weighed against keeping deploys simple)
 - [ ] **Existing Postgres polish**
   - expose materialized views as read-only (just like normal views)
   - hide child partition sub-tables so only the main parent table shows up
@@ -112,7 +84,19 @@ AI Instructions: Always use the same short, punchy - plain English writing style
   - plug non-Postgres backends behind the same permission gate
   - MySQL, Dolt/Doltgres (Git-style DB branching), or any JSON-speaking source
   - weigh against keeping our single-query engine fast and simple
-- [ ] **Analytics & read replicas**
-  - point heavy analytics or read traffic at a read-only Postgres replica without slowing down writes
-
-Definition of Done: Every idea gets a call (build, park, or cut), and keepers get their own scoped TODO + spec.
+- **Analytics Support**
+  - Read replicas
+- **Advanced Dev-to-Prod Workflow**
+  > goal: Scale Dev → Prod to multi-server teams, CI/CD, and zero-downtime live upgrades.
+  - [ ] Keep multi-server Prod in sync (no Redis)
+    - [ ] safe, once-only `system_` table upgrades on boot
+    - [ ] poll one version counter across replicas to reload schema and settings (pooler-safe)
+  - [ ] Add unified `freebase` CLI + GitHub Actions CI/CD
+    - [ ] `pull`, `plan`, `apply`, api or mcp managed
+    - [ ] Vercel/Netlify-style. The main branch is prod. And PR branches are dev.
+  - [ ] Seed any pre-planned data from Dev into Prod (plans, starter posts, internal bots, anything)
+  - [ ] Block direct schema and config edits in Prod so changes only ship through releases
+  - [ ] View deploy history and roll back straight from the backend (not just Git revert)
+  - [ ] Rename columns and add required fields on live Prod tables without losing data
+        **Definition of Done:** Teams can run multi-replica Prod with PR previews, automated merge deploys, seeded data, and built-in rollbacks.
+- [ ] **Post-quantum encryption**

@@ -1,0 +1,39 @@
+.group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-normal);
+}
+
+.button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: calc(var(--radius-md) - 2px);
+  background: transparent;
+  color: var(--fg-muted);
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.button:hover {
+  color: var(--fg-default);
+}
+
+.button:focus-visible {
+  outline: 2px solid var(--interactive-focus);
+  outline-offset: -2px;
+}
+
+.active {
+  background: var(--bg-page);
+  color: var(--fg-default);
+  box-shadow: 0 1px 2px var(--bg-subtle);
+}

@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { createBaasServer } from './app.js';
+import { createFreebaseServer } from './app.js';
 
 function loadDotEnvIfPresent(): void {
   const candidates = [
@@ -12,6 +12,10 @@ function loadDotEnvIfPresent(): void {
   if (!envFilePath) {
     return;
   }
+
+  const hadExplicitStorageDir =
+    typeof process.env.STORAGE_LOCAL_DIR === 'string' &&
+    process.env.STORAGE_LOCAL_DIR.trim().length > 0;
 
   const content = fs.readFileSync(envFilePath, 'utf8');
   for (const rawLine of content.split(/\r?\n/)) {
@@ -37,7 +41,7 @@ function loadDotEnvIfPresent(): void {
     if (
       value.length >= 2 &&
       ((value.startsWith('"') && value.endsWith('"')) ||
-        (value.startsWith("'") && value.endsWith("'")))
+        (value.startsWith("'") && value.startsWith("'")))
     ) {
       value = value.slice(1, -1);
     }
@@ -46,12 +50,21 @@ function loadDotEnvIfPresent(): void {
       process.env[key] = value;
     }
   }
+
+  if (!hadExplicitStorageDir) {
+    const envDir = path.dirname(envFilePath);
+    const trimmedDir = process.env.STORAGE_LOCAL_DIR?.trim();
+    const rawStorageDir = trimmedDir && trimmedDir.length > 0 ? trimmedDir : './storage';
+    if (!path.isAbsolute(rawStorageDir)) {
+      process.env.STORAGE_LOCAL_DIR = path.resolve(envDir, rawStorageDir);
+    }
+  }
 }
 
 loadDotEnvIfPresent();
 
 async function main(): Promise<void> {
-  const server = await createBaasServer({
+  const server = await createFreebaseServer({
     onWarning: (msg) => {
       process.stderr.write(`[schema-warning] ${msg}\n`);
     },

@@ -1,0 +1,132 @@
+.banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-sm);
+  padding: var(--space-md) var(--space-xl);
+  background: var(--fg-default);
+  color: var(--bg-page);
+}
+
+.bannerBrand {
+  display: inline-flex;
+  align-items: baseline;
+  user-select: none;
+}
+
+.bannerWord {
+  font-family: var(--font-sans);
+  font-size: var(--font-size-xl);
+  font-weight: var(--font-weight-bold);
+  letter-spacing: -0.025em;
+  line-height: 1;
+}
+
+.bannerDot {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-base);
+  font-weight: var(--font-weight-medium);
+  color: var(--fg-subdued);
+  line-height: 1;
+}
+
+.bannerPill {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-medium);
+  letter-spacing: 0.06em;
+  color: var(--bg-normal);
+  border: 1px solid var(--fg-muted);
+  border-radius: var(--radius-sm);
+  padding: var(--space-2xs) var(--space-xs);
+  line-height: 1;
+}
+
+.form,
+.skeletonForm {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-md);
+  padding: var(--space-xl);
+}
+
+.header {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+}
+
+.titleRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-sm);
+}
+
+.segmented {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--space-2xs);
+  padding: var(--space-2xs);
+  border-radius: var(--radius-md);
+  background: var(--bg-normal);
+  border: 1px solid var(--border-default);
+}
+
+.segmented > button {
+  min-width: 0;
+  width: 100%;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+}
+
+.labelRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-xs);
+}
+
+.inlineLinkWrap {
+  display: inline-flex;
+  align-items: center;
+}
+
+.inlineLinkWrap > button {
+  height: auto;
+  min-width: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--semantic-primary);
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-semibold);
+}
+
+.inlineLinkWrap > button:hover {
+  filter: none;
+  text-decoration: underline;
+}
+
+.oauthRow {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: var(--space-sm);
+}
+
+.btnContent {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-xs);
+}
+
+.footerPrompt {
+  text-align: center;
+  font-size: var(--font-size-xs);
+  color: var(--fg-muted);
+}
