@@ -1,0 +1,69 @@
+.toolbarControls {
+  width: 100%;
+  max-width: 420px;
+}
+
+.paginationGroup {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-sm);
+  flex-shrink: 0;
+}
+
+.paginationSummary {
+  font-size: var(--font-size-xs);
+  color: var(--fg-muted);
+  white-space: nowrap;
+}
+
+.btnContent {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2xs);
+}
+
+.menuPanel {
+  padding: var(--space-2xs);
+}
+
+.menuItems {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2xs);
+}
+
+.centerState {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  min-height: 240px;
+  padding: var(--space-xl);
+}
+
+.cellValueEditable {
+  cursor: text;
+  border-radius: var(--radius-sm);
+}
+
+.emptyState {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-sm);
+  padding: var(--space-lg) 0;
+}
+
+.emptyTitle {
+  font-size: var(--font-size-base);
+  font-weight: var(--font-weight-semibold);
+  color: var(--fg-default);
+  margin: 0;
+}
+
+.emptyDesc {
+  font-size: var(--font-size-sm);
+  color: var(--fg-muted);
+  margin: 0;
+}

@@ -5,7 +5,7 @@ import {
   FilterParseError,
   parseFilterInput,
   type FilterNode,
-} from '@baas/filters';
+} from '@freebase-fun/filters';
 import {
   sql,
   type Expression,
@@ -26,19 +26,21 @@ import type { DatabaseClient, DynamicDatabase } from '../db/database-types.js';
 import { AppError, mapDatabaseError } from '../errors/app-error.js';
 import type { ServerPlugin, WriteLifecycleEvent } from '../plugins/server-plugin.js';
 import type { ExtendedCompileFilterContext } from '../query-engine/filter-compiler.js';
-import type {
-  ColumnSchema,
-  ManyToManyRelation,
-  ManyToOneRelation,
-  OneToManyRelation,
-  SchemaRegistry,
-  TableSchema,
+import {
+  validateTableUiConfigInput,
+  type ColumnSchema,
+  type ManyToManyRelation,
+  type ManyToOneRelation,
+  type OneToManyRelation,
+  type SchemaRegistry,
+  type TableSchema,
 } from '../schema/schema-types.js';
 import type { StorageAdapter } from '../storage/storage-types.js';
 import { hashPassword } from '../system-access/password-hash.js';
+import { isEnvRef, pickUniqueTriggerSlug } from '../triggers/trigger-env.js';
 
 const DEFAULT_MAX_NESTING_DEPTH = 5;
-const CTID_COLUMN_ALIAS = '__baas_ctid';
+const CTID_COLUMN_ALIAS = '__freebase_ctid';
 const MIN_PASSWORD_LENGTH = 8;
 const MAX_PASSWORD_BYTE_LENGTH = 256;
 const MIN_WEBHOOK_SECRET_BYTES = 8;
@@ -279,7 +281,7 @@ async function executeWriteStepCore(
   }
 
   if (tableSchema.name === 'system_api_tokens' && op.action === 'create') {
-    throw new AppError('BAD_REQUEST', 'Use POST /system/api-tokens to mint API tokens', {
+    throw new AppError('BAD_REQUEST', 'Use POST /system/api_tokens to mint API tokens', {
       table: 'system_api_tokens',
     });
   }
@@ -323,7 +325,7 @@ async function executeWriteStepCore(
   ) {
     throw new AppError(
       'BAD_REQUEST',
-      'Use POST /system/email/send to send emails; system_emails rows cannot be created or updated directly',
+      'Use POST /system/emails/send to send emails; system_emails rows cannot be created or updated directly',
       { table: 'system_emails' },
     );
   }
@@ -385,11 +387,11 @@ async function executeWriteStepCore(
     }
 
     throw new AppError(
-      'UNKNOWN_FIELD',
+      'UNKNOWN_COLUMN',
       `Unknown column "${key}" on table "${tableSchema.name}"`,
       {
         table: tableSchema.name,
-        field: key,
+        column: key,
         ...(currentDepth >= 1 ? { path: currentPath } : {}),
       },
     );
@@ -564,6 +566,31 @@ async function executeWriteStepCore(
         ctx.actor.isAdmin,
       );
       effectiveCheckFilter = scopedFilters.checkFilter;
+
+      if (tableSchema.name === 'system_triggers') {
+        const rawSlug = preparedData.slug;
+        const needsAutoSlug =
+          rawSlug === undefined ||
+          rawSlug === null ||
+          (typeof rawSlug === 'string' && rawSlug.trim().length === 0);
+        if (
+          needsAutoSlug &&
+          typeof preparedData.name === 'string' &&
+          preparedData.name.trim().length > 0
+        ) {
+          const existingSlugsRes = await sql<{ slug: string }>`
+            SELECT slug
+            FROM ${tableIdent}
+            WHERE slug IS NOT NULL
+          `.execute(trx);
+          const existingSlugs = new Set<string>(existingSlugsRes.rows.map((r) => r.slug));
+          setSafeProperty(
+            preparedData,
+            'slug',
+            pickUniqueTriggerSlug(preparedData.name, existingSlugs),
+          );
+        }
+      }
 
       const entries = Object.entries(preparedData);
       const insertQuery =
@@ -934,7 +961,7 @@ export async function insertUploadedSystemFileInTransaction(
       id,
       storage,
       storage_key,
-      filename_download,
+      original_filename,
       title,
       mime_type,
       size_bytes,
@@ -1508,7 +1535,7 @@ export async function executeFilterUpdateInTransaction(
   if (tableSchema.name === 'system_emails') {
     throw new AppError(
       'BAD_REQUEST',
-      'Use POST /system/email/send to send emails; system_emails rows cannot be created or updated directly',
+      'Use POST /system/emails/send to send emails; system_emails rows cannot be created or updated directly',
       { table: 'system_emails' },
     );
   }
@@ -1673,7 +1700,7 @@ export async function executeFilterUpdateInTransaction(
 
       for (const key of permissionKeys) {
         const matchedRulesForKey = matchedRules.filter((r) =>
-          isFieldAllowedInSet(r.fields, tableSchema.name, key),
+          isFieldAllowedInSet(r.columns, tableSchema.name, key),
         );
         if (matchedRulesForKey.length === 0) {
           allKeysPermittedOnRow = false;
@@ -2181,7 +2208,7 @@ function resolveRuleScopedWriteFilters(
 
   for (const key of writtenKeys) {
     const rulesForKey = rules.filter((r) =>
-      isFieldAllowedInSet(r.fields, tableName, key),
+      isFieldAllowedInSet(r.columns, tableName, key),
     );
     if (rulesForKey.length === 0) {
       throw new AppError(
@@ -2234,7 +2261,11 @@ function isFieldAllowedInSet(
     return fieldSet.has('password') || fieldSet.has('password_hash');
   }
   if (tableName === 'system_triggers' && fieldKey === 'webhook_secret') {
-    return fieldSet.has('webhook_secret') || fieldSet.has('webhook_secret_hash');
+    return (
+      fieldSet.has('webhook_secret') ||
+      fieldSet.has('webhook_secret_hash') ||
+      fieldSet.has('webhook_secret_env')
+    );
   }
   return fieldSet.has(fieldKey);
 }
@@ -2269,6 +2300,27 @@ async function validateAndPrepareWriteData(
       throw new AppError(
         'BAD_REQUEST',
         'Cannot specify both "password" and "password_hash"',
+      );
+    }
+  }
+
+  if (isSystemTriggers) {
+    const rawRunAsUserId = Object.prototype.hasOwnProperty.call(data, 'run_as_user_id')
+      ? data.run_as_user_id
+      : undefined;
+    const rawRunAsUserEnv = Object.prototype.hasOwnProperty.call(data, 'run_as_user_env')
+      ? data.run_as_user_env
+      : undefined;
+    if (
+      rawRunAsUserId !== undefined &&
+      rawRunAsUserId !== null &&
+      rawRunAsUserEnv !== undefined &&
+      rawRunAsUserEnv !== null
+    ) {
+      throw new AppError(
+        'VALIDATION_ERROR',
+        'Cannot specify both "run_as_user_id" and "run_as_user_env"',
+        { table: 'system_triggers', field: 'run_as_user_env' },
       );
     }
   }
@@ -2331,6 +2383,7 @@ async function validateAndPrepareWriteData(
 
       if (rawValue === null) {
         setSafeProperty(preparedData, 'webhook_secret_hash', null);
+        setSafeProperty(preparedData, 'webhook_secret_env', null);
         permissionKeys.push('webhook_secret');
         continue;
       }
@@ -2338,9 +2391,16 @@ async function validateAndPrepareWriteData(
       if (typeof rawValue !== 'string') {
         throw new AppError(
           'VALIDATION_ERROR',
-          'webhook_secret must be a string between 8 and 512 bytes, or null',
+          'webhook_secret must be a string between 8 and 512 bytes, an $ENV.VAR_NAME reference, or null',
           { table: 'system_triggers', field: 'webhook_secret' },
         );
+      }
+
+      if (isEnvRef(rawValue)) {
+        setSafeProperty(preparedData, 'webhook_secret_env', rawValue);
+        setSafeProperty(preparedData, 'webhook_secret_hash', null);
+        permissionKeys.push('webhook_secret');
+        continue;
       }
 
       const secretBytes = Buffer.byteLength(rawValue, 'utf8');
@@ -2357,6 +2417,7 @@ async function validateAndPrepareWriteData(
 
       const hashedSecret = createHash('sha256').update(rawValue, 'utf8').digest('hex');
       setSafeProperty(preparedData, 'webhook_secret_hash', hashedSecret);
+      setSafeProperty(preparedData, 'webhook_secret_env', null);
       permissionKeys.push('webhook_secret');
       continue;
     }
@@ -2364,9 +2425,9 @@ async function validateAndPrepareWriteData(
     const column = tableSchema.columns.get(key);
     if (!column) {
       throw new AppError(
-        'UNKNOWN_FIELD',
+        'UNKNOWN_COLUMN',
         `Unknown column "${key}" on table "${tableSchema.name}"`,
-        { table: tableSchema.name, field: key },
+        { table: tableSchema.name, column: key },
       );
     }
 
@@ -2417,7 +2478,7 @@ async function validateAndPrepareWriteData(
           { table: 'system_files', field: key },
         );
       }
-      if (key === 'filename_download') {
+      if (key === 'original_filename') {
         if (
           typeof rawValue !== 'string' ||
           rawValue.trim().length === 0 ||
@@ -2430,8 +2491,8 @@ async function validateAndPrepareWriteData(
         ) {
           throw new AppError(
             'VALIDATION_ERROR',
-            'filename_download must be a valid basename (1-255 characters) without path separators or control characters',
-            { table: 'system_files', field: 'filename_download' },
+            'original_filename must be a valid basename (1-255 characters) without path separators or control characters',
+            { table: 'system_files', column: 'original_filename' },
           );
         }
       }
@@ -2528,6 +2589,22 @@ async function validateAndPrepareWriteData(
           { table: 'system_tables', field: 'websockets_enabled' },
         );
       }
+      if (key === 'ui_config') {
+        const uiCheck = validateTableUiConfigInput(rawValue);
+        if (!uiCheck.ok) {
+          throw new AppError('VALIDATION_ERROR', uiCheck.message, {
+            table: 'system_tables',
+            field: 'ui_config',
+          });
+        }
+        setSafeProperty(
+          preparedData,
+          key,
+          prepareColumnValue(column, uiCheck.value, tableSchema.name),
+        );
+        permissionKeys.push(key);
+        continue;
+      }
     }
 
     if (isSystemTriggers) {
@@ -2538,12 +2615,45 @@ async function validateAndPrepareWriteData(
           { table: 'system_triggers', field: 'webhook_secret_hash' },
         );
       }
+      if (key === 'webhook_secret_env') {
+        throw new AppError(
+          'VALIDATION_ERROR',
+          'Column "webhook_secret_env" cannot be written directly; use "webhook_secret" instead',
+          { table: 'system_triggers', field: 'webhook_secret_env' },
+        );
+      }
       if (IMMUTABLE_SYSTEM_TRIGGER_COLUMNS.has(key)) {
         throw new AppError(
           'VALIDATION_ERROR',
           `Column "${key}" on table "system_triggers" is immutable and cannot be modified`,
           { table: 'system_triggers', field: key },
         );
+      }
+      if (key === 'run_as_user_id') {
+        if (typeof rawValue === 'string' && isEnvRef(rawValue)) {
+          setSafeProperty(preparedData, 'run_as_user_env', rawValue);
+          setSafeProperty(preparedData, 'run_as_user_id', null);
+          permissionKeys.push('run_as_user_id');
+          continue;
+        }
+        if (
+          rawValue !== null &&
+          !Object.prototype.hasOwnProperty.call(data, 'run_as_user_env')
+        ) {
+          setSafeProperty(preparedData, 'run_as_user_env', null);
+        }
+      }
+      if (key === 'run_as_user_env' && rawValue !== null) {
+        if (typeof rawValue !== 'string' || !isEnvRef(rawValue)) {
+          throw new AppError(
+            'VALIDATION_ERROR',
+            'Trigger "run_as_user_env" must be a valid $ENV.VAR_NAME reference or null',
+            { table: 'system_triggers', field: 'run_as_user_env' },
+          );
+        }
+        if (!Object.prototype.hasOwnProperty.call(data, 'run_as_user_id')) {
+          setSafeProperty(preparedData, 'run_as_user_id', null);
+        }
       }
     }
 
@@ -2712,7 +2822,7 @@ function resolveColumnMaskRequirement(
 
   for (let i = 0; i < rules.length; i += 1) {
     const rule = rules[i];
-    if (rule && (rule.fields === '*' || rule.fields.has(colName))) {
+    if (rule && (rule.columns === '*' || rule.columns.has(colName))) {
       if (rule.rowFilter === null) {
         return { kind: 'unmasked' };
       }
@@ -2925,7 +3035,7 @@ function assertForeignKeyColumnWritable(
   }
   if (decision.rules && decision.rules.length > 0) {
     const anyRuleAllows = decision.rules.some((r) =>
-      isFieldAllowedInSet(r.fields, tableName, fkColumn),
+      isFieldAllowedInSet(r.columns, tableName, fkColumn),
     );
     if (!anyRuleAllows) {
       throw new AppError(
@@ -3184,9 +3294,9 @@ function collectPreliminaryUpdatePermissionKeys(
     const column = tableSchema.columns.get(key);
     if (!column) {
       throw new AppError(
-        'UNKNOWN_FIELD',
+        'UNKNOWN_COLUMN',
         `Unknown column "${key}" on table "${tableSchema.name}"`,
-        { table: tableSchema.name, field: key },
+        { table: tableSchema.name, column: key },
       );
     }
 
@@ -3309,7 +3419,7 @@ async function lockAndAuthorizeUpdateTargetRow(
       const perKeyCheckFilters: FilterNode[] = [];
       for (const key of permissionKeys) {
         const matchedRulesForKey = matchedRules.filter((r) =>
-          isFieldAllowedInSet(r.fields, tableSchema.name, key),
+          isFieldAllowedInSet(r.columns, tableSchema.name, key),
         );
         if (matchedRulesForKey.length === 0) {
           throw new AppError('NOT_FOUND');
@@ -3491,18 +3601,17 @@ async function executeManyToOneNestedStep(
   const targetPk = targetTable.primaryKey[0] ?? 'id';
   const rawKeys = Object.keys(rawValue);
 
-  // Check explicit action wrappers: { create: {...} }, { update: {...} }, { connect: ... }, { disconnect: true }
+  // Check explicit action wrappers: { create: {...} }, { update: {...} }, { link: ... }, { unlink: true }
   if (rawKeys.length === 1) {
     if (
-      Object.prototype.hasOwnProperty.call(rawValue, 'disconnect') &&
-      !targetTable.columns.has('disconnect')
+      Object.prototype.hasOwnProperty.call(rawValue, 'unlink') &&
+      !targetTable.columns.has('unlink')
     ) {
-      if (rawValue.disconnect !== true) {
-        throw new AppError(
-          'BAD_REQUEST',
-          `Nested "${rel.name}.disconnect" must be true`,
-          { path: nestedPath, table: rel.targetTable },
-        );
+      if (rawValue.unlink !== true) {
+        throw new AppError('BAD_REQUEST', `Nested "${rel.name}.unlink" must be true`, {
+          path: nestedPath,
+          table: rel.targetTable,
+        });
       }
       return { fkValue: null, outputValue: null, events: [] };
     }
@@ -3533,20 +3642,16 @@ async function executeManyToOneNestedStep(
     }
 
     if (
-      Object.prototype.hasOwnProperty.call(rawValue, 'connect') &&
-      !targetTable.columns.has('connect')
+      Object.prototype.hasOwnProperty.call(rawValue, 'link') &&
+      !targetTable.columns.has('link')
     ) {
-      const connectId = extractIdFromScalarOrObject(
-        rawValue.connect,
-        targetPk,
-        nestedPath,
-      );
+      const linkId = extractIdFromScalarOrObject(rawValue.link, targetPk, nestedPath);
       return buildM2OConnectOutcome(
         trx,
         targetTable,
         targetPk,
         rel.targetColumn,
-        connectId,
+        linkId,
         nestedPath,
         ctx,
         maxDepth,
@@ -3594,7 +3699,7 @@ async function executeManyToOneNestedStep(
     }
   }
 
-  // Shorthand object: if `targetPk` is present -> connect or update; otherwise -> create
+  // Shorthand object: if `targetPk` is present -> link or update; otherwise -> create
   if (
     Object.prototype.hasOwnProperty.call(rawValue, targetPk) &&
     rawValue[targetPk] !== undefined
@@ -3892,8 +3997,8 @@ async function executeOneToManyNestedStep(
           if (!allowedKeys.has(k)) {
             throw new AppError(
               'BAD_REQUEST',
-              `Unexpected field "${k}" in nested delete item`,
-              { path: itemPath, table: childTable.name, field: k },
+              `Unexpected column "${k}" in nested delete item`,
+              { path: itemPath, table: childTable.name, column: k },
             );
           }
         }
@@ -4380,10 +4485,7 @@ async function executeManyToManyNestedStep(
     );
   };
 
-  const runM2MDisconnectItem = async (
-    rawItem: unknown,
-    itemPath: string,
-  ): Promise<void> => {
+  const runM2MUnlinkItem = async (rawItem: unknown, itemPath: string): Promise<void> => {
     try {
       const juncDelDecision = await ctx.accessGate.authorizeTableAction(
         ctx.actor,
@@ -4397,13 +4499,13 @@ async function executeManyToManyNestedStep(
 
       let targetId: string;
       if (isPlainObject(rawItem)) {
-        const allowed = new Set([targetPk, '_disconnect']);
+        const allowed = new Set([targetPk, '_unlink']);
         for (const k of Object.keys(rawItem)) {
           if (!allowed.has(k)) {
             throw new AppError(
               'BAD_REQUEST',
-              `Unexpected field "${k}" in nested disconnect item`,
-              { path: itemPath, table: targetTable.name, field: k },
+              `Unexpected column "${k}" in nested unlink item`,
+              { path: itemPath, table: targetTable.name, column: k },
             );
           }
         }
@@ -4460,8 +4562,8 @@ async function executeManyToManyNestedStep(
           if (!allowed.has(k)) {
             throw new AppError(
               'BAD_REQUEST',
-              `Unexpected field "${k}" in nested delete item`,
-              { path: itemPath, table: targetTable.name, field: k },
+              `Unexpected column "${k}" in nested delete item`,
+              { path: itemPath, table: targetTable.name, column: k },
             );
           }
         }
@@ -4560,11 +4662,7 @@ async function executeManyToManyNestedStep(
         );
       }
       const targetId = coerceNestedRecordId(rawItem[targetPk], itemPath);
-      const patchData = omitUndefinedAndKeys(rawItem, [
-        targetPk,
-        '_disconnect',
-        '_delete',
-      ]);
+      const patchData = omitUndefinedAndKeys(rawItem, [targetPk, '_unlink', '_delete']);
       const updated = await executeWriteInternal(
         trx,
         { action: 'update', table: targetTable.name, id: targetId, data: patchData },
@@ -4652,7 +4750,7 @@ async function executeManyToManyNestedStep(
         );
       }
 
-      if (item._disconnect !== undefined && typeof item._disconnect !== 'boolean') {
+      if (item._unlink !== undefined && typeof item._unlink !== 'boolean') {
         await assertAnyTableMutationAllowed(
           trx,
           ctx,
@@ -4660,7 +4758,7 @@ async function executeManyToManyNestedStep(
           ['create', 'delete'],
           itemPath,
         );
-        throw new AppError('BAD_REQUEST', '"_disconnect" must be a boolean', {
+        throw new AppError('BAD_REQUEST', '"_unlink" must be a boolean', {
           path: itemPath,
           table: targetTable.name,
         });
@@ -4678,7 +4776,7 @@ async function executeManyToManyNestedStep(
           table: targetTable.name,
         });
       }
-      if (item._disconnect === true && item._delete === true) {
+      if (item._unlink === true && item._delete === true) {
         await assertAnyTableMutationAllowed(
           trx,
           ctx,
@@ -4688,13 +4786,13 @@ async function executeManyToManyNestedStep(
         );
         throw new AppError(
           'BAD_REQUEST',
-          'Cannot specify both "_disconnect" and "_delete" on the same item',
+          'Cannot specify both "_unlink" and "_delete" on the same item',
           { path: itemPath, table: targetTable.name },
         );
       }
 
-      if (item._disconnect === true) {
-        await runM2MDisconnectItem(item, itemPath);
+      if (item._unlink === true) {
+        await runM2MUnlinkItem(item, itemPath);
         continue;
       }
 
@@ -4707,11 +4805,7 @@ async function executeManyToManyNestedStep(
         Object.prototype.hasOwnProperty.call(item, targetPk) &&
         item[targetPk] !== undefined
       ) {
-        const patchData = omitUndefinedAndKeys(item, [
-          targetPk,
-          '_disconnect',
-          '_delete',
-        ]);
+        const patchData = omitUndefinedAndKeys(item, [targetPk, '_unlink', '_delete']);
         if (Object.keys(patchData).length === 0) {
           await runM2MConnectItem({ [targetPk]: item[targetPk] }, itemPath);
         } else {
@@ -4719,7 +4813,7 @@ async function executeManyToManyNestedStep(
         }
       } else {
         await runM2MCreateItem(
-          omitUndefinedAndKeys(item, ['_disconnect', '_delete']),
+          omitUndefinedAndKeys(item, ['_unlink', '_delete']),
           itemPath,
         );
       }
@@ -4737,13 +4831,7 @@ async function executeManyToManyNestedStep(
       relBasePath,
     );
 
-    const allowedActionKeys = new Set([
-      'create',
-      'connect',
-      'update',
-      'disconnect',
-      'delete',
-    ]);
+    const allowedActionKeys = new Set(['create', 'link', 'update', 'unlink', 'delete']);
     const providedKeys = Object.keys(rawValue).filter((k) => rawValue[k] !== undefined);
     if (providedKeys.length === 0) {
       throw new AppError(
@@ -4762,19 +4850,16 @@ async function executeManyToManyNestedStep(
       }
     }
 
-    if (rawValue.disconnect !== undefined) {
-      if (!Array.isArray(rawValue.disconnect)) {
+    if (rawValue.unlink !== undefined) {
+      if (!Array.isArray(rawValue.unlink)) {
         throw new AppError(
           'BAD_REQUEST',
-          `Nested "${rel.name}.disconnect" must be an array`,
-          { path: `${relBasePath}.disconnect`, table: targetTable.name },
+          `Nested "${rel.name}.unlink" must be an array`,
+          { path: `${relBasePath}.unlink`, table: targetTable.name },
         );
       }
-      for (let i = 0; i < rawValue.disconnect.length; i += 1) {
-        await runM2MDisconnectItem(
-          rawValue.disconnect[i],
-          `${relBasePath}.disconnect[${i}]`,
-        );
+      for (let i = 0; i < rawValue.unlink.length; i += 1) {
+        await runM2MUnlinkItem(rawValue.unlink[i], `${relBasePath}.unlink[${i}]`);
       }
     }
 
@@ -4791,16 +4876,15 @@ async function executeManyToManyNestedStep(
       }
     }
 
-    if (rawValue.connect !== undefined) {
-      if (!Array.isArray(rawValue.connect)) {
-        throw new AppError(
-          'BAD_REQUEST',
-          `Nested "${rel.name}.connect" must be an array`,
-          { path: `${relBasePath}.connect`, table: targetTable.name },
-        );
+    if (rawValue.link !== undefined) {
+      if (!Array.isArray(rawValue.link)) {
+        throw new AppError('BAD_REQUEST', `Nested "${rel.name}.link" must be an array`, {
+          path: `${relBasePath}.link`,
+          table: targetTable.name,
+        });
       }
-      for (let i = 0; i < rawValue.connect.length; i += 1) {
-        await runM2MConnectItem(rawValue.connect[i], `${relBasePath}.connect[${i}]`);
+      for (let i = 0; i < rawValue.link.length; i += 1) {
+        await runM2MConnectItem(rawValue.link[i], `${relBasePath}.link[${i}]`);
       }
     }
 

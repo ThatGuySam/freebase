@@ -2,6 +2,111 @@
 
 > Finished milestones moved from [`TODO.md`](TODO.md). Architecture & roadmap: [`docs/architecture.md`](docs/architecture.md)
 
+
+### Blank-Machine Dogfood Run & Public Launch
+
+> goal: Before open sourcing, test the published Beta like a brand-new user. Fix critical snags, backlog the rest.
+
+- [x] Bundle and serve the Admin UI in the Docker image (`/system/studio`)
+- [x] Move vendored design system into the repo and rename off Freetalk
+- [x] Connect Cursor over HTTP MCP (`/system/mcp`) and build a tiny demo app
+- [x] Fix every rough edge that trips you up
+- [x] Update MCP & quickstart docs to match Admin Studio + Cursor setup
+- [x] Flip `freebase-fun/freebase` to Public
+      **Definition of Done:** A stranger can go from zero to a working app in under 5 minutes using cursor.
+
+### Dev-to-Prod Workflow (Completed 2026-12-03)
+
+> goal: Ship schema and config from Dev to Prod (`Snapshot → Plan → Apply`) over HTTP or MCP. Zero migration files.
+
+- [x] Write Dev-to-Prod spec (`docs/specs/dev-to-prod.md`) and end-user docs (`docs/dev-to-prod.md`)
+- [x] Make triggers portable across environments
+  - [x] auto-generate unique `slug` on every trigger
+  - [x] support `$ENV.VAR_NAME` for trigger URLs, secrets, and bot user IDs (plain values still work locally)
+- [x] Build release engine (HTTP + MCP)
+  - [x] **Snapshot:** export ID-free JSON of tables, links, indexes, enums, custom columns/links on core `system_` tables, roles, policies, realtime switches, and triggers (no users, bots, tokens, row data, or views)
+  - [x] **Plan:** diff snapshot against live Prod without writing — list adds, updates, drops, and missing `$ENV` vars
+  - [x] **Apply:** ship diff all-or-nothing behind a deploy lock, requiring confirm before dropping tables, columns, or roles
+        Definition of Done: You can export Dev's blueprint as JSON, preview the diff against Prod, and apply schema + config all-or-nothing without touching Prod by hand.
+
+### 60-Second Docker Setup (Completed 2026-12-03)
+
+> goal: Give strangers a one-command way to run Freebase without cloning or building from source.
+
+- [x] Connect GitHub remote and verify CI on Postgres 14 + 17
+- [x] Publish multi-arch beta Docker image via GitHub Actions (`ghcr.io/freebase-fun/freebase`)
+  - [x] Add multi-arch GitHub Actions workflow (`amd64` + `arm64`)
+  - [x] Merge to `main` and verify first image publish on GHCR
+- [x] Ship 3-mode `docker-compose.yml` (move dev-only Postgres to `docker-compose.dev.yml`)
+  - [x] bundled database (default): Freebase + fresh Postgres + persistent volumes
+  - [x] existing database (`--profile external`): Freebase pointed at user's `DATABASE_URL`
+  - [x] SaaS starter demo (`--profile demo`): Freebase + Postgres auto-seeded via `FREEBASE_DEMO_SEED=true` (workspaces, tasks, tags, roles, and `$USER_ID` policies)
+- [x] Add lightweight interactive setup wizard (picks mode, prompts for DB/admin, auto-generates strong secrets, writes `.env`)
+- [x] Update README and Quickstart to lead with the published Docker image, not `git clone`
+      Definition of Done: Anyone can boot Freebase in 60 seconds — bundled, existing Postgres, or SaaS starter demo — with zero manual secret editing.
+
+### Brand Rename & Repo Setup (Completed 2026-12-03)
+
+> goal: Move into the `freebase-fun` org and lock every name and prefix before anyone pulls the image.
+
+- [x] Buy `freebase.fun` and create `freebase-fun` GitHub org
+- [x] Transfer repo to `github.com/freebase-fun/freebase` and update local git remote
+- [x] Rename codebase, packages, and docs to Freebase
+  - [x] packages: `@freebase-fun/server`, `@freebase-fun/filters`, `freebase-mcp`
+  - [x] tokens & headers: `freebase_...`, `X-Freebase-Signature`, `freebase_url`
+  - [x] env vars: `FREEBASE_PUBLIC_URL`, `FREEBASE_URL`, `FREEBASE_TOKEN`
+  - [x] Docker image: `ghcr.io/freebase-fun/freebase`
+        Definition of Done: Repo lives at `freebase-fun/freebase`, every prefix and doc says Freebase, and CI is green on Postgres 14 + 17.
+
+### Email Pro Integrations (Completed 2026-12-02)
+
+> goal: Plug into pro email services (Resend, Postmark, SendGrid, Mailgun, SES, or your own relay) in 2 minutes via `.env` — don't reinvent email.
+
+- [x] Plug-and-play pro providers
+  - [x] add Postmark, SendGrid, Mailgun, and AWS SES alongside Resend, SMTP, and webhook
+  - [x] save the provider's message ID so you can look up delivery and bounces in their dashboard
+- [x] Sign custom email webhooks
+  - [x] add an optional secret so forwarding to your own relay or worker is safe in production
+- [x] Standard pro email options
+  - [x] reply-to, custom sender, CC/BCC, multiple recipients, and duplicate-send protection
+  - [x] pass through your provider's hosted templates + variables (no built-in template engine)
+  - [x] attach files straight from `system_files`
+- [x] Branded auth emails
+  - [x] point password reset and magic-link emails at your provider's template, or swap in custom text/HTML without breaking the link
+        Definition of Done: Plugging in any major email service takes a few env vars, supports hosted templates and standard email options, brands auth emails cleanly, and leaves bounces and template design to the email service.
+
+### API & Naming Cleanup (Completed 2026-12-02)
+
+> goal: Clean up awkward names so the API reads like plain English and matches Postgres 1-to-1.
+
+- [x] Rename "fields" -> `columns` (nouns) and `select` (reads)
+  - [x] `?fields=...` -> `?select=...` (REST `GET` & MCP `query_records` / `get_record`)
+  - [x] policy rule `fields` -> `columns`
+  - [x] `POST /system/schema/tables` body `fields` -> `columns`
+  - [x] `/system/schema/tables/:table/fields[/:field]` -> `/system/schema/tables/:table/columns[/:column]`
+  - [x] MCP `add_field` / `update_field` / `delete_field` (`field`) -> `add_column` / `update_column` / `delete_column` (`column`)
+  - [x] WebSocket `subscribe.fields` -> `subscribe.columns`
+  - [x] `UNKNOWN_FIELD` -> `UNKNOWN_COLUMN`; `MAX_FIELDS_PER_REQUEST` -> `MAX_COLUMNS_PER_REQUEST`
+- [x] Swap jargon for plain English
+  - [x] `system_files.filename_download` -> `original_filename`
+  - [x] `system_jobs.attempt` -> `attempts` (match `system_emails.attempts`)
+  - [x] `system_triggers.token_ttl_sec` -> `token_ttl_seconds` (match `expires_in_seconds` & `*_TTL_SECONDS`)
+  - [x] leftover `m2a` internal/test names -> `polymorphic`
+- [x] Unify system routes to `snake_case` + plural resource slugs
+  - [x] `POST /system/api-tokens` -> `POST /system/api_tokens`
+  - [x] `POST /system/email/send` -> `POST /system/emails/send`
+  - [x] `POST /system/password-reset/request|confirm` -> `POST /system/password_reset/request|confirm`
+  - [x] `POST /system/magic-link/request` -> `POST /system/magic_link/request`
+- [x] Simplify nested queries (`deep` -> `include`)
+  - [x] `?deep={"comments":{"_sort":"...","_limit":3,"_filter":{...}}}` -> `?include={"comments":{"sort":"...","limit":3,"filter":{...}}}` (REST & MCP; keep dot-paths and `subject:posts.title` inside `select`)
+- [x] Simplify pagination flags
+  - [x] `?meta=total_count,cursor` -> always return `meta.next_cursor` on list queries; opt in to `?count=true` only
+- [x] Align filter placeholders and nested write verbs with our docs
+  - [x] `$CURRENT_USER` -> `$USER_ID` (covers both `human` and `ai` `system_users`; keep `$NOW` and camelCase `_equals` operators)
+  - [x] nested write `connect` / `disconnect` -> `link` / `unlink` (and shorthand `_disconnect` -> `_unlink`)
+- [x] Update `README.md` and `docs/` to match the renamed routes, columns, and params (no copy rewrites)
+      Definition of Done: Names and query params feel clean and consistent across the API, MCP, OpenAPI, docs, and tests.
+
 ### Full Schema Management API (Completed 2026-12-01)
 
 > goal: Manage 100% of the schema over HTTP & MCP (ready for the ERD GUI) — full CRUD on user tables, custom columns on core `system_*` tables with built-in columns locked, and clean naming.

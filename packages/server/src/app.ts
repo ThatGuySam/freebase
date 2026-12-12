@@ -27,6 +27,8 @@ import {
   generateScopedOpenApiDocument,
 } from './openapi/index.js';
 import type { ServerPlugin } from './plugins/server-plugin.js';
+import { createReleaseRouter } from './routes/release-routes.js';
+import { createStudioRouter } from './routes/studio-routes.js';
 import { createSystemRouter } from './routes/system-routes.js';
 import {
   createDynamicTableHandlers,
@@ -43,6 +45,7 @@ import {
   type StorageAdapter,
 } from './storage/index.js';
 import {
+  bootstrapDemoSeed,
   bootstrapSystemTables,
   createAuthService,
   createBearerTokenVerifier,
@@ -83,9 +86,9 @@ export const CORS_EXPOSED_HEADERS: readonly string[] = [
   'Mcp-Session-Id',
 ];
 
-export async function createBaasServer(
-  options: CreateBaasServerOptions = {},
-): Promise<BaasServerInstance> {
+export async function createFreebaseServer(
+  options: CreateFreebaseServerOptions = {},
+): Promise<FreebaseServerInstance> {
   const config = loadServerConfig(options.env ?? process.env, options.config);
   const dbClient = options.dbClient ?? (await createDatabaseClient(config));
   const hasCustomMailer = options.mailer !== undefined;
@@ -103,6 +106,9 @@ export async function createBaasServer(
 
   if (config.enableSystemTables) {
     await bootstrapSystemTables(dbClient, config);
+    if (config.demoSeed) {
+      await bootstrapDemoSeed(dbClient, config);
+    }
     await syncSystemTables(dbClient, config.databaseSchema);
   }
 
@@ -183,6 +189,7 @@ export async function createBaasServer(
         accessGate,
         getSchemaRegistry: () => currentSchema,
         providerRegistry,
+        storageAdapter,
         ...(hasCustomMailer ? { customMailer: mailer } : {}),
       })
     : undefined;
@@ -273,6 +280,8 @@ export async function createBaasServer(
         config,
         getSchemaRegistry: () => currentSchema,
         refreshSchema,
+        reloadWebsocketsState: () => websocketHub.initialize(),
+        env: options.env,
         storageAdapter,
         plugins,
         polymorphicRelations: runtimePolymorphicRelations,
@@ -310,6 +319,25 @@ export async function createBaasServer(
     plugins,
     storageAdapter,
   });
+
+  app.use(
+    '/system/releases',
+    createReleaseRouter({
+      dbClient,
+      config,
+      refreshSchema,
+      reloadWebsocketsState: () => websocketHub.initialize(),
+      env: options.env,
+    }),
+  );
+
+  app.use(
+    '/system/studio',
+    createStudioRouter({
+      studioDistDir: options.studioDistDir,
+      env: options.env,
+    }),
+  );
 
   app.use(
     '/system',
@@ -448,7 +476,7 @@ function logSchemaWarnings(
   }
 }
 
-export interface CreateBaasServerOptions {
+export interface CreateFreebaseServerOptions {
   env?: NodeJS.ProcessEnv;
   config?: Partial<ServerConfig>;
   dbClient?: DatabaseClient;
@@ -465,11 +493,12 @@ export interface CreateBaasServerOptions {
   triggerFetchImpl?: typeof fetch;
   plugins?: ServerPlugin[];
   polymorphicRelations?: PolymorphicRelationConfig[];
+  studioDistDir?: string;
   onLog?: (entry: RequestLogEntry) => void;
   onWarning?: (message: string) => void;
 }
 
-export interface BaasServerInstance {
+export interface FreebaseServerInstance {
   app: Express;
   config: ServerConfig;
   dbClient: DatabaseClient;
