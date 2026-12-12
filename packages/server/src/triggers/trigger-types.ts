@@ -47,7 +47,7 @@ export interface OutboundTriggerEnvelope {
     kind: 'human' | 'ai' | null;
   };
   auth: {
-    baas_url: string;
+    freebase_url: string;
     user_id: string;
     token: string;
     expires_at: string;
@@ -69,9 +69,11 @@ export interface SystemTriggerRow {
   endpoint_auth: EndpointAuthMode;
   endpoint_mode: EndpointExecutionMode;
   webhook_secret_hash: string | null;
+  webhook_secret_env: string | null;
   run_as: TriggerRunAsMode;
   run_as_user_id: string | null;
-  token_ttl_sec: number;
+  run_as_user_env: string | null;
+  token_ttl_seconds: number;
   target_url: string;
   signing_secret: string;
   max_attempts: number;
@@ -92,7 +94,7 @@ export interface SystemJobRow {
   trigger_chain: string[];
   payload: Record<string, unknown>;
   response_body: unknown;
-  attempt: number;
+  attempts: number;
   max_attempts: number;
   next_run_at: string;
   locked_at: string | null;
@@ -138,7 +140,7 @@ export interface TriggerServiceConfig {
   jwtSecret: string;
   enableSystemTables: boolean;
   maxNestingDepth?: number;
-  baasPublicUrl?: string;
+  freebasePublicUrl?: string;
   triggersWorkerEnabled: boolean;
   triggersPollIntervalMs: number;
   triggersConcurrency: number;
