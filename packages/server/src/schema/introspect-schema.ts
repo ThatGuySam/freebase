@@ -8,18 +8,20 @@ import {
   isExtensibleSystemTable,
   isVirtualSystemField,
 } from '../system-access/system-tables.js';
-import type {
-  ColumnSchema,
-  ForeignKeyMetadata,
-  ManyToManyRelation,
-  ManyToOneRelation,
-  OneToManyRelation,
-  PolymorphicRelation,
-  PolymorphicRelationConfig,
-  RelationSchema,
-  SchemaRegistry,
-  SchemaWarning,
-  TableSchema,
+import {
+  normalizeTableUiConfig,
+  type ColumnSchema,
+  type ForeignKeyMetadata,
+  type ManyToManyRelation,
+  type ManyToOneRelation,
+  type OneToManyRelation,
+  type PolymorphicRelation,
+  type PolymorphicRelationConfig,
+  type RelationSchema,
+  type SchemaRegistry,
+  type SchemaWarning,
+  type TableSchema,
+  type TableUiConfig,
 } from './schema-types.js';
 
 const SYSTEM_PREFIX = 'system_';
@@ -201,12 +203,17 @@ export async function introspectSchema(
       systemTablesColNames.has('name') &&
       systemTablesColNames.has('websockets_enabled');
 
+    const hasSystemTablesId = systemTablesColNames.has('id');
+    const hasSystemTablesUiConfig = systemTablesColNames.has('ui_config');
+
     const systemTablesRows: RawSystemTableRow[] = canQuerySystemTables
       ? (
           await sql<RawSystemTableRow>`
             SELECT
+              ${hasSystemTablesId ? sql`id::text AS id` : sql`NULL::text AS id`},
               name,
-              websockets_enabled
+              websockets_enabled,
+              ${hasSystemTablesUiConfig ? sql`ui_config` : sql`'{}'::jsonb AS ui_config`}
             FROM ${sql.id(schemaName, 'system_tables')}
             ORDER BY name ASC
           `.execute(trx)
@@ -301,9 +308,15 @@ export async function introspectSchema(
 
   const mutableTables = new Map<string, MutableTableEntry>();
   const warnings: SchemaWarning[] = [];
+  const systemTableIdByTable = new Map<string, string>();
   const websocketsEnabledByTable = new Map<string, boolean>();
+  const uiConfigByTable = new Map<string, TableUiConfig>();
   for (const stRow of catalog.systemTables) {
+    if (stRow.id) {
+      systemTableIdByTable.set(stRow.name, stRow.id);
+    }
     websocketsEnabledByTable.set(stRow.name, stRow.websockets_enabled);
+    uiConfigByTable.set(stRow.name, normalizeTableUiConfig(stRow.ui_config));
   }
 
   for (const row of catalog.tables) {
@@ -315,6 +328,8 @@ export async function introspectSchema(
     const routePath = isSystem ? `/system/${routeSlug}` : `/${routeSlug}`;
     const columns = columnsByTable.get(name) ?? new Map<string, ColumnSchema>();
     const relations = new Map<string, RelationSchema>();
+    const systemTableId = systemTableIdByTable.get(name);
+    const uiConfig = uiConfigByTable.get(name);
 
     const tableSchema: TableSchema = {
       name,
@@ -324,7 +339,9 @@ export async function introspectSchema(
       isSystem,
       isView,
       isInternal,
+      ...(systemTableId ? { systemTableId } : {}),
       websocketsEnabled: websocketsEnabledByTable.get(name) ?? false,
+      ...(uiConfig ? { uiConfig } : {}),
       primaryKey: pkMap.get(name) ?? [],
       columns,
       foreignKeys: [],
@@ -859,6 +876,8 @@ interface RawSystemRelationRow {
 }
 
 interface RawSystemTableRow {
+  id: string | null;
   name: string;
   websockets_enabled: boolean;
+  ui_config: unknown;
 }

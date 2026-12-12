@@ -1,0 +1,150 @@
+.collectionInfo {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+  min-width: 0;
+}
+
+.collectionIcon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--fg-muted);
+}
+
+.collectionName {
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-medium);
+  line-height: var(--line-height-normal);
+  color: var(--fg-default);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.statusBadge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-full);
+  transition:
+    background var(--transition-toggle),
+    color var(--transition-toggle),
+    border-color var(--transition-toggle),
+    transform var(--transition-toggle);
+}
+
+.statusAll {
+  background: var(--bg-inverted);
+  color: var(--fg-inverted);
+  border: 1px solid var(--bg-inverted);
+  box-shadow: var(--shadow-row);
+}
+
+.statusAllLocked {
+  background: var(--bg-inverted);
+  color: var(--fg-inverted);
+  border: 1px solid var(--bg-inverted);
+  opacity: 0.55;
+}
+
+.lockedBulkIcon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  color: var(--fg-subdued);
+}
+
+.statusCustom {
+  background: var(--bg-accent);
+  color: var(--fg-accent);
+  border: 1.5px solid var(--border-accent);
+}
+
+.statusDenied {
+  background: var(--bg-normal);
+  color: var(--fg-muted);
+  border: 1px solid var(--border-default);
+}
+
+.statusReadOnly {
+  background: var(--bg-sidebar);
+  color: var(--fg-subdued);
+  border: 1px dashed var(--border-default);
+}
+
+.popoverMenu {
+  padding: var(--space-xs);
+}
+
+.popoverList {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2xs);
+}
+
+.popoverOptionRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-sm);
+  width: 100%;
+}
+
+.popoverOptionActive {
+  font-weight: var(--font-weight-semibold);
+  color: var(--fg-accent);
+}
+
+.popoverOptionLeft {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-sm);
+}
+
+.popoverOptionDot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: var(--radius-full);
+}
+
+.popoverDivider {
+  height: 1px;
+  margin: var(--space-2xs) 0;
+  background: var(--border-subtle);
+}
+
+.popoverFootnote {
+  padding: var(--space-xs) var(--space-sm) var(--space-2xs);
+  border-top: 1px solid var(--border-subtle);
+  margin-top: var(--space-2xs);
+  font-size: var(--font-size-xs);
+  line-height: var(--line-height-normal);
+  color: var(--fg-muted);
+}
+
+.dropdownRow {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-sm);
+}
+
+.noticeRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-md);
+  flex-wrap: wrap;
+}
+
+.noticeText {
+  margin: 0;
+}

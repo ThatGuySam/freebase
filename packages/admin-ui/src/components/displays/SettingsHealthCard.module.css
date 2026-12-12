@@ -1,0 +1,32 @@
+.root {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+}
+
+.warningsCard {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-md);
+  padding: var(--space-lg);
+}
+
+.warningList {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+}
+
+.warningRow {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2xs);
+  padding-top: var(--space-sm);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  color: var(--fg-default);
+}

@@ -46,15 +46,15 @@ const RESERVED_SYSTEM_SLUGS: ReadonlySet<string> = new Set([
   'login',
   'refresh',
   'logout',
-  'password-reset',
-  'magic-link',
+  'password_reset',
+  'magic_link',
   'oauth',
-  'api-tokens',
   'mcp',
   'settings',
   'websockets',
   'automations',
-  'email',
+  'releases',
+  'studio',
 ]);
 
 export function createSystemRouter(deps: SystemRouteDependencies): Router {
@@ -199,7 +199,7 @@ export function createSystemRouter(deps: SystemRouteDependencies): Router {
     res.status(200).json({ data: deleted });
   });
 
-  router.post('/schema/tables/:table/fields', async (req, res) => {
+  router.post('/schema/tables/:table/columns', async (req, res) => {
     await requireSchemaManage(req.actor);
     const created = await schemaManager.createField(
       req.params.table,
@@ -208,21 +208,21 @@ export function createSystemRouter(deps: SystemRouteDependencies): Router {
     res.status(201).json({ data: created });
   });
 
-  router.patch('/schema/tables/:table/fields/:field', async (req, res) => {
+  router.patch('/schema/tables/:table/columns/:column', async (req, res) => {
     await requireSchemaManage(req.actor);
     const updated = await schemaManager.updateField(
       req.params.table,
-      req.params.field,
+      req.params.column,
       req.body as UpdateFieldRequest,
     );
     res.status(200).json({ data: updated });
   });
 
-  router.delete('/schema/tables/:table/fields/:field', async (req, res) => {
+  router.delete('/schema/tables/:table/columns/:column', async (req, res) => {
     await requireSchemaManage(req.actor);
     const body = parseOptionalObjectBody(req.body);
     const confirmDelete = readBooleanFlag(req.query, body, 'confirmDelete');
-    const deleted = await schemaManager.deleteField(req.params.table, req.params.field, {
+    const deleted = await schemaManager.deleteField(req.params.table, req.params.column, {
       confirmDelete,
     });
     res.status(200).json({ data: deleted });
@@ -278,6 +278,29 @@ export function createSystemRouter(deps: SystemRouteDependencies): Router {
     res.status(200).json({ data: results });
   });
 
+  router.get('/auth/config', (_req, res) => {
+    if (!deps.config.enableSystemTables || !deps.authService) {
+      throw new AppError('NOT_FOUND');
+    }
+
+    const oauthProviders: Array<'google' | 'github'> = [];
+    if (deps.config.googleClientId && deps.config.googleClientSecret) {
+      oauthProviders.push('google');
+    }
+    if (deps.config.githubClientId && deps.config.githubClientSecret) {
+      oauthProviders.push('github');
+    }
+
+    res.status(200).json({
+      data: {
+        signup_mode: deps.config.authSignupMode,
+        signup_enabled: deps.config.authSignupMode === 'open',
+        oauth_providers: oauthProviders,
+        email_configured: deps.config.emailTransport !== 'log',
+      },
+    });
+  });
+
   router.post('/login', async (req, res) => {
     if (!deps.config.enableSystemTables || !deps.authService) {
       throw new AppError('NOT_FOUND');
@@ -315,7 +338,7 @@ export function createSystemRouter(deps: SystemRouteDependencies): Router {
     res.status(200).json({ data: result });
   });
 
-  router.post('/password-reset/request', async (req, res) => {
+  router.post('/password_reset/request', async (req, res) => {
     if (!deps.config.enableSystemTables || !deps.authService) {
       throw new AppError('NOT_FOUND');
     }
@@ -327,7 +350,7 @@ export function createSystemRouter(deps: SystemRouteDependencies): Router {
     res.status(200).json({ data: result });
   });
 
-  router.post('/password-reset/confirm', async (req, res) => {
+  router.post('/password_reset/confirm', async (req, res) => {
     if (!deps.config.enableSystemTables || !deps.authService) {
       throw new AppError('NOT_FOUND');
     }
@@ -345,7 +368,7 @@ export function createSystemRouter(deps: SystemRouteDependencies): Router {
     res.status(200).json({ data: result });
   });
 
-  router.post('/magic-link/request', async (req, res) => {
+  router.post('/magic_link/request', async (req, res) => {
     if (!deps.config.enableSystemTables || !deps.authService) {
       throw new AppError('NOT_FOUND');
     }
@@ -411,7 +434,7 @@ export function createSystemRouter(deps: SystemRouteDependencies): Router {
     await deps.fileService.handleDownloadContent(req, res, req.params.id);
   });
 
-  router.post('/api-tokens', async (req, res) => {
+  router.post('/api_tokens', async (req, res) => {
     if (!deps.config.enableSystemTables || !deps.authService) {
       throw new AppError('NOT_FOUND');
     }
@@ -735,7 +758,7 @@ export function createSystemRouter(deps: SystemRouteDependencies): Router {
     );
   });
 
-  router.post('/email/send', async (req, res) => {
+  router.post('/emails/send', async (req, res) => {
     if (!deps.config.enableSystemTables || !deps.emailService) {
       throw new AppError('NOT_FOUND');
     }
@@ -761,7 +784,7 @@ export function createSystemRouter(deps: SystemRouteDependencies): Router {
     }
     throw new AppError(
       'BAD_REQUEST',
-      'Use POST /system/email/send to send emails; system_emails rows cannot be created or updated directly',
+      'Use POST /system/emails/send to send emails; system_emails rows cannot be created or updated directly',
       { table: 'system_emails' },
     );
   });

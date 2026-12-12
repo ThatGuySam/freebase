@@ -8,21 +8,24 @@ WORKDIR /app
 
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
 COPY LICENSE ./
+COPY packages/admin-ui/package.json ./packages/admin-ui/package.json
 COPY packages/filters/package.json ./packages/filters/package.json
 COPY packages/mcp/package.json ./packages/mcp/package.json
 COPY packages/server/package.json ./packages/server/package.json
 COPY testing/postgres/package.json ./testing/postgres/package.json
 
-RUN pnpm install --frozen-lockfile --ignore-scripts
+RUN pnpm install --frozen-lockfile --ignore-scripts --filter . --filter @freebase-fun/filters --filter freebase-mcp --filter @freebase-fun/server --filter @freebase-fun/admin-ui
 
 COPY packages/filters ./packages/filters
 COPY packages/mcp ./packages/mcp
 COPY packages/server ./packages/server
+COPY packages/admin-ui ./packages/admin-ui
 
-RUN pnpm --filter @baas/filters build \
-  && pnpm --filter @baas/mcp build \
-  && pnpm --filter @baas/server build \
-  && pnpm --filter @baas/server --prod deploy --legacy /prod/server
+RUN pnpm --filter @freebase-fun/filters build \
+  && pnpm --filter freebase-mcp build \
+  && pnpm --filter @freebase-fun/server build \
+  && pnpm --filter @freebase-fun/admin-ui build \
+  && pnpm --filter @freebase-fun/server --prod deploy --legacy /prod/server
 
 FROM node:20-alpine AS runner
 
@@ -32,6 +35,7 @@ ENV NODE_ENV=production
 ENV PORT=3000
 
 COPY --from=builder --chown=node:node /prod/server ./
+COPY --from=builder --chown=node:node /app/packages/admin-ui/dist ./studio
 COPY --from=builder --chown=node:node /app/LICENSE ./LICENSE
 
 RUN mkdir -p /app/storage \

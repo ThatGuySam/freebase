@@ -2,6 +2,7 @@ import { sql } from 'kysely';
 import { INTERNAL_SYSTEM_TABLES, isWriteOnlyColumn } from '../access/access-gate.js';
 import type { ServerConfig } from '../config/server-config.js';
 import type { DatabaseClient } from '../db/database-types.js';
+import { pickUniqueTriggerSlug } from '../triggers/trigger-env.js';
 import { hashPassword } from './password-hash.js';
 
 export const SYSTEM_TABLE_NAMES = [
@@ -58,6 +59,7 @@ export const BUILTIN_SYSTEM_TABLE_COLUMNS: ReadonlyMap<
       'kind',
       'is_admin',
       'status',
+      'avatar_file_id',
       'created_at',
       'updated_at',
     ]),
@@ -69,7 +71,7 @@ export const BUILTIN_SYSTEM_TABLE_COLUMNS: ReadonlyMap<
       'id',
       'storage',
       'storage_key',
-      'filename_download',
+      'original_filename',
       'title',
       'mime_type',
       'size_bytes',
@@ -211,7 +213,7 @@ export interface SystemRoleRow {
 export interface PolicyRuleDefinition {
   table: string;
   action: 'read' | 'create' | 'update' | 'delete' | '*';
-  fields: '*' | string[];
+  columns: '*' | string[];
   rowFilter?: Record<string, unknown> | null;
   checkFilter?: Record<string, unknown> | null;
 }
@@ -228,7 +230,7 @@ export interface SystemFileRow {
   id: string;
   storage: 'local' | 's3';
   storage_key: string;
-  filename_download: string;
+  original_filename: string;
   title: string | null;
   mime_type: string;
   size_bytes: string;
@@ -265,7 +267,17 @@ export interface SystemEmailRow {
   id: string;
   status: 'pending' | 'sending' | 'sent' | 'failed';
   to_address: string;
+  to_addresses: string[];
+  from_address: string | null;
+  reply_to: string | null;
+  cc_addresses: string[] | null;
+  bcc_addresses: string[] | null;
   subject: string;
+  template_id: string | null;
+  attachment_file_ids: string[] | null;
+  idempotency_key: string | null;
+  provider: string | null;
+  provider_message_id: string | null;
   sent_by_user_id: string | null;
   attempts: number;
   next_run_at: string;
@@ -289,6 +301,32 @@ export async function bootstrapSystemTables(
   await dbClient.ensureSystemTableCreateRights(schema);
 
   await dbClient.withTimeout(async (trx) => {
+    const renameColumnIfLegacyExists = async (
+      tableName: string,
+      oldColumn: string,
+      newColumn: string,
+    ): Promise<void> => {
+      const colCheck = await sql<{ column_name: string }>`
+        SELECT a.attname AS column_name
+        FROM pg_catalog.pg_attribute a
+        JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = ${schema}
+          AND c.relname = ${tableName}
+          AND a.attnum > 0
+          AND NOT a.attisdropped
+          AND a.attname IN (${oldColumn}, ${newColumn})
+      `.execute(trx);
+
+      const present = new Set(colCheck.rows.map((r) => r.column_name));
+      if (present.has(oldColumn) && !present.has(newColumn)) {
+        await sql`
+          ALTER TABLE ${sql.id(schema, tableName)}
+          RENAME COLUMN ${sql.id(oldColumn)} TO ${sql.id(newColumn)}
+        `.execute(trx);
+      }
+    };
+
     await sql`
       CREATE TABLE IF NOT EXISTS ${sql.id(schema, 'system_users')} (
         id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -483,7 +521,7 @@ export async function bootstrapSystemTables(
         id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
         storage text NOT NULL CHECK (storage IN ('local', 's3')),
         storage_key text NOT NULL UNIQUE,
-        filename_download text NOT NULL,
+        original_filename text NOT NULL,
         title text,
         mime_type text NOT NULL,
         size_bytes bigint NOT NULL CHECK (size_bytes >= 0),
@@ -499,6 +537,24 @@ export async function bootstrapSystemTables(
       CREATE INDEX IF NOT EXISTS ${sql.id('idx_system_files_uploaded_by')}
       ON ${sql.id(schema, 'system_files')} (uploaded_by)
     `.execute(trx);
+
+    await sql`
+      ALTER TABLE ${sql.id(schema, 'system_users')}
+      ADD COLUMN IF NOT EXISTS avatar_file_id uuid
+      REFERENCES ${sql.id(schema, 'system_files')}(id) ON DELETE SET NULL
+    `.execute(trx);
+
+    await sql`
+      CREATE INDEX IF NOT EXISTS ${sql.id('idx_system_users_avatar_file_id')}
+      ON ${sql.id(schema, 'system_users')} (avatar_file_id)
+    `.execute(trx);
+
+    // Idempotent column rename for databases bootstrapped before API naming cleanup.
+    await renameColumnIfLegacyExists(
+      'system_files',
+      'filename_download',
+      'original_filename',
+    );
 
     await sql`
       CREATE TABLE IF NOT EXISTS ${sql.id(schema, 'system_api_tokens')} (
@@ -535,8 +591,15 @@ export async function bootstrapSystemTables(
       CREATE TABLE IF NOT EXISTS ${sql.id(schema, 'system_tables')} (
         id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
         name text NOT NULL UNIQUE,
-        websockets_enabled boolean NOT NULL DEFAULT false
+        websockets_enabled boolean NOT NULL DEFAULT false,
+        ui_config jsonb NOT NULL DEFAULT '{}'::jsonb
       )
+    `.execute(trx);
+
+    // Idempotent column upgrade for databases bootstrapped before Studio ui_config.
+    await sql`
+      ALTER TABLE ${sql.id(schema, 'system_tables')}
+        ADD COLUMN IF NOT EXISTS ui_config jsonb NOT NULL DEFAULT '{}'::jsonb
     `.execute(trx);
 
     await sql`
@@ -554,9 +617,11 @@ export async function bootstrapSystemTables(
         endpoint_auth text NOT NULL DEFAULT 'policy' CHECK (endpoint_auth IN ('public', 'authenticated', 'policy', 'secret')),
         endpoint_mode text NOT NULL DEFAULT 'async' CHECK (endpoint_mode IN ('async', 'sync')),
         webhook_secret_hash text,
+        webhook_secret_env text,
         run_as text NOT NULL DEFAULT 'actor' CHECK (run_as IN ('actor', 'user', 'none')),
         run_as_user_id uuid REFERENCES ${sql.id(schema, 'system_users')}(id) ON DELETE SET NULL,
-        token_ttl_sec integer NOT NULL DEFAULT 600 CHECK (token_ttl_sec >= 10 AND token_ttl_sec <= 86400),
+        run_as_user_env text,
+        token_ttl_seconds integer NOT NULL DEFAULT 600 CHECK (token_ttl_seconds >= 10 AND token_ttl_seconds <= 86400),
         target_url text NOT NULL,
         signing_secret text NOT NULL,
         max_attempts integer NOT NULL DEFAULT 5 CHECK (max_attempts >= 1 AND max_attempts <= 20),
@@ -566,6 +631,48 @@ export async function bootstrapSystemTables(
         updated_at timestamptz NOT NULL DEFAULT now()
       )
     `.execute(trx);
+
+    // Idempotent column upgrades for databases bootstrapped before Portable Triggers.
+    await sql`
+      ALTER TABLE ${sql.id(schema, 'system_triggers')}
+        ADD COLUMN IF NOT EXISTS webhook_secret_env text,
+        ADD COLUMN IF NOT EXISTS run_as_user_env text
+    `.execute(trx);
+
+    // Idempotent column rename for databases bootstrapped before API naming cleanup.
+    await renameColumnIfLegacyExists(
+      'system_triggers',
+      'token_ttl_sec',
+      'token_ttl_seconds',
+    );
+
+    // Backfill missing slugs on existing system_triggers rows deterministically.
+    const missingSlugRows = await sql<{ id: string; name: string }>`
+      SELECT id, name
+      FROM ${sql.id(schema, 'system_triggers')}
+      WHERE slug IS NULL
+      ORDER BY created_at ASC, id ASC
+    `.execute(trx);
+
+    if (missingSlugRows.rows.length > 0) {
+      const existingSlugsRes = await sql<{ slug: string }>`
+        SELECT slug
+        FROM ${sql.id(schema, 'system_triggers')}
+        WHERE slug IS NOT NULL
+      `.execute(trx);
+      const usedSlugs = new Set<string>(existingSlugsRes.rows.map((r) => r.slug));
+
+      for (const row of missingSlugRows.rows) {
+        const generatedSlug = pickUniqueTriggerSlug(row.name, usedSlugs);
+        usedSlugs.add(generatedSlug);
+        await sql`
+          UPDATE ${sql.id(schema, 'system_triggers')}
+          SET slug = ${generatedSlug}
+          WHERE id = ${row.id}::uuid
+            AND slug IS NULL
+        `.execute(trx);
+      }
+    }
 
     await sql`
       CREATE INDEX IF NOT EXISTS ${sql.id('idx_system_triggers_run_as_user_id')}
@@ -595,7 +702,7 @@ export async function bootstrapSystemTables(
         trigger_chain text[] NOT NULL DEFAULT '{}'::text[],
         payload jsonb NOT NULL,
         response_body jsonb,
-        attempt integer NOT NULL DEFAULT 0,
+        attempts integer NOT NULL DEFAULT 0,
         max_attempts integer NOT NULL DEFAULT 5,
         next_run_at timestamptz NOT NULL DEFAULT now(),
         locked_at timestamptz,
@@ -626,14 +733,29 @@ export async function bootstrapSystemTables(
       ON ${sql.id(schema, 'system_jobs')} (status, next_run_at)
     `.execute(trx);
 
+    // Idempotent column rename for databases bootstrapped before API naming cleanup.
+    await renameColumnIfLegacyExists('system_jobs', 'attempt', 'attempts');
+
     await sql`
       CREATE TABLE IF NOT EXISTS ${sql.id(schema, 'system_emails')} (
         id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
         status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'sending', 'sent', 'failed')),
         to_address text NOT NULL,
+        to_addresses text[] NOT NULL DEFAULT '{}'::text[],
+        from_address text,
+        reply_to text,
+        cc_addresses text[],
+        bcc_addresses text[],
         subject text NOT NULL,
         text_body text,
         html_body text,
+        template_id text,
+        template_data jsonb,
+        attachment_file_ids uuid[],
+        idempotency_key text,
+        request_hash text,
+        provider text,
+        provider_message_id text,
         sent_by_user_id uuid REFERENCES ${sql.id(schema, 'system_users')}(id) ON DELETE SET NULL,
         attempts integer NOT NULL DEFAULT 0,
         next_run_at timestamptz NOT NULL DEFAULT now(),
@@ -644,6 +766,29 @@ export async function bootstrapSystemTables(
       )
     `.execute(trx);
 
+    // Idempotent column upgrades for databases bootstrapped before Email Pro Integrations.
+    await sql`
+      ALTER TABLE ${sql.id(schema, 'system_emails')}
+        ADD COLUMN IF NOT EXISTS to_addresses text[] NOT NULL DEFAULT '{}'::text[],
+        ADD COLUMN IF NOT EXISTS from_address text,
+        ADD COLUMN IF NOT EXISTS reply_to text,
+        ADD COLUMN IF NOT EXISTS cc_addresses text[],
+        ADD COLUMN IF NOT EXISTS bcc_addresses text[],
+        ADD COLUMN IF NOT EXISTS template_id text,
+        ADD COLUMN IF NOT EXISTS template_data jsonb,
+        ADD COLUMN IF NOT EXISTS attachment_file_ids uuid[],
+        ADD COLUMN IF NOT EXISTS idempotency_key text,
+        ADD COLUMN IF NOT EXISTS request_hash text,
+        ADD COLUMN IF NOT EXISTS provider text,
+        ADD COLUMN IF NOT EXISTS provider_message_id text
+    `.execute(trx);
+
+    await sql`
+      UPDATE ${sql.id(schema, 'system_emails')}
+      SET to_addresses = ARRAY[to_address]
+      WHERE cardinality(to_addresses) = 0
+    `.execute(trx);
+
     await sql`
       CREATE INDEX IF NOT EXISTS ${sql.id('idx_system_emails_sent_by_user_id')}
       ON ${sql.id(schema, 'system_emails')} (sent_by_user_id)
@@ -652,6 +797,21 @@ export async function bootstrapSystemTables(
     await sql`
       CREATE INDEX IF NOT EXISTS ${sql.id('idx_system_emails_poll')}
       ON ${sql.id(schema, 'system_emails')} (status, next_run_at)
+    `.execute(trx);
+
+    await sql`
+      CREATE UNIQUE INDEX IF NOT EXISTS ${sql.id('idx_system_emails_sender_idempotency')}
+      ON ${sql.id(schema, 'system_emails')} (
+        COALESCE(sent_by_user_id, '00000000-0000-0000-0000-000000000000'::uuid),
+        idempotency_key
+      )
+      WHERE idempotency_key IS NOT NULL
+    `.execute(trx);
+
+    await sql`
+      CREATE INDEX IF NOT EXISTS ${sql.id('idx_system_emails_provider_message_id')}
+      ON ${sql.id(schema, 'system_emails')} (provider_message_id)
+      WHERE provider_message_id IS NOT NULL
     `.execute(trx);
   });
 

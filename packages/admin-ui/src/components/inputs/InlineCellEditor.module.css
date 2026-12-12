@@ -1,0 +1,17 @@
+.inlineInput {
+  width: 100%;
+  min-width: 0;
+  border-color: var(--semantic-primary);
+}
+
+.selectWrap {
+  width: 100%;
+  min-width: 0;
+}
+
+.savingWrap {
+  width: 100%;
+  min-width: 0;
+  pointer-events: none;
+  opacity: 0.6;
+}
