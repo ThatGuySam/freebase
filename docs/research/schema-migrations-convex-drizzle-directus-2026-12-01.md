@@ -1,6 +1,8 @@
 # Schema migrations in Convex, Drizzle, and Directus
 
 > Research done with AI (OpenAI Codex agent, Sol), directed and reviewed by Sam Carlton. Verify before relying on it.
+>
+> Written 2026-12-01 against commit `0d8a798`, when this project was still called BaaS / Backend-in-a-Box (now Freebase). Since then the repo gained `seed:mvp`, `seed:wipe` and a dev-to-prod spec, so read "BaaS" as Freebase and check the "current state" notes against today's code.
 
 **December 1, 2026 · Backend-in-a-Box**
 
