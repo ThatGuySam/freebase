@@ -3,6 +3,8 @@
 2026-12-01
 
 > Research done with AI (OpenAI Codex agent, Sol), directed and reviewed by Sam Carlton. Verify before relying on it.
+>
+> Written 2026-12-01 against commit `0d8a798`, when this project was still called BaaS / Backend-in-a-Box (now Freebase). Since then the repo gained `seed:mvp`, `seed:wipe` and a dev-to-prod spec, so read "BaaS" as Freebase and check the "current state" notes against today's code.
 
 The local loop works when a developer can start the backend, load familiar data, sign in as the right person, and reproduce a failure on another machine. Backend tools make parts of that loop easy, then lose time to runtime setup, hidden state, or differences between local and hosted environments.
 
