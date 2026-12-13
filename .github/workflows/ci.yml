@@ -31,6 +31,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
@@ -39,7 +41,18 @@ jobs:
           cache: pnpm
       - run: node scripts/check-tls-capability.ts
       - run: pnpm install --frozen-lockfile
+      - name: Check formatting on changed files
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          # The first parent of GitHub's PR merge commit is the base branch.
+          git diff --name-only -z --no-renames --diff-filter=AMT HEAD^1 HEAD -- \
+            'packages/*.ts' 'packages/*.tsx' 'packages/*.css' 'testing/*.ts' \
+            'scripts/*.ts' 'docs/*.md' README.md TODO.md CHANGELOG.md \
+            'tooling/*.js' eslint.config.js '.github/workflows/*.yml' \
+            | xargs -0 -r pnpm exec prettier --check --
       - run: pnpm format:check
+        if: github.event_name == 'push'
       - run: pnpm build
       - run: pnpm docs:check
       - run: pnpm lint
