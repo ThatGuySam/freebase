@@ -1,25 +1,31 @@
 import { DataTable, type DataColumn } from '@ds/components/displays/DataTable';
-import { CollectionControls } from '@ds/components/inputs/CollectionControls';
+import {
+  CollectionControls,
+  type CollectionSortField,
+  type CollectionSortRule,
+} from '@ds/components/inputs/CollectionControls';
+import {
+  matchesCollectionFilter,
+  sortCollection,
+} from '@ds/components/inputs/collectionQuery';
+import type {
+  FilterFieldDefinition,
+  FilterGroupValue,
+} from '@ds/components/inputs/FilterBuilder';
 import {
   ViewModeToggle,
   type ViewModeOption,
 } from '@ds/components/inputs/ViewModeToggle';
 import { Button } from '@ds/components/primitives/Button';
-import { Card } from '@ds/components/primitives/Card';
 import { Checkbox } from '@ds/components/primitives/Checkbox';
 import { Chip } from '@ds/components/primitives/Chip';
-import { ConfirmDialog } from '@ds/components/primitives/ConfirmDialog';
 import { Icon } from '@ds/components/primitives/Icon';
 import { IconButton } from '@ds/components/primitives/IconButton';
 import { Notice } from '@ds/components/primitives/Notice';
 import { Reveal } from '@ds/components/primitives/Reveal';
 import type { SelectOption } from '@ds/components/primitives/Select';
 import { Text } from '@ds/components/primitives/Text';
-import { ModuleWorkspace } from '@ds/components/widgets/ModuleWorkspace';
-import {
-  RecordFormWidget,
-  type RecordFieldDef,
-} from '@ds/components/widgets/RecordFormWidget';
+import { Tooltip } from '@ds/components/primitives/Tooltip';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { FREEBASE_BASE_URL } from '../../api/client';
@@ -44,15 +50,14 @@ import type {
   TriggerRunAs,
 } from '../../api/types';
 import { useNotificationsStore } from '../../state/notifications-store';
+import { ItemDetailsWidget, type ItemFieldDef } from './ItemDetailsWidget';
 import styles from './WebhooksWorkspaceWidget.module.css';
 
 type WorkspaceView = 'config' | 'jobs';
-type SaveStatus = 'saved' | 'dirty' | 'saving' | 'error';
-type JobStatusFilter = 'all' | JobStatus;
 
 const VIEW_MODE_OPTIONS: readonly ViewModeOption<WorkspaceView>[] = [
   { value: 'config', label: 'Config', icon: 'sliders' },
-  { value: 'jobs', label: 'Deliveries', icon: 'activity' },
+  { value: 'jobs', label: 'Deliveries', icon: 'send' },
 ];
 
 const DATA_ACTION_OPTIONS = [
@@ -79,24 +84,49 @@ const ENDPOINT_AUTH_OPTIONS: SelectOption[] = [
   { value: 'secret', label: 'Webhook Secret' },
 ];
 
-const JOB_STATUS_CHIPS: readonly { id: JobStatusFilter; label: string }[] = [
-  { id: 'all', label: 'All' },
-  { id: 'failed', label: 'Failed' },
-  { id: 'pending', label: 'Pending' },
-  { id: 'running', label: 'Running' },
-  { id: 'completed', label: 'Completed' },
+const JOB_FILTER_FIELDS: readonly FilterFieldDefinition[] = [
+  {
+    id: 'status',
+    label: 'Status',
+    type: 'enum',
+    operators: ['_eq', '_neq'],
+    choices: [
+      { label: 'Pending', value: 'pending' },
+      { label: 'Running', value: 'running' },
+      { label: 'Completed', value: 'completed' },
+      { label: 'Failed', value: 'failed' },
+    ],
+  },
+  {
+    id: 'event_type',
+    label: 'Event',
+    type: 'text',
+    operators: ['_icontains', '_eq'],
+  },
+  {
+    id: 'last_error',
+    label: 'Error',
+    type: 'text',
+    operators: ['_icontains', '_nempty', '_empty'],
+  },
+];
+
+const JOB_SORT_FIELDS: readonly CollectionSortField[] = [
+  { id: 'created_at', label: 'Created', kind: 'date' },
+  { id: 'status', label: 'Status', kind: 'alpha' },
+  { id: 'attempts', label: 'Attempts', kind: 'numeric' },
 ];
 
 export function getTriggerKindIcon(kind: TriggerKind): string {
   switch (kind) {
     case 'data':
-      return 'database';
+      return 'table';
     case 'auth':
       return 'lock';
     case 'schedule':
       return 'clock';
     case 'endpoint':
-      return 'zap';
+      return 'globe';
   }
 }
 
@@ -241,12 +271,16 @@ export function WebhooksWorkspaceWidget({
   // Save / delete state
   const [isSaving, setIsSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
-  const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
 
   // Deliveries state
   const [jobSearch, setJobSearch] = useState('');
-  const [jobStatusFilter, setJobStatusFilter] = useState<JobStatusFilter>('all');
-  const [busyJobId, setBusyJobId] = useState<string | null>(null);
+  const [jobFilters, setJobFilters] = useState<FilterGroupValue | null>(null);
+  const [jobSort, setJobSort] = useState<CollectionSortRule | null>({
+    fieldId: 'created_at',
+    direction: 'desc',
+  });
+  const [selectedJobIds, setSelectedJobIds] = useState<Set<string>>(new Set());
+  const [jobsActionBusy, setJobsActionBusy] = useState(false);
   const [jobActionError, setJobActionError] = useState<string | null>(null);
 
   const lastTriggerIdRef = useRef<string | undefined>(undefined);
@@ -281,9 +315,9 @@ export function WebhooksWorkspaceWidget({
     if (lastTriggerIdRef.current !== trigger.id) {
       lastTriggerIdRef.current = trigger.id;
       hydrateFromTrigger(trigger);
-      setDeleteDialogOpen(false);
       setJobSearch('');
-      setJobStatusFilter('all');
+      setJobFilters(null);
+      setSelectedJobIds(new Set());
       setJobActionError(null);
     }
   }, [trigger]);
@@ -298,8 +332,8 @@ export function WebhooksWorkspaceWidget({
 
   const filteredJobs = useMemo(() => {
     const q = jobSearch.trim().toLowerCase();
-    return allJobs.filter((job) => {
-      if (jobStatusFilter !== 'all' && job.status !== jobStatusFilter) {
+    const matched = allJobs.filter((job) => {
+      if (!matchesCollectionFilter(job, jobFilters)) {
         return false;
       }
       if (q.length === 0) {
@@ -312,7 +346,11 @@ export function WebhooksWorkspaceWidget({
         job.last_status_code !== null && String(job.last_status_code).includes(q);
       return inEvent || inError || inId || inStatus;
     });
-  }, [allJobs, jobStatusFilter, jobSearch]);
+    return sortCollection(matched, jobSort, (job, fieldId) => {
+      if (fieldId === 'created_at') return new Date(job.created_at).getTime();
+      return (job as unknown as Record<string, unknown>)[fieldId];
+    });
+  }, [allJobs, jobSearch, jobFilters, jobSort]);
 
   const writableTables = useMemo(() => {
     const candidates = tables.filter((t) => !t.isView);
@@ -380,7 +418,9 @@ export function WebhooksWorkspaceWidget({
     if (trigger.kind === 'data') {
       if (tableName !== (trigger.table_name ?? '')) return true;
       if (!sameStringSet(actions, trigger.actions ?? [])) return true;
-      if (!sameStringSet(parseWatchColumns(watchColumnsText), trigger.watch_columns ?? [])) {
+      if (
+        !sameStringSet(parseWatchColumns(watchColumnsText), trigger.watch_columns ?? [])
+      ) {
         return true;
       }
       if (filterJsonText.trim() !== formatFilterJson(trigger.filter).trim()) {
@@ -585,69 +625,85 @@ export function WebhooksWorkspaceWidget({
     onTriggerDeleted(trigger.id);
   };
 
-  const handleRetryJob = async (job: SystemJobRecord) => {
-    if (!trigger || busyJobId) {
+  const selectedJobs = useMemo(
+    () => filteredJobs.filter((j) => selectedJobIds.has(j.id)),
+    [filteredJobs, selectedJobIds],
+  );
+  const retryableSelectedJobs = useMemo(
+    () => selectedJobs.filter((j) => j.status === 'failed'),
+    [selectedJobs],
+  );
+  const deletableSelectedJobs = useMemo(
+    () => selectedJobs.filter((j) => j.status !== 'running'),
+    [selectedJobs],
+  );
+
+  const handleRetrySelectedJobs = async () => {
+    if (!trigger || jobsActionBusy || retryableSelectedJobs.length === 0) {
       return;
     }
-    setBusyJobId(job.id);
+    setJobsActionBusy(true);
     setJobActionError(null);
     try {
-      const updated = await retryJob(job.id);
+      const updatedJobs = await Promise.all(
+        retryableSelectedJobs.map((job) => retryJob(job.id)),
+      );
       await queryClient.invalidateQueries({ queryKey: queryKeys.jobs(trigger.id) });
-      onJobUpdated?.(updated);
+      for (const updated of updatedJobs) {
+        onJobUpdated?.(updated);
+      }
+      setSelectedJobIds(new Set());
       useNotificationsStore.getState().pushNotification({
         id: 'job-retry',
         variant: 'info',
-        message: `Queued retry for job ${job.id.slice(0, 8)}.`,
+        message:
+          updatedJobs.length === 1
+            ? `Queued retry for job ${updatedJobs[0].id.slice(0, 8)}.`
+            : `Queued retries for ${updatedJobs.length} failed jobs.`,
       });
     } catch (err) {
       setJobActionError(err instanceof Error ? err.message : 'Failed to retry job.');
     } finally {
-      setBusyJobId(null);
+      setJobsActionBusy(false);
     }
   };
 
-  const handleDeleteJob = async (job: SystemJobRecord) => {
-    if (!trigger || busyJobId) {
+  const handleDeleteSelectedJobs = async () => {
+    if (!trigger || jobsActionBusy || deletableSelectedJobs.length === 0) {
       return;
     }
-    setBusyJobId(job.id);
+    setJobsActionBusy(true);
     setJobActionError(null);
     try {
-      await deleteJob(job.id);
+      await Promise.all(deletableSelectedJobs.map((job) => deleteJob(job.id)));
       await queryClient.invalidateQueries({ queryKey: queryKeys.jobs(trigger.id) });
-      onJobDeleted?.(job.id);
+      for (const job of deletableSelectedJobs) {
+        onJobDeleted?.(job.id);
+      }
+      setSelectedJobIds(new Set());
       useNotificationsStore.getState().pushNotification({
         id: 'job-delete',
         variant: 'info',
-        message: `Deleted job ${job.id.slice(0, 8)}.`,
+        message:
+          deletableSelectedJobs.length === 1
+            ? `Deleted job ${deletableSelectedJobs[0].id.slice(0, 8)}.`
+            : `Deleted ${deletableSelectedJobs.length} jobs.`,
       });
     } catch (err) {
       setJobActionError(err instanceof Error ? err.message : 'Failed to delete job.');
     } finally {
-      setBusyJobId(null);
+      setJobsActionBusy(false);
     }
   };
 
   // Empty / loading / error states when no trigger is selected
   if (!trigger) {
     return (
-      <ModuleWorkspace
-        icon={<Icon name="repeat" size={16} />}
-        title="Webhooks & Triggers"
-        layout="padded"
-      >
-        <div className={styles.emptyState}>
-          {isLoading ? (
-            <div className={styles.emptyBody}>
-              <div className={styles.emptyIcon}>
-                <Icon name="loader" size={20} color="var(--fg-muted)" />
-              </div>
-              <Text preset="body-sm" color="muted">
-                Loading triggers…
-              </Text>
-            </div>
-          ) : loadError ? (
+      <ItemDetailsWidget
+        itemKey="webhooks-empty"
+        canEdit={false}
+        notices={
+          !isLoading && loadError ? (
             <Notice type="danger" title="Failed to load triggers">
               <div className={styles.noticeRow}>
                 <p className={styles.noticeText}>{retainedLoadError}</p>
@@ -658,52 +714,40 @@ export function WebhooksWorkspaceWidget({
                 ) : null}
               </div>
             </Notice>
-          ) : (
-            <Card>
+          ) : undefined
+        }
+        extraActions={
+          !isLoading && !loadError ? (
+            <IconButton
+              icon="plus"
+              size="sm"
+              variant="ghost"
+              label="New trigger"
+              onClick={onCreateTriggerClick}
+            />
+          ) : undefined
+        }
+        customBody={
+          isLoading ? (
+            <div className={styles.emptyState}>
               <div className={styles.emptyBody}>
-                <div className={styles.emptyIcon}>
-                  <Icon name="repeat" size={20} color="var(--fg-muted)" />
-                </div>
-                <Text preset="heading-lg">No triggers configured yet</Text>
+                <Icon name="loader" size={20} color="var(--fg-muted)" />
                 <Text preset="body-sm" color="muted">
-                  Create a data, auth, scheduled, or custom endpoint trigger to deliver
-                  signed webhooks to your services.
+                  Loading triggers…
                 </Text>
-                <Button
-                  type="button"
-                  kind="primary"
-                  small
-                  onClick={onCreateTriggerClick}
-                >
-                  <span className={styles.btnInline}>
-                    <Icon name="plus" size={14} />
-                    <span>New Trigger</span>
-                  </span>
-                </Button>
               </div>
-            </Card>
-          )}
-        </div>
-      </ModuleWorkspace>
+            </div>
+          ) : !loadError ? (
+            <div className={styles.emptyState}>
+              <Text preset="body-sm" color="muted">
+                Select a trigger from the browser to inspect or edit.
+              </Text>
+            </div>
+          ) : undefined
+        }
+      />
     );
   }
-
-  const saveStatus: SaveStatus = isSaving
-    ? 'saving'
-    : saveError
-      ? 'error'
-      : isDirty
-        ? 'dirty'
-        : 'saved';
-
-  const statusLabel =
-    saveStatus === 'saving'
-      ? 'Saving…'
-      : saveStatus === 'error'
-        ? 'Error'
-        : saveStatus === 'dirty'
-          ? 'Unsaved'
-          : 'Saved';
 
   const runAsOptions: SelectOption[] =
     trigger.kind === 'schedule'
@@ -719,7 +763,7 @@ export function WebhooksWorkspaceWidget({
 
   const endpointUrl = `${FREEBASE_BASE_URL}/system/automations/${slug.trim() || trigger.id}`;
 
-  const sharedFields: RecordFieldDef[] = [
+  const sharedFields: ItemFieldDef[] = [
     {
       name: 'name',
       label: 'Name',
@@ -871,7 +915,7 @@ export function WebhooksWorkspaceWidget({
     },
   ];
 
-  const kindFields: RecordFieldDef[] = [];
+  const kindFields: ItemFieldDef[] = [];
 
   if (trigger.kind === 'data') {
     kindFields.push(
@@ -893,14 +937,14 @@ export function WebhooksWorkspaceWidget({
         type: 'custom',
         value: actions,
         width: 'half',
-        render: () => (
+        render: (isReadOnly) => (
           <div className={styles.checkboxGroup}>
             {DATA_ACTION_OPTIONS.map((opt) => (
               <Checkbox
                 key={opt.value}
                 label={opt.label}
                 checked={actions.includes(opt.value)}
-                disabled={isSaving}
+                disabled={Boolean(isReadOnly) || isSaving}
                 onChange={(checked) => toggleAction(opt.value, checked)}
               />
             ))}
@@ -941,14 +985,14 @@ export function WebhooksWorkspaceWidget({
       type: 'custom',
       value: actions,
       width: 'full',
-      render: () => (
+      render: (isReadOnly) => (
         <div className={styles.checkboxGroup}>
           {AUTH_EVENT_OPTIONS.map((opt) => (
             <Checkbox
               key={opt.value}
               label={opt.label}
               checked={actions.includes(opt.value)}
-              disabled={isSaving}
+              disabled={Boolean(isReadOnly) || isSaving}
               onChange={(checked) => toggleAction(opt.value, checked)}
             />
           ))}
@@ -1046,7 +1090,7 @@ export function WebhooksWorkspaceWidget({
     );
   }
 
-  const fields: RecordFieldDef[] = [...sharedFields, ...kindFields];
+  const fields: ItemFieldDef[] = [...sharedFields, ...kindFields];
 
   const jobColumns: DataColumn<SystemJobRecord>[] = [
     {
@@ -1054,12 +1098,7 @@ export function WebhooksWorkspaceWidget({
       label: 'Status',
       width: '110px',
       render: (job) => (
-        <Chip
-          label={job.status}
-          tone={getJobStatusTone(job.status)}
-          small
-          outlined
-        />
+        <Chip label={job.status} tone={getJobStatusTone(job.status)} small outlined />
       ),
     },
     {
@@ -1099,144 +1138,15 @@ export function WebhooksWorkspaceWidget({
       label: 'Created',
       width: '160px',
       render: (job) => (
-        <span className={styles.mutedCell}>
-          {formatTriggerDateTime(job.created_at)}
-        </span>
+        <span className={styles.mutedCell}>{formatTriggerDateTime(job.created_at)}</span>
       ),
-    },
-    {
-      key: 'actions',
-      label: 'Actions',
-      width: '92px',
-      align: 'right',
-      render: (job) => {
-        const rowBusy = busyJobId === job.id;
-        return (
-          <div
-            className={styles.rowActions}
-            onClick={(e) => e.stopPropagation()}
-          >
-            {job.status === 'failed' ? (
-              <IconButton
-                icon="rotate-cw"
-                size="sm"
-                variant="ghost"
-                disabled={rowBusy}
-                label={`Retry job ${job.id.slice(0, 8)}`}
-                onClick={() => void handleRetryJob(job)}
-              />
-            ) : null}
-            {job.status !== 'running' ? (
-              <IconButton
-                icon="trash-2"
-                size="sm"
-                variant="ghost"
-                disabled={rowBusy}
-                label={`Delete job ${job.id.slice(0, 8)}`}
-                onClick={() => void handleDeleteJob(job)}
-              />
-            ) : null}
-          </div>
-        );
-      },
     },
   ];
 
-  const headerBadges = (
-    <>
-      <Chip label={getTriggerKindLabel(trigger.kind)} tone="neutral" small outlined />
-      <Chip
-        label={trigger.enabled ? 'Enabled' : 'Paused'}
-        tone={trigger.enabled ? 'success' : 'neutral'}
-        small
-        outlined={!trigger.enabled}
-      />
-    </>
-  );
-
-  const headerActions = (
-    <>
-      <ViewModeToggle
-        options={VIEW_MODE_OPTIONS}
-        value={viewMode}
-        ariaLabel="Trigger workspace view"
-        onChange={setViewMode}
-      />
-
-      <span className={styles.actionDivider} aria-hidden />
-
-      {viewMode === 'config' ? (
-        <>
-          <span
-            className={styles.saveIndicator}
-            data-status={saveStatus}
-            aria-live="polite"
-          >
-            {statusLabel}
-          </span>
-
-          {isDirty ? (
-            <Button
-              type="button"
-              kind="info"
-              outlined
-              small
-              disabled={isSaving}
-              onClick={handleDiscard}
-            >
-              <span className={styles.btnInline}>
-                <Icon name="undo-2" size={13} />
-                <span>Discard</span>
-              </span>
-            </Button>
-          ) : null}
-
-          <IconButton
-            icon="trash-2"
-            size="sm"
-            variant="ghost"
-            disabled={isSaving}
-            label="Delete trigger"
-            onClick={() => setDeleteDialogOpen(true)}
-          />
-
-          <Button
-            type="button"
-            kind="primary"
-            small
-            disabled={!isDirty || isSaving || Boolean(filterJsonError)}
-            onClick={() => void handleSave()}
-          >
-            <span className={styles.btnInline}>
-              <Icon name="check" size={14} />
-              <span>{isSaving ? 'Saving…' : 'Save'}</span>
-            </span>
-          </Button>
-        </>
-      ) : (
-        <Button
-          type="button"
-          outlined
-          small
-          disabled={jobsQuery.isFetching}
-          onClick={() => void jobsQuery.refetch()}
-        >
-          <span className={styles.btnInline}>
-            <Icon
-              name={jobsQuery.isFetching ? 'loader' : 'rotate-cw'}
-              size={14}
-            />
-            <span>{jobsQuery.isFetching ? 'Refreshing…' : 'Refresh'}</span>
-          </span>
-        </Button>
-      )}
-    </>
-  );
-
   const hasNotices = Boolean(
     loadError ||
-      (viewMode === 'config' && saveError) ||
-      (viewMode === 'jobs' && (jobsQuery.isError || jobActionError)),
+    (viewMode === 'config' && saveError) ||
+    (viewMode === 'jobs' && (jobsQuery.isError || jobActionError)),
   );
 
   const workspaceNotices = hasNotices ? (
@@ -1286,53 +1196,133 @@ export function WebhooksWorkspaceWidget({
 
   const jobsToolbar =
     viewMode === 'jobs' ? (
-      <CollectionControls
-        search={{
-          value: jobSearch,
-          onChange: setJobSearch,
-          placeholder: 'Search jobs by event or error…',
-          label: 'Search delivery jobs',
-        }}
-      />
-    ) : undefined;
-
-  const jobsToolbarEnd =
-    viewMode === 'jobs' ? (
-      <div className={styles.statusChips} role="group" aria-label="Filter jobs by status">
-        {JOB_STATUS_CHIPS.map((chip) => {
-          const active = jobStatusFilter === chip.id;
-          return (
-            <Chip
-              key={chip.id}
-              label={chip.label}
-              tone={active ? 'primary' : 'neutral'}
-              small
-              active={active}
-              outlined={!active}
-              onClick={() => setJobStatusFilter(chip.id)}
+      <div className={styles.jobsToolbarRow}>
+        <div className={styles.jobsToolbarControls}>
+          <CollectionControls
+            search={{
+              value: jobSearch,
+              onChange: setJobSearch,
+              placeholder: 'Search jobs by event or error…',
+              label: 'Search delivery jobs',
+            }}
+            filter={{
+              value: jobFilters,
+              fields: JOB_FILTER_FIELDS,
+              onChange: setJobFilters,
+            }}
+            sort={{
+              value: jobSort,
+              fields: JOB_SORT_FIELDS,
+              onChange: setJobSort,
+              label: 'Sort jobs',
+            }}
+          />
+        </div>
+        <div className={styles.jobsToolbarActions}>
+          <Tooltip
+            content={
+              retryableSelectedJobs.length > 0
+                ? `Retry ${retryableSelectedJobs.length} failed ${retryableSelectedJobs.length === 1 ? 'job' : 'jobs'}`
+                : 'Select failed jobs to retry'
+            }
+            side="bottom"
+          >
+            <IconButton
+              icon={jobsActionBusy ? 'loader' : 'rotate-cw'}
+              size="sm"
+              variant="ghost"
+              disabled={retryableSelectedJobs.length === 0 || jobsActionBusy}
+              label={
+                retryableSelectedJobs.length > 0
+                  ? `Retry ${retryableSelectedJobs.length} failed ${retryableSelectedJobs.length === 1 ? 'job' : 'jobs'}`
+                  : 'Select failed jobs to retry'
+              }
+              onClick={() => void handleRetrySelectedJobs()}
             />
-          );
-        })}
+          </Tooltip>
+          <Tooltip
+            content={
+              deletableSelectedJobs.length > 0
+                ? `Delete ${deletableSelectedJobs.length} selected ${deletableSelectedJobs.length === 1 ? 'job' : 'jobs'}`
+                : 'Select non-running jobs to delete'
+            }
+            side="bottom"
+          >
+            <IconButton
+              icon="trash-2"
+              size="sm"
+              variant="ghost"
+              disabled={deletableSelectedJobs.length === 0 || jobsActionBusy}
+              label={
+                deletableSelectedJobs.length > 0
+                  ? `Delete ${deletableSelectedJobs.length} selected ${deletableSelectedJobs.length === 1 ? 'job' : 'jobs'}`
+                  : 'Select non-running jobs to delete'
+              }
+              onClick={() => void handleDeleteSelectedJobs()}
+            />
+          </Tooltip>
+        </div>
       </div>
     ) : undefined;
 
-  return (
-    <>
-      <ModuleWorkspace
-        icon={<Icon name={getTriggerKindIcon(trigger.kind)} size={16} />}
-        title={trigger.name}
-        badges={headerBadges}
-        actions={headerActions}
-        toolbar={jobsToolbar}
-        toolbarEnd={jobsToolbarEnd}
-        notices={workspaceNotices}
-        layout="padded"
-      >
-        {viewMode === 'config' ? (
-          <div className={styles.workspace}>
-            <RecordFormWidget fields={fields} disabled={isSaving} />
-          </div>
-        ) : jobsQuery.isPending ? (
+  const validateTriggerJson = (parsed: Record<string, unknown>): string | null => {
+    if (
+      parsed.name !== undefined &&
+      (typeof parsed.name !== 'string' || parsed.name.trim().length === 0)
+    ) {
+      return '"name" must be a non-empty string.';
+    }
+    if (
+      parsed.target_url !== undefined &&
+      (typeof parsed.target_url !== 'string' || parsed.target_url.trim().length === 0)
+    ) {
+      return '"target_url" must be a non-empty string.';
+    }
+    if (parsed.enabled !== undefined && typeof parsed.enabled !== 'boolean') {
+      return '"enabled" must be a boolean.';
+    }
+    return null;
+  };
+
+  const handleSaveTriggerJson = async (
+    parsed: Record<string, unknown>,
+  ): Promise<boolean> => {
+    setIsSaving(true);
+    setSaveError(null);
+    try {
+      const patch: UpdateTriggerInput = {
+        ...(typeof parsed.name === 'string' ? { name: parsed.name.trim() } : {}),
+        ...(typeof parsed.enabled === 'boolean' ? { enabled: parsed.enabled } : {}),
+        ...(typeof parsed.target_url === 'string'
+          ? { target_url: parsed.target_url.trim() }
+          : {}),
+        ...(typeof parsed.max_attempts === 'number'
+          ? { max_attempts: parsed.max_attempts }
+          : {}),
+        ...(typeof parsed.timeout_ms === 'number'
+          ? { timeout_ms: parsed.timeout_ms }
+          : {}),
+        ...(typeof parsed.token_ttl_seconds === 'number'
+          ? { token_ttl_seconds: parsed.token_ttl_seconds }
+          : {}),
+      };
+      const updated = await updateTrigger(trigger.id, patch);
+      hydrateFromTrigger(updated);
+      await queryClient.invalidateQueries({ queryKey: queryKeys.triggers });
+      return true;
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : 'Failed to save JSON changes.');
+      return false;
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const jobsBody =
+    viewMode === 'jobs' ? (
+      <>
+        {jobsToolbar}
+        {jobsQuery.isPending ? (
           <div className={styles.emptyState}>
             <div className={styles.emptyBody}>
               <Icon name="loader" size={20} color="var(--fg-muted)" />
@@ -1343,6 +1333,9 @@ export function WebhooksWorkspaceWidget({
           </div>
         ) : (
           <DataTable<SystemJobRecord>
+            selectable
+            selectedKeys={selectedJobIds}
+            onSelectChange={setSelectedJobIds}
             columns={jobColumns}
             rows={filteredJobs}
             rowKey={(job) => job.id}
@@ -1364,17 +1357,47 @@ export function WebhooksWorkspaceWidget({
             }
           />
         )}
-      </ModuleWorkspace>
+      </>
+    ) : undefined;
 
-      <ConfirmDialog
-        open={deleteDialogOpen}
-        onOpenChange={setDeleteDialogOpen}
-        variant="destructive"
-        title="Delete trigger?"
-        description={`Permanently delete "${trigger.name}"? Pending and historical delivery jobs for this trigger will also be removed.`}
-        confirmLabel="Delete trigger"
-        onConfirm={handleConfirmDelete}
-      />
-    </>
+  return (
+    <ItemDetailsWidget
+      itemKey={trigger.id}
+      topBarExtra={
+        <ViewModeToggle
+          options={VIEW_MODE_OPTIONS}
+          value={viewMode}
+          ariaLabel="Trigger workspace view"
+          onChange={setViewMode}
+        />
+      }
+      extraActions={
+        <IconButton
+          icon={jobsQuery.isFetching ? 'loader' : 'rotate-cw'}
+          size="sm"
+          variant="ghost"
+          disabled={viewMode !== 'jobs' || jobsQuery.isFetching}
+          label="Refresh delivery jobs"
+          onClick={() => void jobsQuery.refetch()}
+        />
+      }
+      notices={workspaceNotices}
+      fields={viewMode === 'config' ? fields : undefined}
+      rawJson={viewMode === 'config' ? trigger : undefined}
+      customBody={jobsBody}
+      isDirty={isDirty}
+      isSaving={isSaving}
+      saveDisabled={Boolean(filterJsonError)}
+      onDiscard={handleDiscard}
+      onSave={async () => {
+        await handleSave();
+      }}
+      validateJson={validateTriggerJson}
+      onSaveJson={handleSaveTriggerJson}
+      onDelete={handleConfirmDelete}
+      deleteTitle="Delete trigger?"
+      deleteDescription={`Permanently delete "${trigger.name}"? Pending and historical delivery jobs for this trigger will also be removed.`}
+      deleteConfirmLabel="Delete trigger"
+    />
   );
 }

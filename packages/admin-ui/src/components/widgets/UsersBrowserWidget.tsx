@@ -1,13 +1,4 @@
 import { DataTable, type DataColumn } from '@ds/components/displays/DataTable';
-import {
-  CollectionControls,
-  type CollectionSortField,
-  type CollectionSortRule,
-} from '@ds/components/inputs/CollectionControls';
-import {
-  ViewModeToggle,
-  type ViewModeOption,
-} from '@ds/components/inputs/ViewModeToggle';
 import { Button } from '@ds/components/primitives/Button';
 import { Chip } from '@ds/components/primitives/Chip';
 import { ConfirmDialog } from '@ds/components/primitives/ConfirmDialog';
@@ -15,13 +6,13 @@ import { Icon } from '@ds/components/primitives/Icon';
 import { IconButton } from '@ds/components/primitives/IconButton';
 import { Text } from '@ds/components/primitives/Text';
 import { ModuleWorkspace } from '@ds/components/widgets/ModuleWorkspace';
-import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { useQueryClient } from '@tanstack/react-query';
 import { useMemo, useState } from 'react';
-import { deleteUser } from '../../api/access';
+import { deleteUser, updateUser } from '../../api/access';
 import { queryKeys } from '../../api/query-keys';
 import type { SystemUserRecord } from '../../api/types';
 import { useAuthStore } from '../../state/auth-store';
-import { useNotificationsStore } from '../../state/notifications-store';
+import { UserAvatar } from '../displays/UserAvatar';
 import styles from './UsersBrowserWidget.module.css';
 
 export type UsersViewMode = 'grid' | 'list';
@@ -32,61 +23,15 @@ export interface UsersBrowserWidgetProps {
   categoryLabel: string;
   activeUserId?: string;
   isLoading: boolean;
-  searchQuery: string;
-  onSearchChange: (value: string) => void;
+  viewMode: UsersViewMode;
   hasActiveFilters: boolean;
   onClearFilters: () => void;
   onSelectUser: (userId: string) => void;
-  onCreateUserClick: () => void;
   onDeletedUser: (deletedId: string) => void;
 }
 
-const VIEW_MODE_STORAGE_KEY = 'freebase:users:view-mode';
-
-const SORT_FIELDS: readonly CollectionSortField[] = [
-  { id: 'created_at', label: 'Created', kind: 'date' },
-  { id: 'email', label: 'Email', kind: 'alpha' },
-  { id: 'kind', label: 'Type', kind: 'alpha' },
-  { id: 'status', label: 'Status', kind: 'alpha' },
-];
-
-const VIEW_MODE_OPTIONS: readonly ViewModeOption<UsersViewMode>[] = [
-  { value: 'grid', label: 'Grid view', icon: 'layout-dashboard' },
-  { value: 'list', label: 'List view', icon: 'list' },
-];
-
-function loadViewMode(): UsersViewMode {
-  try {
-    const stored = localStorage.getItem(VIEW_MODE_STORAGE_KEY);
-    if (stored === 'grid' || stored === 'list') {
-      return stored;
-    }
-  } catch {
-    /* ignore storage errors */
-  }
-  return 'grid';
-}
-
-function saveViewMode(mode: UsersViewMode): void {
-  try {
-    localStorage.setItem(VIEW_MODE_STORAGE_KEY, mode);
-  } catch {
-    /* ignore storage errors */
-  }
-}
-
 function getUserDisplayName(user: SystemUserRecord): string {
-  return user.email && user.email.trim().length > 0
-    ? user.email
-    : 'Unnamed account';
-}
-
-function getUserInitial(user: SystemUserRecord): string {
-  const email = user.email?.trim();
-  if (email && email.length > 0) {
-    return email.slice(0, 1).toUpperCase();
-  }
-  return user.id.slice(0, 1).toUpperCase();
+  return user.email && user.email.trim().length > 0 ? user.email : 'Unnamed account';
 }
 
 function formatShortDate(iso: string): string {
@@ -97,8 +42,7 @@ function formatShortDate(iso: string): string {
   return date.toLocaleDateString(undefined, {
     month: 'short',
     day: 'numeric',
-    year:
-      date.getFullYear() === new Date().getFullYear() ? undefined : 'numeric',
+    year: date.getFullYear() === new Date().getFullYear() ? undefined : 'numeric',
   });
 }
 
@@ -108,251 +52,130 @@ export function UsersBrowserWidget({
   categoryLabel,
   activeUserId,
   isLoading,
-  searchQuery,
-  onSearchChange,
+  viewMode,
   hasActiveFilters,
   onClearFilters,
   onSelectUser,
-  onCreateUserClick,
   onDeletedUser,
 }: UsersBrowserWidgetProps) {
   const queryClient = useQueryClient();
   const signedInUserId = useAuthStore((s) => s.user?.id);
 
-  const [sortRule, setSortRule] = useState<CollectionSortRule | null>({
-    fieldId: 'created_at',
-    direction: 'desc',
-  });
-  const [viewMode, setViewMode] = useState<UsersViewMode>(loadViewMode);
-  const [deleteTarget, setDeleteTarget] = useState<SystemUserRecord | null>(null);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
 
-  const handleViewModeChange = (nextMode: UsersViewMode) => {
-    setViewMode(nextMode);
-    saveViewMode(nextMode);
-  };
-
-  const deleteMutation = useMutation({
-    mutationFn: (target: SystemUserRecord) => deleteUser(target.id),
-    onSuccess: async (_data, target) => {
-      await queryClient.invalidateQueries({ queryKey: queryKeys.users() });
-      onDeletedUser(target.id);
-      setDeleteTarget(null);
-      useNotificationsStore.getState().pushNotification({
-        id: 'user-delete',
-        variant: 'info',
-        message: `Deleted ${getUserDisplayName(target)}.`,
-      });
-    },
-    onError: (err: unknown) => {
-      useNotificationsStore.getState().pushNotification({
-        id: 'user-delete',
-        variant: 'warning',
-        message:
-          err instanceof Error
-            ? `Failed to delete user: ${err.message}`
-            : 'Failed to delete user.',
-      });
-    },
-  });
-
-  const sortedUsers = useMemo(() => {
-    if (!sortRule) {
-      return users;
-    }
-    const dir = sortRule.direction === 'asc' ? 1 : -1;
-    const list = [...users];
-    list.sort((a, b) => {
-      if (sortRule.fieldId === 'created_at') {
-        return (
-          (new Date(a.created_at).getTime() - new Date(b.created_at).getTime()) *
-          dir
-        );
-      }
-      if (sortRule.fieldId === 'email') {
-        return (
-          getUserDisplayName(a).localeCompare(getUserDisplayName(b), undefined, {
-            sensitivity: 'base',
-          }) * dir
-        );
-      }
-      if (sortRule.fieldId === 'kind') {
-        return a.kind.localeCompare(b.kind) * dir;
-      }
-      if (sortRule.fieldId === 'status') {
-        return a.status.localeCompare(b.status) * dir;
-      }
-      return 0;
-    });
-    return list;
-  }, [users, sortRule]);
+  const sortedUsers = users;
 
   const tableColumns = useMemo<DataColumn<SystemUserRecord>[]>(
     () => [
       {
-        key: 'user',
-        label: 'User',
+        key: 'avatar_file_id',
+        label: 'Avatar',
+        width: '56px',
+        render: (user) => <UserAvatar user={user} size="sm" />,
+      },
+      {
+        key: 'email',
+        label: 'Email',
+        meta: 'text',
         cellClassName: styles.tdName,
-        render: (user) => {
-          const displayName = getUserDisplayName(user);
-          const isSelf = signedInUserId === user.id;
-          return (
-            <div className={styles.nameCell}>
-              <span
-                className={user.kind === 'ai' ? styles.avatarSmAi : styles.avatarSm}
-                aria-hidden
-              >
-                {user.kind === 'ai' ? (
-                  <Icon name="sparkles" size={13} />
-                ) : (
-                  getUserInitial(user)
-                )}
-              </span>
-              <div className={styles.nameStack}>
-                <div className={styles.rowTitleRow}>
-                  <span className={styles.rowTitle} title={displayName}>
-                    {displayName}
-                  </span>
-                  {isSelf ? (
-                    <Chip label="You" tone="neutral" small outlined />
-                  ) : null}
-                </div>
-                <span className={styles.rowSubname} title={user.id}>
-                  {user.id.slice(0, 8)}
-                </span>
-              </div>
-            </div>
-          );
+        editable: true,
+        onCommitEdit: async (user, nextRaw) => {
+          await updateUser(user.id, { email: nextRaw.trim() || null });
+          await queryClient.invalidateQueries({ queryKey: queryKeys.users() });
         },
+      },
+      {
+        key: 'id',
+        label: 'ID',
+        badge: 'PK',
+        meta: 'uuid',
+        cellClassName: styles.tdMuted,
       },
       {
         key: 'kind',
         label: 'Type',
-        render: (user) => (
-          <Chip
-            label={user.kind === 'ai' ? 'AI Agent · MCP' : 'Human'}
-            tone="neutral"
-            small
-            outlined={user.kind === 'human'}
-          />
-        ),
+        meta: 'text',
       },
       {
         key: 'is_admin',
         label: 'Access',
-        render: (user) =>
-          user.is_admin ? (
-            <Chip label="Admin" tone="neutral" small active />
-          ) : (
-            <span className={styles.tdMuted}>Standard</span>
-          ),
+        meta: 'bool',
       },
       {
         key: 'status',
         label: 'Status',
-        render: (user) => {
-          const suspended = user.status === 'suspended';
-          return (
-            <Chip
-              label={suspended ? 'Suspended' : 'Active'}
-              tone="neutral"
-              small
-              active={suspended}
-              outlined={!suspended}
-            />
-          );
-        },
+        meta: 'text',
       },
       {
         key: 'created_at',
         label: 'Created',
+        meta: 'timestamptz',
         cellClassName: styles.tdMuted,
-        render: (user) => formatShortDate(user.created_at),
-      },
-      {
-        key: 'actions',
-        label: 'Actions',
-        align: 'right',
-        width: '92px',
-        render: (user) => {
-          const displayName = getUserDisplayName(user);
-          const isSelf = signedInUserId === user.id;
-          return (
-            <div
-              className={styles.rowActionGroup}
-              onClick={(e) => e.stopPropagation()}
-            >
-              <IconButton
-                icon="pencil"
-                size="sm"
-                variant="ghost"
-                label={`View or edit ${displayName}`}
-                onClick={() => onSelectUser(user.id)}
-              />
-              <span
-                title={
-                  isSelf
-                    ? 'Cannot delete your own active admin session'
-                    : `Delete ${displayName}`
-                }
-              >
-                <IconButton
-                  icon="trash-2"
-                  size="sm"
-                  variant="ghost"
-                  disabled={isSelf}
-                  label={
-                    isSelf
-                      ? 'Cannot delete your own active admin session'
-                      : `Delete ${displayName}`
-                  }
-                  onClick={() => setDeleteTarget(user)}
-                />
-              </span>
-            </div>
-          );
-        },
       },
     ],
-    [onSelectUser, signedInUserId],
+    [queryClient],
+  );
+
+  const deletableSelectedUsers = sortedUsers.filter(
+    (u) => selectedIds.has(u.id) && u.id !== signedInUserId,
+  );
+
+  const handleBulkDelete = async () => {
+    await Promise.all(deletableSelectedUsers.map((u) => deleteUser(u.id)));
+    for (const u of deletableSelectedUsers) {
+      onDeletedUser(u.id);
+    }
+    setSelectedIds(new Set());
+    await queryClient.invalidateQueries({ queryKey: queryKeys.users() });
+  };
+
+  const isBleedTable =
+    !isLoading && totalUsersCount > 0 && sortedUsers.length > 0 && viewMode === 'list';
+
+  const selectedUsers = sortedUsers.filter((u) => selectedIds.has(u.id));
+  const singleSelectedUser = selectedUsers.length === 1 ? selectedUsers[0] : undefined;
+
+  const headerActions = (
+    <>
+      <IconButton
+        icon="pencil"
+        size="sm"
+        variant="ghost"
+        label={
+          singleSelectedUser
+            ? `Edit ${getUserDisplayName(singleSelectedUser)}`
+            : 'Select a user to edit'
+        }
+        disabled={!singleSelectedUser}
+        onClick={() => {
+          if (singleSelectedUser) onSelectUser(singleSelectedUser.id);
+        }}
+      />
+      <IconButton
+        icon="trash-2"
+        size="sm"
+        variant="ghost"
+        label={
+          deletableSelectedUsers.length > 0
+            ? `Delete ${deletableSelectedUsers.length} selected ${deletableSelectedUsers.length === 1 ? 'user' : 'users'}`
+            : selectedUsers.length > 0
+              ? 'Cannot delete your own active admin session'
+              : 'Select users to delete'
+        }
+        disabled={deletableSelectedUsers.length === 0}
+        onClick={() => setBulkDeleteOpen(true)}
+      />
+    </>
   );
 
   return (
     <div className={styles.workspace}>
       <ModuleWorkspace
-        layout="padded"
+        layout={isBleedTable ? 'bleed' : 'padded'}
         title={categoryLabel}
         count={`${sortedUsers.length} ${sortedUsers.length === 1 ? 'user' : 'users'}`}
-        actions={
-          <Button type="button" kind="primary" small onClick={onCreateUserClick}>
-            <span className={styles.buttonInner}>
-              <Icon name="user-plus" size={14} />
-              <span>New user</span>
-            </span>
-          </Button>
-        }
-        toolbar={
-          <CollectionControls
-            search={{
-              value: searchQuery,
-              onChange: onSearchChange,
-              placeholder: 'Search users…',
-              label: 'Search users',
-            }}
-            sort={{
-              value: sortRule,
-              fields: SORT_FIELDS,
-              onChange: setSortRule,
-              label: 'Sort users',
-            }}
-          />
-        }
-        toolbarEnd={
-          <ViewModeToggle
-            options={VIEW_MODE_OPTIONS}
-            value={viewMode}
-            onChange={handleViewModeChange}
-          />
-        }
+        actions={headerActions}
       >
         {isLoading ? (
           <div className={styles.emptyState}>
@@ -370,12 +193,6 @@ export function UsersBrowserWidget({
             <Text preset="body-sm" color="muted">
               Create your first human account or AI agent to manage access and API tokens.
             </Text>
-            <Button type="button" kind="primary" small onClick={onCreateUserClick}>
-              <span className={styles.buttonInner}>
-                <Icon name="user-plus" size={14} />
-                <span>New user</span>
-              </span>
-            </Button>
           </div>
         ) : sortedUsers.length === 0 ? (
           <div className={styles.emptyState}>
@@ -406,33 +223,22 @@ export function UsersBrowserWidget({
                   role="button"
                   tabIndex={0}
                   aria-pressed={isSelected}
-                  className={
-                    isSelected ? styles.gridCardSelected : styles.gridCard
-                  }
-                  onClick={() => onSelectUser(user.id)}
+                  className={isSelected ? styles.gridCardSelected : styles.gridCard}
+                  onClick={() => {
+                    setSelectedIds(new Set([user.id]));
+                    onSelectUser(user.id);
+                  }}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault();
+                      setSelectedIds(new Set([user.id]));
                       onSelectUser(user.id);
                     }
                   }}
                 >
                   <div className={styles.cardTopRow}>
                     <div className={styles.cardIdentity}>
-                      <span
-                        className={
-                          user.kind === 'ai'
-                            ? styles.avatarBadgeAi
-                            : styles.avatarBadge
-                        }
-                        aria-hidden
-                      >
-                        {user.kind === 'ai' ? (
-                          <Icon name="sparkles" size={16} />
-                        ) : (
-                          getUserInitial(user)
-                        )}
-                      </span>
+                      <UserAvatar user={user} size="md" />
                       <div className={styles.cardNameBlock}>
                         <span className={styles.cardTitle} title={displayName}>
                           {displayName}
@@ -441,39 +247,6 @@ export function UsersBrowserWidget({
                           {user.id.slice(0, 8)}
                         </span>
                       </div>
-                    </div>
-
-                    <div
-                      className={styles.cardQuickActions}
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      <button
-                        type="button"
-                        className={styles.quickActionBtn}
-                        aria-label={`View or edit ${displayName}`}
-                        title="View or edit"
-                        onClick={() => onSelectUser(user.id)}
-                      >
-                        <Icon name="pencil" size={13} />
-                      </button>
-                      <button
-                        type="button"
-                        className={styles.quickActionBtn}
-                        disabled={isSelf}
-                        aria-label={
-                          isSelf
-                            ? 'Cannot delete your own active admin session'
-                            : `Delete ${displayName}`
-                        }
-                        title={
-                          isSelf
-                            ? 'Cannot delete your own active admin session'
-                            : 'Delete'
-                        }
-                        onClick={() => setDeleteTarget(user)}
-                      >
-                        <Icon name="trash-2" size={13} />
-                      </button>
                     </div>
                   </div>
 
@@ -494,9 +267,7 @@ export function UsersBrowserWidget({
                       active={suspended}
                       outlined={!suspended}
                     />
-                    {isSelf ? (
-                      <Chip label="You" tone="neutral" small outlined />
-                    ) : null}
+                    {isSelf ? <Chip label="You" tone="neutral" small outlined /> : null}
                   </div>
 
                   <div className={styles.cardFooter}>
@@ -508,6 +279,9 @@ export function UsersBrowserWidget({
           </div>
         ) : (
           <DataTable<SystemUserRecord>
+            selectable
+            selectedKeys={selectedIds}
+            onSelectChange={setSelectedIds}
             columns={tableColumns}
             rows={sortedUsers}
             rowKey={(user) => user.id}
@@ -518,25 +292,17 @@ export function UsersBrowserWidget({
       </ModuleWorkspace>
 
       <ConfirmDialog
-        open={Boolean(deleteTarget)}
-        onOpenChange={(open) => {
-          if (!open) {
-            setDeleteTarget(null);
-          }
-        }}
-        title="Delete user?"
+        open={bulkDeleteOpen}
+        onOpenChange={setBulkDeleteOpen}
+        title={`Delete ${deletableSelectedUsers.length} selected ${deletableSelectedUsers.length === 1 ? 'user' : 'users'}?`}
         description={
-          deleteTarget
-            ? `Permanently delete ${getUserDisplayName(deleteTarget)}? Active sessions and API tokens for this account will be removed immediately.`
-            : ''
+          selectedIds.size > deletableSelectedUsers.length
+            ? 'Your own active admin session will be skipped. All other selected accounts, sessions, and API tokens will be permanently deleted.'
+            : 'Permanently delete the selected accounts, active sessions, and API tokens? This cannot be undone.'
         }
-        confirmLabel="Delete user"
+        confirmLabel={`Delete ${deletableSelectedUsers.length} ${deletableSelectedUsers.length === 1 ? 'user' : 'users'}`}
         variant="destructive"
-        onConfirm={async () => {
-          if (deleteTarget) {
-            await deleteMutation.mutateAsync(deleteTarget);
-          }
-        }}
+        onConfirm={handleBulkDelete}
       />
     </div>
   );

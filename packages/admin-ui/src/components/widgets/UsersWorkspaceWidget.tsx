@@ -2,24 +2,13 @@ import {
   InputSelectMultipleDropdown,
   type DropdownOption,
 } from '@ds/components/inputs/InputSelectMultipleDropdown';
-import {
-  ViewModeToggle,
-  type ViewModeOption,
-} from '@ds/components/inputs/ViewModeToggle';
 import { Button } from '@ds/components/primitives/Button';
-import { Card } from '@ds/components/primitives/Card';
 import { Chip } from '@ds/components/primitives/Chip';
-import { ConfirmDialog } from '@ds/components/primitives/ConfirmDialog';
-import { Icon } from '@ds/components/primitives/Icon';
 import { IconButton } from '@ds/components/primitives/IconButton';
 import { Notice } from '@ds/components/primitives/Notice';
 import { Reveal } from '@ds/components/primitives/Reveal';
 import { Text } from '@ds/components/primitives/Text';
-import { ModuleWorkspace } from '@ds/components/widgets/ModuleWorkspace';
-import {
-  RecordFormWidget,
-  type RecordFieldDef,
-} from '@ds/components/widgets/RecordFormWidget';
+import { Tooltip } from '@ds/components/primitives/Tooltip';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -41,14 +30,13 @@ import { FREEBASE_BASE_URL } from '../../api/client';
 import { queryKeys } from '../../api/query-keys';
 import type { SystemUserRecord } from '../../api/types';
 import { useAuthStore } from '../../state/auth-store';
+import { ImagePickerField } from './ImagePickerField';
+import {
+  ItemDetailsWidget,
+  type ItemDetailsExtraCard,
+  type ItemFieldDef,
+} from './ItemDetailsWidget';
 import styles from './UsersWorkspaceWidget.module.css';
-
-type UserSaveStatus = 'saved' | 'dirty' | 'saving' | 'error';
-
-const EDIT_MODE_OPTIONS: readonly ViewModeOption<'edit' | 'locked'>[] = [
-  { value: 'edit', label: 'Edit mode', icon: 'pencil' },
-  { value: 'locked', label: 'Locked (read-only)', icon: 'lock' },
-];
 
 export interface UsersWorkspaceWidgetProps {
   user: SystemUserRecord | null;
@@ -107,8 +95,8 @@ export function UsersWorkspaceWidget({
   const queryClient = useQueryClient();
   const signedInUserId = useAuthStore((s) => s.user?.id);
 
-  const [isEditing, setIsEditing] = useState(true);
   const [email, setEmail] = useState('');
+  const [avatarFileId, setAvatarFileId] = useState<string | null>(null);
   const [isAdmin, setIsAdmin] = useState(false);
   const [isSuspended, setIsSuspended] = useState(false);
   const [newPassword, setNewPassword] = useState('');
@@ -121,7 +109,6 @@ export function UsersWorkspaceWidget({
   const [isSaving, setIsSaving] = useState(false);
   const [accountError, setAccountError] = useState<string | null>(null);
   const [accessError, setAccessError] = useState<string | null>(null);
-  const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
 
   const [tokenBusy, setTokenBusy] = useState(false);
   const [tokenError, setTokenError] = useState<string | null>(null);
@@ -131,6 +118,7 @@ export function UsersWorkspaceWidget({
 
   const userId = user?.id;
   const serverEmail = user?.email ?? '';
+  const serverAvatarFileId = user?.avatar_file_id ?? null;
   const serverIsAdmin = user?.is_admin ?? false;
   const serverIsSuspended = user?.status === 'suspended';
 
@@ -144,10 +132,10 @@ export function UsersWorkspaceWidget({
     if (lastUserIdRef.current !== userId) {
       lastUserIdRef.current = userId;
       setEmail(serverEmail);
+      setAvatarFileId(serverAvatarFileId);
       setIsAdmin(serverIsAdmin);
       setIsSuspended(serverIsSuspended);
       setNewPassword('');
-      setIsEditing(true);
       setDraftRoleIdsOverride(null);
       setDraftPolicyIdsOverride(null);
       setAccountError(null);
@@ -252,26 +240,25 @@ export function UsersWorkspaceWidget({
 
   if (isLoading) {
     return (
-      <ModuleWorkspace
-        icon={<Icon name="users" size={16} />}
-        title="Users"
-        layout="padded"
-      >
-        <div className={styles.emptyState}>
-          <Text preset="body-sm" color="muted">
-            Loading users…
-          </Text>
-        </div>
-      </ModuleWorkspace>
+      <ItemDetailsWidget
+        itemKey="users-loading"
+        canEdit={false}
+        customBody={
+          <div className={styles.emptyState}>
+            <Text preset="body-sm" color="muted">
+              Loading users…
+            </Text>
+          </div>
+        }
+      />
     );
   }
 
   if (loadError && !user) {
     return (
-      <ModuleWorkspace
-        icon={<Icon name="users" size={16} />}
-        title="Users"
-        layout="padded"
+      <ItemDetailsWidget
+        itemKey="users-error"
+        canEdit={false}
         notices={
           <Notice type="danger" title="Failed to load users">
             <div className={styles.noticeRow}>
@@ -284,51 +271,39 @@ export function UsersWorkspaceWidget({
             </div>
           </Notice>
         }
-      >
-        <div className={styles.emptyState}>
-          <Text preset="body-sm" color="muted">
-            Unable to display user details until the user list loads.
-          </Text>
-        </div>
-      </ModuleWorkspace>
+        customBody={
+          <div className={styles.emptyState}>
+            <Text preset="body-sm" color="muted">
+              Unable to display user details until the user list loads.
+            </Text>
+          </div>
+        }
+      />
     );
   }
 
   if (!user) {
     return (
-      <ModuleWorkspace
-        icon={<Icon name="users" size={16} />}
-        title="Users"
-        layout="padded"
-        actions={
-          <Button kind="primary" small onClick={onCreateUserClick}>
-            <span className={styles.btnInline}>
-              <Icon name="user-plus" size={14} />
-              <span>New User</span>
-            </span>
-          </Button>
+      <ItemDetailsWidget
+        itemKey="users-empty"
+        canEdit={false}
+        extraActions={
+          <IconButton
+            icon="user-plus"
+            size="sm"
+            variant="ghost"
+            label="New user"
+            onClick={onCreateUserClick}
+          />
         }
-      >
-        <div className={styles.emptyState}>
-          <Card>
-            <div className={styles.emptyBody}>
-              <span className={styles.emptyIcon} aria-hidden>
-                <Icon name="users" size={20} color="var(--fg-muted)" />
-              </span>
-              <Text preset="heading-lg">No user selected</Text>
-              <Text preset="body-sm" color="muted">
-                Choose an account in the sidebar or create a new human user or AI agent.
-              </Text>
-              <Button kind="primary" onClick={onCreateUserClick}>
-                <span className={styles.btnInline}>
-                  <Icon name="user-plus" size={14} />
-                  <span>New User</span>
-                </span>
-              </Button>
-            </div>
-          </Card>
-        </div>
-      </ModuleWorkspace>
+        customBody={
+          <div className={styles.emptyState}>
+            <Text preset="body-sm" color="muted">
+              Select a user from the browser to inspect or edit.
+            </Text>
+          </div>
+        }
+      />
     );
   }
 
@@ -341,43 +316,28 @@ export function UsersWorkspaceWidget({
   const normalizedServerEmail = user.email ?? null;
 
   const emailChanged = normalizedDraftEmail !== normalizedServerEmail;
+  const avatarChanged = avatarFileId !== (user.avatar_file_id ?? null);
   const adminChanged = !isCurrentSessionUser && isAdmin !== user.is_admin;
   const suspendedChanged =
     !isCurrentSessionUser && isSuspended !== (user.status === 'suspended');
   const passwordEntered = user.kind === 'human' && newPassword.length > 0;
 
   const accountDirty =
-    emailChanged || adminChanged || suspendedChanged || passwordEntered;
+    emailChanged || avatarChanged || adminChanged || suspendedChanged || passwordEntered;
   const rolesDirty =
     userRolesQuery.data !== undefined && !sameIdSet(draftRoleIds, serverRoleIds);
   const policiesDirty =
     userPoliciesQuery.data !== undefined && !sameIdSet(draftPolicyIds, serverPolicyIds);
 
   const isDirty = accountDirty || rolesDirty || policiesDirty;
-  const fieldsLocked = !isEditing || isSaving;
-
-  const saveStatus: UserSaveStatus = isSaving
-    ? 'saving'
-    : accountError || accessError
-      ? 'error'
-      : isDirty
-        ? 'dirty'
-        : 'saved';
-
-  const statusLabel =
-    saveStatus === 'saving'
-      ? 'Saving…'
-      : saveStatus === 'error'
-        ? 'Save failed'
-        : saveStatus === 'dirty'
-          ? 'Unsaved changes'
-          : 'Saved';
+  const fieldsLocked = isSaving;
 
   const handleDiscard = () => {
     if (isSaving) {
       return;
     }
     setEmail(user.email ?? '');
+    setAvatarFileId(user.avatar_file_id ?? null);
     setNewPassword('');
     setIsAdmin(user.is_admin);
     setIsSuspended(user.status === 'suspended');
@@ -400,6 +360,7 @@ export function UsersWorkspaceWidget({
       if (accountDirty) {
         const updated = await updateUser(user.id, {
           email: normalizedDraftEmail,
+          avatar_file_id: avatarFileId,
           is_admin: isCurrentSessionUser ? user.is_admin : isAdmin,
           status: isCurrentSessionUser
             ? user.status
@@ -416,6 +377,7 @@ export function UsersWorkspaceWidget({
           );
         }
         setEmail(updated.email ?? '');
+        setAvatarFileId(updated.avatar_file_id ?? null);
         setIsAdmin(updated.is_admin);
         setIsSuspended(updated.status === 'suspended');
         setNewPassword('');
@@ -638,107 +600,81 @@ export function UsersWorkspaceWidget({
     loadError || accountError || accessQueryErrorMessage || accessError,
   );
 
-  const headerBadges = (
-    <>
-      <code className={styles.userId} title={user.id}>
-        {user.id.slice(0, 8)}
-      </code>
-      <Chip
-        label={user.kind === 'ai' ? 'AI Agent · MCP' : 'Human'}
-        tone="neutral"
-        small
-        outlined={user.kind === 'human'}
-      />
-      {isAdmin ? <Chip label="Admin" tone="neutral" small active /> : null}
-      <Chip
-        label={isSuspended ? 'Suspended' : 'Active'}
-        tone="neutral"
-        small
-        active={isSuspended}
-        outlined={!isSuspended}
-      />
-      {isCurrentSessionUser ? (
-        <Chip label="Current session" tone="neutral" small outlined />
-      ) : null}
-    </>
-  );
+  const validateUserJson = (parsed: Record<string, unknown>): string | null => {
+    if (
+      parsed.email !== undefined &&
+      parsed.email !== null &&
+      typeof parsed.email !== 'string'
+    ) {
+      return '"email" must be a string or null.';
+    }
+    if (parsed.is_admin !== undefined && typeof parsed.is_admin !== 'boolean') {
+      return '"is_admin" must be a boolean.';
+    }
+    if (
+      parsed.status !== undefined &&
+      parsed.status !== 'active' &&
+      parsed.status !== 'suspended'
+    ) {
+      return '"status" must be "active" or "suspended".';
+    }
+    if (
+      parsed.avatar_file_id !== undefined &&
+      parsed.avatar_file_id !== null &&
+      typeof parsed.avatar_file_id !== 'string'
+    ) {
+      return '"avatar_file_id" must be a UUID string or null.';
+    }
+    return null;
+  };
 
-  const headerActions = (
-    <>
-      <span
-        className={styles.saveIndicator}
-        data-status={saveStatus}
-        aria-live="polite"
-      >
-        {statusLabel}
-      </span>
-
-      <div className={isSaving ? styles.toggleDisabled : undefined}>
-        <ViewModeToggle
-          options={EDIT_MODE_OPTIONS}
-          value={isEditing ? 'edit' : 'locked'}
-          ariaLabel="Edit mode"
-          onChange={(mode) => {
-            if (!isSaving) {
-              setIsEditing(mode === 'edit');
-            }
-          }}
-        />
-      </div>
-
-      <span className={styles.actionDivider} aria-hidden />
-
-      {isDirty ? (
-        <Button
-          type="button"
-          kind="info"
-          outlined
-          small
-          disabled={isSaving}
-          onClick={handleDiscard}
-        >
-          <span className={styles.btnInline}>
-            <Icon name="undo-2" size={13} />
-            <span>Discard</span>
-          </span>
-        </Button>
-      ) : null}
-
-      <span
-        title={
-          isCurrentSessionUser
-            ? 'Cannot delete your own active admin session'
-            : 'Delete user'
-        }
-      >
-        <IconButton
-          icon="trash-2"
-          size="sm"
-          variant="ghost"
-          disabled={isCurrentSessionUser || isSaving}
-          label={
-            isCurrentSessionUser
-              ? 'Cannot delete your own active admin session'
-              : 'Delete user'
-          }
-          onClick={() => setDeleteDialogOpen(true)}
-        />
-      </span>
-
-      <Button
-        type="button"
-        kind="primary"
-        small
-        disabled={!isDirty || isSaving || passwordTooShort}
-        onClick={() => void handleSave()}
-      >
-        <span className={styles.btnInline}>
-          <Icon name="check" size={14} />
-          <span>{isSaving ? 'Saving…' : 'Save'}</span>
-        </span>
-      </Button>
-    </>
-  );
+  const handleSaveUserJson = async (
+    parsed: Record<string, unknown>,
+  ): Promise<boolean> => {
+    setIsSaving(true);
+    setAccountError(null);
+    try {
+      const updated = await updateUser(user.id, {
+        email:
+          parsed.email === null
+            ? null
+            : typeof parsed.email === 'string'
+              ? parsed.email.trim() || null
+              : user.email,
+        avatar_file_id:
+          parsed.avatar_file_id === null
+            ? null
+            : typeof parsed.avatar_file_id === 'string'
+              ? parsed.avatar_file_id.trim() || null
+              : (user.avatar_file_id ?? null),
+        is_admin: isCurrentSessionUser
+          ? user.is_admin
+          : typeof parsed.is_admin === 'boolean'
+            ? parsed.is_admin
+            : user.is_admin,
+        status: isCurrentSessionUser
+          ? user.status
+          : parsed.status === 'active' || parsed.status === 'suspended'
+            ? parsed.status
+            : user.status,
+      });
+      if (isCurrentSessionUser) {
+        useAuthStore.setState((s) =>
+          s.user ? { user: { ...s.user, email: updated.email } } : s,
+        );
+      }
+      setEmail(updated.email ?? '');
+      setIsAdmin(updated.is_admin);
+      setIsSuspended(updated.status === 'suspended');
+      await queryClient.invalidateQueries({ queryKey: queryKeys.users() });
+      return true;
+    } catch (err) {
+      setAccountError(err instanceof Error ? err.message : 'Failed to save JSON changes');
+      return false;
+    } finally {
+      setIsSaving(false);
+    }
+  };
 
   const workspaceNotices = hasNotices ? (
     <>
@@ -765,12 +701,7 @@ export function UsersWorkspaceWidget({
         <Notice type="danger" title="Failed to load roles and policies">
           <div className={styles.noticeRow}>
             <p className={styles.noticeText}>{retainedAccessQueryError}</p>
-            <Button
-              type="button"
-              kind="primary"
-              small
-              onClick={handleRetryAccessQueries}
-            >
+            <Button type="button" kind="primary" small onClick={handleRetryAccessQueries}>
               Retry
             </Button>
           </div>
@@ -785,7 +716,26 @@ export function UsersWorkspaceWidget({
     </>
   ) : undefined;
 
-  const fields: RecordFieldDef[] = [
+  const fields: ItemFieldDef[] = [
+    {
+      name: 'avatar_file_id',
+      label: 'Avatar',
+      type: 'custom',
+      value: avatarFileId,
+      width: 'full',
+      render: (isReadOnly) => (
+        <ImagePickerField
+          value={avatarFileId}
+          onChange={(nextId) => {
+            setAvatarFileId(nextId);
+            setAccountError(null);
+          }}
+          readOnly={isReadOnly}
+          disabled={isSaving}
+          uploadTitlePrefix={`${user.email ?? user.id.slice(0, 8)} avatar`}
+        />
+      ),
+    },
     {
       name: 'email',
       label: 'Email',
@@ -797,6 +747,14 @@ export function UsersWorkspaceWidget({
         setEmail(typeof next === 'string' ? next : '');
         setAccountError(null);
       },
+    },
+    {
+      name: 'kind',
+      label: 'Type',
+      type: 'badge',
+      value: user.kind === 'ai' ? 'AI Agent · MCP' : 'Human',
+      readOnly: true,
+      width: 'half',
     },
     {
       name: 'is_admin',
@@ -814,7 +772,7 @@ export function UsersWorkspaceWidget({
     },
     {
       name: 'is_suspended',
-      label: 'Suspended',
+      label: 'Status',
       type: 'boolean',
       value: isSuspended,
       readOnly: isCurrentSessionUser,
@@ -837,25 +795,46 @@ export function UsersWorkspaceWidget({
             value: draftRoleIds,
             width: 'half' as const,
             hint: 'Allow-only union with public and direct policies.',
-            render: () => (
-              <div className={fieldsLocked ? styles.dropdownLocked : undefined}>
-                <InputSelectMultipleDropdown
-                  value={draftRoleIds}
-                  options={roleOptions}
-                  placeholder={
-                    rolesQuery.isLoading
-                      ? 'Loading roles…'
-                      : roleOptions.length === 0
-                        ? 'No roles available'
-                        : 'Select roles…'
-                  }
-                  open={fieldsLocked ? false : undefined}
-                  onToggleOpen={fieldsLocked ? () => undefined : undefined}
-                  onSelect={handleSelectRole}
-                  onRemove={handleRemoveRole}
-                />
-              </div>
-            ),
+            render: (isReadOnly?: boolean) => {
+              if (isReadOnly) {
+                const names = draftRoleIds.map(
+                  (id) =>
+                    roleOptions.find((r) => r.value === id)?.label ?? id.slice(0, 8),
+                );
+                return (
+                  <div className={styles.readOnlyChipBox}>
+                    {names.length > 0 ? (
+                      names.map((n) => (
+                        <Chip key={n} label={n} tone="neutral" small outlined />
+                      ))
+                    ) : (
+                      <Text preset="body-sm" color="muted">
+                        None
+                      </Text>
+                    )}
+                  </div>
+                );
+              }
+              return (
+                <div className={fieldsLocked ? styles.dropdownLocked : undefined}>
+                  <InputSelectMultipleDropdown
+                    value={draftRoleIds}
+                    options={roleOptions}
+                    placeholder={
+                      rolesQuery.isLoading
+                        ? 'Loading roles…'
+                        : roleOptions.length === 0
+                          ? 'No roles available'
+                          : 'Select roles…'
+                    }
+                    open={fieldsLocked ? false : undefined}
+                    onToggleOpen={fieldsLocked ? () => undefined : undefined}
+                    onSelect={handleSelectRole}
+                    onRemove={handleRemoveRole}
+                  />
+                </div>
+              );
+            },
           },
           {
             name: 'direct_policies',
@@ -864,25 +843,46 @@ export function UsersWorkspaceWidget({
             value: draftPolicyIds,
             width: 'half' as const,
             hint: 'Extra policies attached directly to this user.',
-            render: () => (
-              <div className={fieldsLocked ? styles.dropdownLocked : undefined}>
-                <InputSelectMultipleDropdown
-                  value={draftPolicyIds}
-                  options={policyOptions}
-                  placeholder={
-                    policiesQuery.isLoading
-                      ? 'Loading policies…'
-                      : policyOptions.length === 0
-                        ? 'No policies available'
-                        : 'Select policies…'
-                  }
-                  open={fieldsLocked ? false : undefined}
-                  onToggleOpen={fieldsLocked ? () => undefined : undefined}
-                  onSelect={handleSelectPolicy}
-                  onRemove={handleRemovePolicy}
-                />
-              </div>
-            ),
+            render: (isReadOnly?: boolean) => {
+              if (isReadOnly) {
+                const names = draftPolicyIds.map(
+                  (id) =>
+                    policyOptions.find((p) => p.value === id)?.label ?? id.slice(0, 8),
+                );
+                return (
+                  <div className={styles.readOnlyChipBox}>
+                    {names.length > 0 ? (
+                      names.map((n) => (
+                        <Chip key={n} label={n} tone="neutral" small outlined />
+                      ))
+                    ) : (
+                      <Text preset="body-sm" color="muted">
+                        None
+                      </Text>
+                    )}
+                  </div>
+                );
+              }
+              return (
+                <div className={fieldsLocked ? styles.dropdownLocked : undefined}>
+                  <InputSelectMultipleDropdown
+                    value={draftPolicyIds}
+                    options={policyOptions}
+                    placeholder={
+                      policiesQuery.isLoading
+                        ? 'Loading policies…'
+                        : policyOptions.length === 0
+                          ? 'No policies available'
+                          : 'Select policies…'
+                    }
+                    open={fieldsLocked ? false : undefined}
+                    onToggleOpen={fieldsLocked ? () => undefined : undefined}
+                    onSelect={handleSelectPolicy}
+                    onRemove={handleRemovePolicy}
+                  />
+                </div>
+              );
+            },
           },
         ]
       : []),
@@ -904,47 +904,53 @@ export function UsersWorkspaceWidget({
       readOnly: true,
       width: 'half',
     },
-    ...(user.kind === 'human'
-      ? [
-          {
-            name: 'new_password',
-            label: 'New Password',
-            type: 'password' as const,
-            value: newPassword,
-            placeholder: 'Leave blank to keep current (8+ chars)',
-            width: 'full' as const,
-            error: passwordTooShort
-              ? 'Password must be at least 8 characters.'
-              : undefined,
-            hint: 'Changing password revokes existing browser sessions.',
-            onChange: (next: unknown) => {
+    {
+      name: 'new_password',
+      label: 'New Password',
+      type: user.kind === 'human' ? 'password' : 'text',
+      value: user.kind === 'human' ? newPassword : 'Not applicable for AI agents',
+      placeholder: 'Leave blank to keep current (8+ chars)',
+      readOnly: user.kind !== 'human',
+      width: 'full',
+      error:
+        user.kind === 'human' && passwordTooShort
+          ? 'Password must be at least 8 characters.'
+          : undefined,
+      hint:
+        user.kind === 'human'
+          ? 'Changing password revokes existing browser sessions.'
+          : 'AI agents authenticate with a Static API Token instead of a password.',
+      onChange:
+        user.kind === 'human'
+          ? (next: unknown) => {
               setNewPassword(typeof next === 'string' ? next : '');
               setAccountError(null);
-            },
-          },
-        ]
-      : []),
+            }
+          : undefined,
+    },
+  ];
+
+  const extraCards: ItemDetailsExtraCard[] = [
     {
-      name: 'api_token',
-      label: 'Static API Token',
-      type: 'custom',
-      value: freshTokenSecret ?? latestToken?.token_prefix ?? '',
-      width: 'full',
-      render: () => (
+      id: 'api-token-mcp',
+      title: 'API Token & MCP Setup',
+      subtitle: 'Credentials and client config — separate from the user record.',
+      content: (
         <div className={styles.tokenField}>
           <div className={styles.tokenInlineRow}>
             <div className={styles.tokenDisplayBox}>
               {freshTokenSecret ? (
                 <>
                   <code className={styles.tokenSecretText}>{freshTokenSecret}</code>
-                  <button
-                    type="button"
-                    className={styles.inlineCopyBtn}
-                    onClick={() => void handleCopyToken()}
-                  >
-                    <Icon name={copiedToken ? 'check' : 'copy'} size={13} />
-                    <span>{copiedToken ? 'Copied' : 'Copy'}</span>
-                  </button>
+                  <Tooltip content={copiedToken ? 'Copied' : 'Copy token'} side="left">
+                    <IconButton
+                      icon={copiedToken ? 'check' : 'copy'}
+                      size="sm"
+                      variant="ghost"
+                      label={copiedToken ? 'Copied token' : 'Copy token'}
+                      onClick={() => void handleCopyToken()}
+                    />
+                  </Tooltip>
                 </>
               ) : latestToken ? (
                 <>
@@ -965,38 +971,42 @@ export function UsersWorkspaceWidget({
             </div>
 
             <div className={styles.tokenActions}>
-              <Button
-                type="button"
-                kind="primary"
-                outlined
-                small
-                disabled={tokenBusy || Boolean(tokensQueryErrorMessage)}
-                onClick={() => void handleGenerateToken()}
+              <Tooltip
+                content={
+                  tokenBusy
+                    ? 'Generating…'
+                    : hasActiveToken
+                      ? 'Regenerate API token'
+                      : 'Generate API token'
+                }
+                side="top"
               >
-                <span className={styles.btnInline}>
-                  <Icon name={hasActiveToken ? 'rotate-cw' : 'plus'} size={14} />
-                  <span>
-                    {tokenBusy
+                <IconButton
+                  icon={tokenBusy ? 'loader' : hasActiveToken ? 'rotate-cw' : 'plus'}
+                  size="sm"
+                  variant="ghost"
+                  disabled={tokenBusy || Boolean(tokensQueryErrorMessage)}
+                  label={
+                    tokenBusy
                       ? 'Generating…'
                       : hasActiveToken
-                        ? 'Regenerate'
-                        : 'Generate'}
-                  </span>
-                </span>
-              </Button>
+                        ? 'Regenerate API token'
+                        : 'Generate API token'
+                  }
+                  onClick={() => void handleGenerateToken()}
+                />
+              </Tooltip>
 
-              {hasActiveToken ? (
-                <span title="Revoke active API token">
-                  <IconButton
-                    icon="trash-2"
-                    size="sm"
-                    variant="ghost"
-                    disabled={tokenBusy}
-                    label="Revoke active API token"
-                    onClick={() => void handleClearTokens()}
-                  />
-                </span>
-              ) : null}
+              <Tooltip content="Revoke active API token" side="top">
+                <IconButton
+                  icon="trash-2"
+                  size="sm"
+                  variant="ghost"
+                  disabled={!hasActiveToken || tokenBusy}
+                  label="Revoke active API token"
+                  onClick={() => void handleClearTokens()}
+                />
+              </Tooltip>
             </div>
           </div>
 
@@ -1042,61 +1052,71 @@ export function UsersWorkspaceWidget({
             </div>
           </Reveal>
 
-          {user.kind === 'ai' ? (
-            <div className={styles.mcpSnippetBlock}>
-              <div className={styles.mcpSnippetHeader}>
-                <span className={styles.mcpSnippetTitle}>Cursor / MCP Config</span>
-                <button
-                  type="button"
-                  className={styles.inlineCopyBtn}
+          <div
+            className={
+              user.kind === 'ai'
+                ? styles.mcpSnippetBlock
+                : `${styles.mcpSnippetBlock} ${styles.mcpSnippetBlockObsolete}`
+            }
+            aria-disabled={user.kind !== 'ai'}
+          >
+            <div className={styles.mcpSnippetHeader}>
+              <span className={styles.mcpSnippetTitle}>Cursor / MCP Config</span>
+              <Tooltip
+                content={copiedMcpConfig ? 'Copied JSON' : 'Copy JSON'}
+                side="left"
+              >
+                <IconButton
+                  icon={copiedMcpConfig ? 'check' : 'copy'}
+                  size="sm"
+                  variant="ghost"
+                  disabled={user.kind !== 'ai'}
+                  label={copiedMcpConfig ? 'Copied JSON' : 'Copy JSON'}
                   onClick={() => void handleCopyMcpConfig()}
-                >
-                  <Icon name={copiedMcpConfig ? 'check' : 'copy'} size={13} />
-                  <span>{copiedMcpConfig ? 'Copied JSON' : 'Copy JSON'}</span>
-                </button>
-              </div>
-              <pre className={styles.mcpSnippetCode}>
-                <code>{mcpConfigJson}</code>
-              </pre>
-              <span className={styles.hint}>
-                Paste into <code>~/.cursor/mcp.json</code> (global) or{' '}
-                <code>.cursor/mcp.json</code> (this project, gitignored).
-              </span>
+                />
+              </Tooltip>
             </div>
-          ) : null}
+            <pre className={styles.mcpSnippetCode}>
+              <code>{mcpConfigJson}</code>
+            </pre>
+            <span className={styles.hint}>
+              {user.kind === 'ai' ? (
+                <>
+                  Paste into <code>~/.cursor/mcp.json</code> (global) or{' '}
+                  <code>.cursor/mcp.json</code> (this project, gitignored).
+                </>
+              ) : (
+                'Not applicable for Human accounts — only used by AI Agent accounts.'
+              )}
+            </span>
+          </div>
         </div>
       ),
     },
   ];
 
   return (
-    <>
-      <ModuleWorkspace
-        icon={<Icon name={user.kind === 'ai' ? 'sparkles' : 'user'} size={16} />}
-        title={user.email ?? 'Unnamed account'}
-        badges={headerBadges}
-        actions={headerActions}
-        notices={workspaceNotices}
-        layout="padded"
-      >
-        <div className={styles.workspace}>
-          <RecordFormWidget
-            fields={fields}
-            readOnly={!isEditing}
-            disabled={isSaving}
-          />
-        </div>
-      </ModuleWorkspace>
-
-      <ConfirmDialog
-        open={deleteDialogOpen}
-        onOpenChange={setDeleteDialogOpen}
-        variant="destructive"
-        title="Delete user?"
-        description={`Permanently delete ${userDisplayLabel}? Active sessions and API tokens for this account will be removed immediately.`}
-        confirmLabel="Delete user"
-        onConfirm={handleConfirmDelete}
-      />
-    </>
+    <ItemDetailsWidget
+      itemKey={user.id}
+      notices={workspaceNotices}
+      fields={fields}
+      rawJson={user}
+      extraCards={extraCards}
+      isDirty={isDirty}
+      isSaving={isSaving}
+      saveDisabled={passwordTooShort}
+      onDiscard={handleDiscard}
+      onSave={async () => {
+        await handleSave();
+      }}
+      validateJson={validateUserJson}
+      onSaveJson={handleSaveUserJson}
+      onDelete={handleConfirmDelete}
+      deleteTitle="Delete user?"
+      deleteDescription={`Permanently delete ${userDisplayLabel}? Active sessions and API tokens for this account will be removed immediately.`}
+      deleteConfirmLabel="Delete user"
+      deleteDisabled={isCurrentSessionUser}
+      deleteDisabledReason="Cannot delete your own active admin session"
+    />
   );
 }

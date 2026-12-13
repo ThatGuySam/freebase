@@ -1,15 +1,5 @@
 import { DataTable, type DataColumn } from '@ds/components/displays/DataTable';
-import {
-  CollectionControls,
-  type CollectionSortField,
-  type CollectionSortRule,
-} from '@ds/components/inputs/CollectionControls';
-import {
-  ViewModeToggle,
-  type ViewModeOption,
-} from '@ds/components/inputs/ViewModeToggle';
 import { Button } from '@ds/components/primitives/Button';
-import { Chip } from '@ds/components/primitives/Chip';
 import { ConfirmDialog } from '@ds/components/primitives/ConfirmDialog';
 import { DropZone } from '@ds/components/primitives/DropZone';
 import { Icon } from '@ds/components/primitives/Icon';
@@ -17,8 +7,19 @@ import { IconButton } from '@ds/components/primitives/IconButton';
 import { Text } from '@ds/components/primitives/Text';
 import { ModuleWorkspace } from '@ds/components/widgets/ModuleWorkspace';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { type DragEvent, useCallback, useMemo, useRef, useState } from 'react';
-import { deleteFile, fetchFileContentBlob, uploadFile } from '../../api/files';
+import {
+  type DragEvent,
+  useCallback,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import {
+  deleteFile,
+  fetchFileContentBlob,
+  updateFileMetadata,
+  uploadFile,
+} from '../../api/files';
 import { queryKeys } from '../../api/query-keys';
 import type { SystemFileRecord } from '../../api/types';
 import { useNotificationsStore } from '../../state/notifications-store';
@@ -37,8 +38,7 @@ export interface FilesWorkspaceWidgetProps {
   categoryLabel: string;
   activeFileId?: string;
   isLoading: boolean;
-  searchQuery: string;
-  onSearchChange: (value: string) => void;
+  viewMode: FilesViewMode;
   onClearFilters: () => void;
   hasActiveFilters: boolean;
   onSelectFile: (fileId: string) => void;
@@ -46,43 +46,8 @@ export interface FilesWorkspaceWidgetProps {
   onDeletedFile: (deletedId: string) => void;
 }
 
-const VIEW_MODE_STORAGE_KEY = 'freebase:files:view-mode';
-
-const SORT_FIELDS: readonly CollectionSortField[] = [
-  { id: 'created_at', label: 'Date', kind: 'date' },
-  { id: 'name', label: 'Name', kind: 'alpha' },
-  { id: 'size_bytes', label: 'Size', kind: 'numeric' },
-];
-
-const VIEW_MODE_OPTIONS: readonly ViewModeOption<FilesViewMode>[] = [
-  { value: 'grid', label: 'Grid view', icon: 'layout-dashboard' },
-  { value: 'list', label: 'List view', icon: 'list' },
-];
-
-function loadViewMode(): FilesViewMode {
-  try {
-    const stored = localStorage.getItem(VIEW_MODE_STORAGE_KEY);
-    if (stored === 'grid' || stored === 'list') {
-      return stored;
-    }
-  } catch {
-    /* ignore storage errors */
-  }
-  return 'grid';
-}
-
-function saveViewMode(mode: FilesViewMode): void {
-  try {
-    localStorage.setItem(VIEW_MODE_STORAGE_KEY, mode);
-  } catch {
-    /* ignore storage errors */
-  }
-}
-
 function getDisplayName(file: SystemFileRecord): string {
-  return file.title && file.title.trim().length > 0
-    ? file.title
-    : file.original_filename;
+  return file.title && file.title.trim().length > 0 ? file.title : file.original_filename;
 }
 
 function formatShortDate(iso: string): string {
@@ -93,8 +58,7 @@ function formatShortDate(iso: string): string {
   return date.toLocaleDateString(undefined, {
     month: 'short',
     day: 'numeric',
-    year:
-      date.getFullYear() === new Date().getFullYear() ? undefined : 'numeric',
+    year: date.getFullYear() === new Date().getFullYear() ? undefined : 'numeric',
   });
 }
 
@@ -104,8 +68,7 @@ export function FilesWorkspaceWidget({
   categoryLabel,
   activeFileId,
   isLoading,
-  searchQuery,
-  onSearchChange,
+  viewMode,
   onClearFilters,
   hasActiveFilters,
   onSelectFile,
@@ -113,21 +76,11 @@ export function FilesWorkspaceWidget({
   onDeletedFile,
 }: FilesWorkspaceWidgetProps) {
   const queryClient = useQueryClient();
-  const fileInputRef = useRef<HTMLInputElement>(null);
   const dragDepthRef = useRef(0);
 
-  const [sortRule, setSortRule] = useState<CollectionSortRule | null>({
-    fieldId: 'created_at',
-    direction: 'desc',
-  });
-  const [viewMode, setViewMode] = useState<FilesViewMode>(loadViewMode);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
-  const [deleteTarget, setDeleteTarget] = useState<SystemFileRecord | null>(null);
-
-  const handleViewModeChange = (nextMode: FilesViewMode) => {
-    setViewMode(nextMode);
-    saveViewMode(nextMode);
-  };
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
 
   const uploadMutation = useMutation({
     mutationFn: async (incomingFiles: File[]) => {
@@ -157,33 +110,7 @@ export function FilesWorkspaceWidget({
         id: 'files-upload',
         variant: 'warning',
         message:
-          err instanceof Error
-            ? `Upload failed: ${err.message}`
-            : 'File upload failed.',
-      });
-    },
-  });
-
-  const deleteMutation = useMutation({
-    mutationFn: (target: SystemFileRecord) => deleteFile(target.id),
-    onSuccess: async (_data, target) => {
-      await queryClient.invalidateQueries({ queryKey: queryKeys.files() });
-      onDeletedFile(target.id);
-      setDeleteTarget(null);
-      useNotificationsStore.getState().pushNotification({
-        id: 'file-delete',
-        variant: 'info',
-        message: `Deleted ${target.original_filename}.`,
-      });
-    },
-    onError: (err: unknown) => {
-      useNotificationsStore.getState().pushNotification({
-        id: 'file-delete',
-        variant: 'warning',
-        message:
-          err instanceof Error
-            ? `Failed to delete file: ${err.message}`
-            : 'Failed to delete file.',
+          err instanceof Error ? `Upload failed: ${err.message}` : 'File upload failed.',
       });
     },
   });
@@ -204,145 +131,63 @@ export function FilesWorkspaceWidget({
         id: 'file-download-error',
         variant: 'warning',
         message:
-          err instanceof Error
-            ? `Download failed: ${err.message}`
-            : 'Download failed.',
+          err instanceof Error ? `Download failed: ${err.message}` : 'Download failed.',
       });
     }
   }, []);
 
-  const sortedFiles = useMemo(() => {
-    if (!sortRule) {
-      return files;
-    }
-    const dir = sortRule.direction === 'asc' ? 1 : -1;
-    const list = [...files];
-    list.sort((a, b) => {
-      if (sortRule.fieldId === 'created_at') {
-        return (
-          (new Date(a.created_at).getTime() - new Date(b.created_at).getTime()) *
-          dir
-        );
-      }
-      if (sortRule.fieldId === 'name') {
-        return (
-          getDisplayName(a).localeCompare(getDisplayName(b), undefined, {
-            sensitivity: 'base',
-          }) * dir
-        );
-      }
-      if (sortRule.fieldId === 'size_bytes') {
-        return (Number(a.size_bytes) - Number(b.size_bytes)) * dir;
-      }
-      return 0;
-    });
-    return list;
-  }, [files, sortRule]);
+  const sortedFiles = files;
 
   const tableColumns = useMemo<DataColumn<SystemFileRecord>[]>(
     () => [
       {
-        key: 'name',
-        label: 'Name',
+        key: 'preview',
+        label: 'Preview',
+        width: '56px',
+        render: (file) => <FileThumbnail file={file} size="sm" fit="cover" />,
+      },
+      {
+        key: 'title',
+        label: 'Title',
+        meta: 'text',
         cellClassName: styles.tdName,
-        render: (file) => {
-          const displayName = getDisplayName(file);
-          const hasDistinctTitle =
-            file.title !== null &&
-            file.title.trim().length > 0 &&
-            file.title.trim() !== file.original_filename;
-          return (
-            <div className={styles.nameCell}>
-              <FileThumbnail file={file} size="sm" fit="cover" />
-              <div className={styles.nameStack}>
-                <span className={styles.rowTitle} title={displayName}>
-                  {displayName}
-                </span>
-                {hasDistinctTitle ? (
-                  <span
-                    className={styles.rowSubname}
-                    title={file.original_filename}
-                  >
-                    {file.original_filename}
-                  </span>
-                ) : null}
-              </div>
-            </div>
-          );
+        editable: true,
+        onCommitEdit: async (file, nextRaw) => {
+          await updateFileMetadata(file.id, { title: nextRaw.trim() || null });
+          await queryClient.invalidateQueries({ queryKey: queryKeys.files() });
         },
       },
       {
+        key: 'original_filename',
+        label: 'Filename',
+        meta: 'text',
+        cellClassName: styles.tdName,
+      },
+      {
         key: 'mime_type',
-        label: 'Type',
+        label: 'MIME',
+        meta: 'text',
         cellClassName: styles.tdMono,
-        render: (file) => file.mime_type,
       },
       {
         key: 'size_bytes',
         label: 'Size',
+        meta: 'int8',
         cellClassName: styles.tdMuted,
-        render: (file) => formatHumanBytes(file.size_bytes),
       },
       {
         key: 'storage',
         label: 'Storage',
-        render: (file) => (
-          <Chip
-            label={file.storage === 'local' ? 'LOCAL' : 'S3'}
-            tone={file.storage === 'local' ? 'info' : 'neutral'}
-            small
-            outlined
-          />
-        ),
+        meta: 'text',
       },
       {
         key: 'created_at',
         label: 'Created',
+        meta: 'timestamptz',
         cellClassName: styles.tdMuted,
-        render: (file) => formatShortDate(file.created_at),
-      },
-      {
-        key: 'actions',
-        label: 'Actions',
-        align: 'right',
-        width: '112px',
-        render: (file) => {
-          const displayName = getDisplayName(file);
-          return (
-            <div
-              className={styles.rowActionGroup}
-              onClick={(e) => e.stopPropagation()}
-              onDoubleClick={(e) => e.stopPropagation()}
-            >
-              <IconButton
-                icon="eye"
-                size="sm"
-                variant="ghost"
-                label={`Preview ${displayName}`}
-                onClick={() => onOpenPreview(file.id)}
-              />
-              <IconButton
-                icon="download"
-                size="sm"
-                variant="ghost"
-                label={`Download ${displayName}`}
-                onClick={() => {
-                  void handleDownload(file);
-                }}
-              />
-              <IconButton
-                icon="trash-2"
-                size="sm"
-                variant="ghost"
-                label={`Delete ${displayName}`}
-                onClick={() => setDeleteTarget(file)}
-              />
-            </div>
-          );
-        },
       },
     ],
-    [handleDownload, onOpenPreview],
+    [queryClient],
   );
 
   const handleDragEnter = (e: DragEvent<HTMLDivElement>) => {
@@ -383,6 +228,88 @@ export function FilesWorkspaceWidget({
     }
   };
 
+  const handleBulkDownload = async () => {
+    const selectedFiles = sortedFiles.filter((f) => selectedIds.has(f.id));
+    for (const file of selectedFiles) {
+      await handleDownload(file);
+    }
+  };
+
+  const handleBulkDelete = async () => {
+    const targets = sortedFiles.filter((f) => selectedIds.has(f.id));
+    await Promise.all(targets.map((file) => deleteFile(file.id)));
+    for (const file of targets) {
+      onDeletedFile(file.id);
+    }
+    setSelectedIds(new Set());
+    await queryClient.invalidateQueries({ queryKey: queryKeys.files() });
+  };
+
+  const isBleedTable =
+    !isLoading && totalFilesCount > 0 && sortedFiles.length > 0 && viewMode === 'list';
+
+  const selectedFiles = sortedFiles.filter((f) => selectedIds.has(f.id));
+  const singleSelectedFile = selectedFiles.length === 1 ? selectedFiles[0] : undefined;
+
+  const headerActions = (
+    <>
+      <IconButton
+        icon="eye"
+        size="sm"
+        variant="ghost"
+        label={
+          singleSelectedFile
+            ? `Preview ${getDisplayName(singleSelectedFile)}`
+            : 'Select a file to preview'
+        }
+        disabled={!singleSelectedFile}
+        onClick={() => {
+          if (singleSelectedFile) onOpenPreview(singleSelectedFile.id);
+        }}
+      />
+      <IconButton
+        icon="download"
+        size="sm"
+        variant="ghost"
+        label={
+          selectedFiles.length > 0
+            ? `Download ${selectedFiles.length} selected ${selectedFiles.length === 1 ? 'file' : 'files'}`
+            : 'Select files to download'
+        }
+        disabled={selectedFiles.length === 0}
+        onClick={() => {
+          void handleBulkDownload();
+        }}
+      />
+      <IconButton
+        icon="pencil"
+        size="sm"
+        variant="ghost"
+        label={
+          singleSelectedFile
+            ? `Edit ${getDisplayName(singleSelectedFile)}`
+            : 'Select a file to edit'
+        }
+        disabled={!singleSelectedFile}
+        onClick={() => {
+          if (singleSelectedFile) onSelectFile(singleSelectedFile.id);
+        }}
+      />
+      <IconButton
+        icon="trash-2"
+        size="sm"
+        variant="ghost"
+        label={
+          selectedFiles.length > 0
+            ? `Delete ${selectedFiles.length} selected ${selectedFiles.length === 1 ? 'file' : 'files'}`
+            : 'Select files to delete'
+        }
+        disabled={selectedFiles.length === 0}
+        onClick={() => setBulkDeleteOpen(true)}
+      />
+    </>
+  );
+
   return (
     <div
       className={styles.workspace}
@@ -391,63 +318,11 @@ export function FilesWorkspaceWidget({
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
     >
-      <input
-        ref={fileInputRef}
-        type="file"
-        multiple
-        className={styles.hiddenFileInput}
-        onChange={(e) => {
-          const picked = e.target.files ? Array.from(e.target.files) : [];
-          if (picked.length > 0) {
-            uploadMutation.mutate(picked);
-          }
-          e.target.value = '';
-        }}
-      />
-
       <ModuleWorkspace
-        layout="padded"
+        layout={isBleedTable ? 'bleed' : 'padded'}
         title={categoryLabel}
         count={`${sortedFiles.length} ${sortedFiles.length === 1 ? 'file' : 'files'}`}
-        actions={
-          <Button
-            type="button"
-            small
-            disabled={uploadMutation.isPending}
-            onClick={() => fileInputRef.current?.click()}
-          >
-            <span className={styles.buttonInner}>
-              <Icon
-                name={uploadMutation.isPending ? 'loader' : 'plus'}
-                size={14}
-              />
-              <span>{uploadMutation.isPending ? 'Adding…' : 'New file'}</span>
-            </span>
-          </Button>
-        }
-        toolbar={
-          <CollectionControls
-            search={{
-              value: searchQuery,
-              onChange: onSearchChange,
-              placeholder: 'Search files…',
-              label: 'Search files',
-            }}
-            sort={{
-              value: sortRule,
-              fields: SORT_FIELDS,
-              onChange: setSortRule,
-              label: 'Sort files',
-            }}
-          />
-        }
-        toolbarEnd={
-          <ViewModeToggle
-            options={VIEW_MODE_OPTIONS}
-            value={viewMode}
-            onChange={handleViewModeChange}
-          />
-        }
+        actions={headerActions}
       >
         {isLoading ? (
           <div className={styles.emptyState}>
@@ -492,10 +367,7 @@ export function FilesWorkspaceWidget({
             {sortedFiles.map((file) => {
               const isSelected = file.id === activeFileId;
               const displayName = getDisplayName(file);
-              const extension = getFileExtension(
-                file.original_filename,
-                file.mime_type,
-              );
+              const extension = getFileExtension(file.original_filename, file.mime_type);
 
               return (
                 <div
@@ -503,55 +375,22 @@ export function FilesWorkspaceWidget({
                   role="button"
                   tabIndex={0}
                   aria-pressed={isSelected}
-                  className={
-                    isSelected ? styles.gridCardSelected : styles.gridCard
-                  }
-                  onClick={() => onSelectFile(file.id)}
+                  className={isSelected ? styles.gridCardSelected : styles.gridCard}
+                  onClick={() => {
+                    setSelectedIds(new Set([file.id]));
+                    onSelectFile(file.id);
+                  }}
                   onDoubleClick={() => onOpenPreview(file.id)}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault();
+                      setSelectedIds(new Set([file.id]));
                       onSelectFile(file.id);
                     }
                   }}
                 >
                   <div className={styles.cardThumbBox}>
                     <FileThumbnail file={file} size="md" fit="cover" />
-                    <div
-                      className={styles.cardQuickActions}
-                      onClick={(e) => e.stopPropagation()}
-                      onDoubleClick={(e) => e.stopPropagation()}
-                    >
-                      <button
-                        type="button"
-                        className={styles.quickActionBtn}
-                        aria-label={`Preview ${displayName}`}
-                        title="Preview"
-                        onClick={() => onOpenPreview(file.id)}
-                      >
-                        <Icon name="eye" size={13} />
-                      </button>
-                      <button
-                        type="button"
-                        className={styles.quickActionBtn}
-                        aria-label={`Download ${displayName}`}
-                        title="Download"
-                        onClick={() => {
-                          void handleDownload(file);
-                        }}
-                      >
-                        <Icon name="download" size={13} />
-                      </button>
-                      <button
-                        type="button"
-                        className={styles.quickActionBtn}
-                        aria-label={`Delete ${displayName}`}
-                        title="Delete"
-                        onClick={() => setDeleteTarget(file)}
-                      >
-                        <Icon name="trash-2" size={13} />
-                      </button>
-                    </div>
                   </div>
 
                   <div className={styles.cardBody}>
@@ -569,6 +408,9 @@ export function FilesWorkspaceWidget({
           </div>
         ) : (
           <DataTable<SystemFileRecord>
+            selectable
+            selectedKeys={selectedIds}
+            onSelectChange={setSelectedIds}
             columns={tableColumns}
             rows={sortedFiles}
             rowKey={(file) => file.id}
@@ -594,25 +436,13 @@ export function FilesWorkspaceWidget({
       ) : null}
 
       <ConfirmDialog
-        open={Boolean(deleteTarget)}
-        onOpenChange={(open) => {
-          if (!open) {
-            setDeleteTarget(null);
-          }
-        }}
-        title="Delete file?"
-        description={
-          deleteTarget
-            ? `Permanently delete "${deleteTarget.original_filename}" from ${deleteTarget.storage === 'local' ? 'local ./storage' : 'S3'} and system_files? This cannot be undone.`
-            : ''
-        }
-        confirmLabel="Delete file"
+        open={bulkDeleteOpen}
+        onOpenChange={setBulkDeleteOpen}
+        title={`Delete ${selectedIds.size} selected ${selectedIds.size === 1 ? 'file' : 'files'}?`}
+        description="Permanently delete the selected files from storage and system_files? This cannot be undone."
+        confirmLabel={`Delete ${selectedIds.size} ${selectedIds.size === 1 ? 'file' : 'files'}`}
         variant="destructive"
-        onConfirm={async () => {
-          if (deleteTarget) {
-            await deleteMutation.mutateAsync(deleteTarget);
-          }
-        }}
+        onConfirm={handleBulkDelete}
       />
     </div>
   );

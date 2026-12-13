@@ -1,13 +1,15 @@
-import { parseFilterInput } from '@freebase-fun/filters';
-import { Tabs, type TabDef } from '@ds/components/inputs/Tabs';
+import { ViewModeToggle } from '@ds/components/inputs/ViewModeToggle';
 import { Button } from '@ds/components/primitives/Button';
 import { Checkbox } from '@ds/components/primitives/Checkbox';
+import { Chip } from '@ds/components/primitives/Chip';
 import { Icon } from '@ds/components/primitives/Icon';
+import { IconButton } from '@ds/components/primitives/IconButton';
 import { Input } from '@ds/components/primitives/Input';
 import { Notice } from '@ds/components/primitives/Notice';
 import { Reveal } from '@ds/components/primitives/Reveal';
 import { Select } from '@ds/components/primitives/Select';
 import { Textarea } from '@ds/components/primitives/Textarea';
+import { parseFilterInput } from '@freebase-fun/filters';
 import { useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { attachPolicyToRole, createPolicy, updatePolicy } from '../../api/access';
@@ -896,30 +898,19 @@ function FilterStepEditor({
           <span className={styles.stepSubtitle}>{subtitle}</span>
         </div>
 
-        <div
-          className={styles.segmentedSwitch}
-          role="group"
-          aria-label="Filter editor mode"
-        >
-          <button
-            type="button"
-            className={`${styles.segmentBtn}${editorMode === 'builder' ? ` ${styles.segmentBtnActive}` : ''}`}
-            disabled={disabled}
-            onClick={() => handleSwitchMode('builder')}
-          >
-            <Icon name="sliders" size={12} />
-            <span>Builder</span>
-          </button>
-          <button
-            type="button"
-            className={`${styles.segmentBtn}${editorMode === 'json' ? ` ${styles.segmentBtnActive}` : ''}`}
-            disabled={disabled}
-            onClick={() => handleSwitchMode('json')}
-          >
-            <Icon name="code" size={12} />
-            <span>JSON</span>
-          </button>
-        </div>
+        <ViewModeToggle
+          ariaLabel="Filter editor mode"
+          value={editorMode}
+          onChange={(nextMode) => {
+            if (!disabled) {
+              handleSwitchMode(nextMode);
+            }
+          }}
+          options={[
+            { value: 'builder', label: 'Builder', icon: 'sliders' },
+            { value: 'json', label: 'JSON', icon: 'code' },
+          ]}
+        />
       </div>
 
       <Reveal open={Boolean(switchWarning)} duration={500}>
@@ -933,27 +924,37 @@ function FilterStepEditor({
               <Icon name="filter" size={18} color="var(--fg-subdued)" />
               <span className={styles.emptyFilterTitle}>{emptyMessage}</span>
               <div className={styles.emptyFilterActions}>
-                <button
+                <Button
                   type="button"
-                  className={styles.actionPillBtn}
+                  secondary
+                  small
                   disabled={disabled || table.columns.length === 0}
                   onClick={() => handleAddCondition(false)}
                 >
-                  <Icon name="plus" size={13} />
-                  <span>Add Condition</span>
-                </button>
-                {preferredUserCol ? (
-                  <button
-                    type="button"
-                    className={styles.presetBtn}
-                    disabled={disabled}
-                    onClick={() => handleAddCondition(true)}
-                    title={`Add ${preferredUserCol} = $USER_ID`}
-                  >
+                  <span className={styles.btnInner}>
+                    <Icon name="plus" size={13} />
+                    <span>Add Condition</span>
+                  </span>
+                </Button>
+                <Button
+                  type="button"
+                  secondary
+                  small
+                  disabled={disabled || !preferredUserCol}
+                  onClick={() => handleAddCondition(true)}
+                  title={
+                    preferredUserCol
+                      ? `Add ${preferredUserCol} = $USER_ID`
+                      : 'No user ID column available on this table'
+                  }
+                >
+                  <span className={styles.btnInner}>
                     <Icon name="user" size={12} />
-                    <span>{`${preferredUserCol} = $USER_ID`}</span>
-                  </button>
-                ) : null}
+                    <span>
+                      {preferredUserCol ? `${preferredUserCol} = $USER_ID` : '$USER_ID'}
+                    </span>
+                  </span>
+                </Button>
               </div>
             </div>
           ) : (
@@ -1008,16 +1009,14 @@ function FilterStepEditor({
                         />
                       </div>
 
-                      <button
-                        type="button"
-                        className={styles.removeCondBtn}
+                      <IconButton
+                        icon="x"
+                        size="sm"
+                        variant="ghost"
                         disabled={disabled}
-                        aria-label="Remove condition"
-                        title="Remove condition"
+                        label="Remove condition"
                         onClick={() => handleRemoveRule(rule.id)}
-                      >
-                        <Icon name="x" size={14} />
-                      </button>
+                      />
                     </div>
 
                     <div className={styles.valueCell}>
@@ -1076,21 +1075,21 @@ function FilterStepEditor({
                         </div>
                       )}
 
-                      {supportsUserPreset ? (
-                        <button
-                          type="button"
-                          className={`${styles.presetBtn}${isCurrentUserActive ? ` ${styles.presetBtnActive}` : ''}`}
-                          disabled={disabled}
-                          title="Bind to signed-in caller ID ($USER_ID)"
-                          onClick={() =>
-                            handlePatchRule(rule.id, {
-                              value: isCurrentUserActive ? '' : '$USER_ID',
-                            })
-                          }
-                        >
-                          $USER_ID
-                        </button>
-                      ) : null}
+                      <Button
+                        type="button"
+                        kind={isCurrentUserActive ? 'primary' : undefined}
+                        secondary={!isCurrentUserActive}
+                        small
+                        disabled={disabled || !supportsUserPreset}
+                        title="Bind to signed-in caller ID ($USER_ID)"
+                        onClick={() =>
+                          handlePatchRule(rule.id, {
+                            value: isCurrentUserActive ? '' : '$USER_ID',
+                          })
+                        }
+                      >
+                        $USER_ID
+                      </Button>
                     </div>
                   </div>
                 );
@@ -1098,36 +1097,41 @@ function FilterStepEditor({
 
               <div className={styles.builderToolbar}>
                 <div className={styles.builderToolbarLeft}>
-                  <button
+                  <Button
                     type="button"
-                    className={styles.actionPillBtn}
+                    secondary
+                    small
                     disabled={disabled || table.columns.length === 0}
                     onClick={() => handleAddCondition(false)}
                   >
-                    <Icon name="plus" size={13} />
-                    <span>Add Condition</span>
-                  </button>
-                  {preferredUserCol ? (
-                    <button
-                      type="button"
-                      className={styles.presetBtn}
-                      disabled={disabled}
-                      onClick={() => handleAddCondition(true)}
-                    >
+                    <span className={styles.btnInner}>
+                      <Icon name="plus" size={13} />
+                      <span>Add Condition</span>
+                    </span>
+                  </Button>
+                  <Button
+                    type="button"
+                    secondary
+                    small
+                    disabled={disabled || !preferredUserCol}
+                    onClick={() => handleAddCondition(true)}
+                  >
+                    <span className={styles.btnInner}>
                       <Icon name="user" size={12} />
                       <span>$USER_ID</span>
-                    </button>
-                  ) : null}
+                    </span>
+                  </Button>
                 </div>
 
-                <button
+                <Button
                   type="button"
-                  className={styles.actionPillBtn}
+                  secondary
+                  small
                   disabled={disabled}
                   onClick={handleClearAll}
                 >
                   Clear All
-                </button>
+                </Button>
               </div>
             </div>
           )}
@@ -1478,147 +1482,6 @@ export function TableRuleEditorModal({
   const resetKey = `${resetEpoch}:${role.id}:${table.name}:${action}`;
   const actionMeta = CRUD_ACTION_META[action];
 
-  const stepTabs: TabDef[] = [];
-
-  if (supportsRowFilter) {
-    stepTabs.push({
-      label: 'Item Permissions',
-      content: (
-        <FilterStepEditor
-          title="Item Permissions (rowFilter)"
-          subtitle={`Choose which items in ${table.name} this role is allowed to ${action}.`}
-          emptyMessage="No item filter — applies to all items"
-          jsonHint='CamelCase @freebase-fun/filters JSON. Example: { "author_id": { "_equals": "$USER_ID" } }'
-          table={table}
-          jsonText={rowFilterText}
-          onChangeJsonText={setRowFilterText}
-          parsedError={parsedRowFilter.error}
-          onIncompleteChange={setRowBuilderIncomplete}
-          disabled={busy}
-          resetKey={`row:${resetKey}`}
-        />
-      ),
-    });
-  }
-
-  if (supportsFieldPermissions) {
-    stepTabs.push({
-      label: 'Column Permissions',
-      content: (
-        <div className={styles.stepPane}>
-          <div className={styles.fieldsToolbar}>
-            <div className={styles.fieldsSummary}>
-              {columnMode === 'all' ? (
-                <>
-                  <span>All columns allowed</span>
-                  <span className={styles.wildcardBadge}>*</span>
-                </>
-              ) : (
-                <span>
-                  {`${checkedOrderedColumns.length} of ${allColumnNames.length} columns allowed`}
-                </span>
-              )}
-            </div>
-
-            <div className={styles.fieldsQuickActions}>
-              <button
-                type="button"
-                className={styles.actionPillBtn}
-                disabled={busy}
-                onClick={handleSelectAllFields}
-              >
-                Select All (*)
-              </button>
-              <button
-                type="button"
-                className={styles.actionPillBtn}
-                disabled={busy}
-                onClick={handleDeselectAllFields}
-              >
-                Deselect All
-              </button>
-            </div>
-          </div>
-
-          <div className={styles.fieldsGrid}>
-            {allColumnNames.map((colName) => {
-              const colMeta = table.columns.find((c) => c.name === colName);
-              const isChecked = columnMode === 'all' || selectedColumns.has(colName);
-              const sqlBadge = colMeta ? colMeta.udtName || colMeta.type : 'secret';
-
-              return (
-                <div
-                  key={colName}
-                  className={`${styles.fieldItem}${isChecked ? ` ${styles.fieldItemChecked}` : ''}`}
-                >
-                  <div className={styles.fieldCheckWrap}>
-                    <Checkbox
-                      checked={isChecked}
-                      disabled={busy}
-                      label={colName}
-                      onChange={(checked) => handleToggleColumn(colName, checked)}
-                    />
-                  </div>
-                  <div className={styles.fieldBadges}>
-                    {colMeta?.isPrimaryKey ? (
-                      <span className={styles.pkBadge}>PK</span>
-                    ) : null}
-                    <span className={styles.sqlTypeBadge}>{sqlBadge}</span>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-
-          <Reveal open={noColumnsSelected} duration={500}>
-            {noColumnsSelected ? (
-              <div className={styles.errorText}>
-                Select at least one column, or click Select All (*) to allow all columns.
-              </div>
-            ) : null}
-          </Reveal>
-
-          <span className={styles.hint}>
-            {columnMode === 'all' ? (
-              <>
-                Grants access to every column on{' '}
-                <code className={styles.codeInline}>{table.name}</code>, including columns
-                added in the future (<code className={styles.codeInline}>*</code>).
-              </>
-            ) : (
-              <>
-                Unchecking columns restricts{' '}
-                <code className={styles.codeInline}>{action}</code> to the explicitly
-                checked column list.
-              </>
-            )}
-          </span>
-        </div>
-      ),
-    });
-  }
-
-  if (supportsCheckFilter) {
-    stepTabs.push({
-      label: 'Column Validation',
-      content: (
-        <FilterStepEditor
-          title="Column Validation (checkFilter)"
-          subtitle={`Submitted values must satisfy these rules after ${action} before the write commits.`}
-          emptyMessage="No column validation — any submitted values allowed"
-          jsonHint='Verified against the resulting row on save. Example: { "author_id": { "_equals": "$USER_ID" } }'
-          table={table}
-          jsonText={checkFilterText}
-          onChangeJsonText={setCheckFilterText}
-          parsedError={parsedCheckFilter.error}
-          onIncompleteChange={setCheckBuilderIncomplete}
-          disabled={busy}
-          resetKey={`check:${resetKey}`}
-        />
-      ),
-    });
-  }
-
   return (
     <div className={styles.drawerRoot}>
       <div className={styles.scrollBody}>
@@ -1656,13 +1519,109 @@ export function TableRuleEditorModal({
           ) : null}
         </Reveal>
 
-        <div className={styles.tabsContainer}>
-          <Tabs
-            key={`${role.id}:${table.name}:${action}`}
-            tabs={stepTabs}
-            variant="underline"
-          />
-        </div>
+        {supportsRowFilter ? (
+          <div className={styles.sectionCard}>
+            <FilterStepEditor
+              title="Item Permissions (rowFilter)"
+              subtitle={`Choose which items in ${table.name} this role is allowed to ${action}.`}
+              emptyMessage="No item filter — applies to all items"
+              jsonHint='CamelCase @freebase-fun/filters JSON. Example: { "author_id": { "_equals": "$USER_ID" } }'
+              table={table}
+              jsonText={rowFilterText}
+              onChangeJsonText={setRowFilterText}
+              parsedError={parsedRowFilter.error}
+              onIncompleteChange={setRowBuilderIncomplete}
+              disabled={busy}
+              resetKey={`row:${resetKey}`}
+            />
+          </div>
+        ) : null}
+
+        {supportsFieldPermissions ? (
+          <div className={styles.sectionCard}>
+            <div className={styles.stepPane}>
+              <div className={styles.stepHeader}>
+                <div className={styles.stepTitleStack}>
+                  <span className={styles.stepTitle}>Column Permissions</span>
+                  <span className={styles.stepSubtitle}>
+                    Checked = granted to role · Unchecked = not granted to role
+                  </span>
+                </div>
+
+                <div className={styles.fieldsQuickActions}>
+                  <Button
+                    type="button"
+                    secondary
+                    small
+                    disabled={busy}
+                    onClick={handleSelectAllFields}
+                  >
+                    Select All
+                  </Button>
+                  <Button
+                    type="button"
+                    secondary
+                    small
+                    disabled={busy}
+                    onClick={handleDeselectAllFields}
+                  >
+                    Deselect All
+                  </Button>
+                </div>
+              </div>
+
+              <div className={styles.fieldsGrid}>
+                {allColumnNames.map((colName) => {
+                  const colMeta = table.columns.find((c) => c.name === colName);
+                  const isChecked = columnMode === 'all' || selectedColumns.has(colName);
+                  const sqlBadge = colMeta ? colMeta.udtName || colMeta.type : 'secret';
+
+                  return (
+                    <div
+                      key={colName}
+                      className={[styles.fieldItem, isChecked && styles.fieldItemChecked]
+                        .filter(Boolean)
+                        .join(' ')}
+                    >
+                      <div className={styles.fieldCheckWrap}>
+                        <Checkbox
+                          checked={isChecked}
+                          disabled={busy}
+                          label={colName}
+                          onChange={(checked) => handleToggleColumn(colName, checked)}
+                        />
+                      </div>
+                      <div className={styles.fieldBadges}>
+                        {colMeta?.isPrimaryKey ? (
+                          <Chip label="PK" tone="primary" small />
+                        ) : null}
+                        <Chip label={sqlBadge} tone="neutral" small outlined />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        ) : null}
+
+        {supportsCheckFilter ? (
+          <div className={styles.sectionCard}>
+            <FilterStepEditor
+              title="Column Validation (checkFilter)"
+              subtitle={`Submitted values must satisfy these rules after ${action} before the write commits.`}
+              emptyMessage="No column validation — any submitted values allowed"
+              jsonHint='Verified against the resulting row on save. Example: { "author_id": { "_equals": "$USER_ID" } }'
+              table={table}
+              jsonText={checkFilterText}
+              onChangeJsonText={setCheckFilterText}
+              parsedError={parsedCheckFilter.error}
+              onIncompleteChange={setCheckBuilderIncomplete}
+              disabled={busy}
+              resetKey={`check:${resetKey}`}
+            />
+          </div>
+        ) : null}
 
         <Reveal open={Boolean(serverError)} duration={500}>
           {serverError ? (

@@ -1,13 +1,29 @@
 import { parseFilterInput } from '@freebase-fun/filters';
 import { DataTable, type DataColumn } from '@ds/components/displays/DataTable';
+import {
+  CollectionControls,
+  type CollectionSortField,
+  type CollectionSortRule,
+} from '@ds/components/inputs/CollectionControls';
+import type {
+  FilterFieldDefinition,
+  FilterGroupValue,
+  FilterNodeValue,
+  FilterOperator,
+  FilterScalarValue,
+} from '@ds/components/inputs/FilterBuilder';
+import { Pagination } from '@ds/components/inputs/Pagination';
 import { AlertBanner } from '@ds/components/primitives/AlertBanner';
 import { Button } from '@ds/components/primitives/Button';
 import { Chip } from '@ds/components/primitives/Chip';
 import { ConfirmDialog } from '@ds/components/primitives/ConfirmDialog';
-import { DropdownItem, DropdownMenu } from '@ds/components/primitives/DropdownMenu';
+import { DropdownItem } from '@ds/components/primitives/DropdownMenu';
 import { Icon } from '@ds/components/primitives/Icon';
+import { IconButton } from '@ds/components/primitives/IconButton';
+import { Popover } from '@ds/components/primitives/Popover';
 import { Reveal } from '@ds/components/primitives/Reveal';
 import { Spinner } from '@ds/components/primitives/Spinner';
+import { Tooltip } from '@ds/components/primitives/Tooltip';
 import { ModuleWorkspace } from '@ds/components/widgets/ModuleWorkspace';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useState } from 'react';
@@ -29,7 +45,6 @@ import type {
 import { DataCellValue, formatScalarValue } from '../displays/DataCellValue';
 import { DataCellMenu } from '../inputs/DataCellMenu';
 import { DataColumnModal } from '../inputs/DataColumnModal';
-import { DataFilterBar } from '../inputs/DataFilterBar';
 import { isColumnWritableInForm, isHiddenColumn } from './DataRowFormDrawer';
 import { InlineCellEditor } from '../inputs/InlineCellEditor';
 import styles from './DataExplorerWidget.module.css';
@@ -87,6 +102,268 @@ function compactTypeLabel(col: ManagedColumnMetadata): string {
   return udt || col.type;
 }
 
+const TEXT_UDTS = new Set(['text', 'varchar', 'bpchar', 'citext', 'name']);
+const DATE_UDTS = new Set(['date', 'timestamp', 'timestamptz']);
+
+function isTextSearchableColumn(col: ManagedColumnMetadata): boolean {
+  if (col.isEnum) return false;
+  return TEXT_UDTS.has(col.udtName.toLowerCase());
+}
+
+function isDateColumn(col: ManagedColumnMetadata): boolean {
+  return DATE_UDTS.has(col.udtName.toLowerCase());
+}
+
+function columnToFilterField(col: ManagedColumnMetadata): FilterFieldDefinition {
+  if (col.isEnum && col.enumValues && col.enumValues.length > 0) {
+    return {
+      id: col.name,
+      label: col.name,
+      type: 'enum',
+      operators: ['_eq', '_neq', '_in', '_nin', '_null', '_nnull'],
+      choices: col.enumValues.map((v) => ({ label: v, value: v })),
+    };
+  }
+  if (col.jsonType === 'boolean') {
+    return {
+      id: col.name,
+      label: col.name,
+      type: 'boolean',
+      operators: ['_eq', '_neq', '_null', '_nnull'],
+    };
+  }
+  if (col.jsonType === 'number' || col.jsonType === 'integer') {
+    return {
+      id: col.name,
+      label: col.name,
+      type: 'number',
+      operators: ['_eq', '_neq', '_gt', '_gte', '_lt', '_lte', '_null', '_nnull'],
+    };
+  }
+  if (isDateColumn(col)) {
+    return {
+      id: col.name,
+      label: col.name,
+      type: 'date',
+      operators: ['_eq', '_neq', '_gt', '_gte', '_lt', '_lte', '_null', '_nnull'],
+    };
+  }
+  if (isTextSearchableColumn(col)) {
+    return {
+      id: col.name,
+      label: col.name,
+      type: 'text',
+      operators: [
+        '_icontains',
+        '_contains',
+        '_starts_with',
+        '_ends_with',
+        '_eq',
+        '_neq',
+        '_null',
+        '_nnull',
+      ],
+    };
+  }
+  return {
+    id: col.name,
+    label: col.name,
+    type: 'text',
+    operators: ['_eq', '_neq', '_null', '_nnull'],
+  };
+}
+
+function columnToSortField(col: ManagedColumnMetadata): CollectionSortField {
+  if (col.jsonType === 'number' || col.jsonType === 'integer') {
+    return { id: col.name, label: col.name, kind: 'numeric' };
+  }
+  if (isDateColumn(col)) {
+    return { id: col.name, label: col.name, kind: 'date' };
+  }
+  return { id: col.name, label: col.name, kind: 'alpha' };
+}
+
+const DS_OP_TO_FREEBASE: Partial<Record<FilterOperator, string>> = {
+  _eq: '_equals',
+  _neq: '_notEquals',
+  _in: '_in',
+  _nin: '_notIn',
+  _lt: '_lessThan',
+  _lte: '_lessThanOrEquals',
+  _gt: '_greaterThan',
+  _gte: '_greaterThanOrEquals',
+  _contains: '_contains',
+  _icontains: '_containsInsensitive',
+  _starts_with: '_startsWith',
+  _ends_with: '_endsWith',
+};
+
+const FREEBASE_OP_TO_DS: Partial<Record<string, FilterOperator>> = {
+  _equals: '_eq',
+  _notEquals: '_neq',
+  _in: '_in',
+  _nin: '_nin',
+  _notIn: '_nin',
+  _lessThan: '_lt',
+  _lessThanOrEquals: '_lte',
+  _greaterThan: '_gt',
+  _greaterThanOrEquals: '_gte',
+  _contains: '_contains',
+  _containsInsensitive: '_icontains',
+  _startsWith: '_starts_with',
+  _endsWith: '_ends_with',
+  _isNull: '_null',
+  _isNotNull: '_nnull',
+};
+
+function coerceFilterScalar(
+  col: ManagedColumnMetadata | undefined,
+  raw: unknown,
+): unknown {
+  if (col?.jsonType === 'boolean') {
+    if (typeof raw === 'boolean') return raw;
+    return String(raw).toLowerCase() === 'true';
+  }
+  if (col?.jsonType === 'number' || col?.jsonType === 'integer') {
+    if (typeof raw === 'number') return raw;
+    const n = Number(raw);
+    return Number.isNaN(n) ? raw : n;
+  }
+  return raw;
+}
+
+function filterNodeToFreebase(
+  node: FilterNodeValue,
+  columnMap: Map<string, ManagedColumnMetadata>,
+): Record<string, unknown> | null {
+  if (node.kind === 'group') {
+    const clauses = node.children
+      .map((child) => filterNodeToFreebase(child, columnMap))
+      .filter((c): c is Record<string, unknown> => c !== null);
+    if (clauses.length === 0) return null;
+    if (clauses.length === 1) return clauses[0];
+    return { [node.logic === 'or' ? '_or' : '_and']: clauses };
+  }
+
+  if (node.operator === '_null') {
+    return { [node.fieldId]: { _isNull: true } };
+  }
+  if (node.operator === '_nnull') {
+    return { [node.fieldId]: { _isNotNull: true } };
+  }
+
+  const fbOp = DS_OP_TO_FREEBASE[node.operator];
+  if (!fbOp || node.value === undefined) {
+    return null;
+  }
+
+  const col = columnMap.get(node.fieldId);
+  if (Array.isArray(node.value)) {
+    return {
+      [node.fieldId]: {
+        [fbOp]: node.value.map((item) => coerceFilterScalar(col, item)),
+      },
+    };
+  }
+  if (typeof node.value === 'object') {
+    return null;
+  }
+  return {
+    [node.fieldId]: {
+      [fbOp]: coerceFilterScalar(col, node.value),
+    },
+  };
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function toFilterScalar(value: unknown): FilterScalarValue {
+  if (
+    typeof value === 'string' ||
+    typeof value === 'number' ||
+    typeof value === 'boolean'
+  ) {
+    return value;
+  }
+  return JSON.stringify(value);
+}
+
+function freebaseJsonToFilterGroup(
+  obj: Record<string, unknown> | null,
+): FilterGroupValue | null {
+  if (!obj) return null;
+  let seq = 0;
+
+  const convertClause = (clause: Record<string, unknown>): FilterNodeValue[] => {
+    const nodes: FilterNodeValue[] = [];
+    for (const [key, val] of Object.entries(clause)) {
+      if ((key === '_and' || key === '_or') && Array.isArray(val)) {
+        const groupChildren: FilterNodeValue[] = [];
+        for (const item of val) {
+          if (isPlainRecord(item)) {
+            groupChildren.push(...convertClause(item));
+          }
+        }
+        if (groupChildren.length > 0) {
+          seq += 1;
+          nodes.push({
+            kind: 'group',
+            id: `url-group-${seq}`,
+            logic: key === '_or' ? 'or' : 'and',
+            children: groupChildren,
+          });
+        }
+        continue;
+      }
+      if (!isPlainRecord(val)) continue;
+      for (const [fbOp, operand] of Object.entries(val)) {
+        const dsOp = FREEBASE_OP_TO_DS[fbOp];
+        if (!dsOp) continue;
+        seq += 1;
+        if (dsOp === '_null' || dsOp === '_nnull') {
+          nodes.push({
+            kind: 'condition',
+            id: `url-cond-${seq}`,
+            fieldId: key,
+            operator: dsOp,
+          });
+        } else if (Array.isArray(operand)) {
+          nodes.push({
+            kind: 'condition',
+            id: `url-cond-${seq}`,
+            fieldId: key,
+            operator: dsOp,
+            value: operand.map(toFilterScalar),
+          });
+        } else {
+          nodes.push({
+            kind: 'condition',
+            id: `url-cond-${seq}`,
+            fieldId: key,
+            operator: dsOp,
+            value: toFilterScalar(operand),
+          });
+        }
+      }
+    }
+    return nodes;
+  };
+
+  const topNodes = convertClause(obj);
+  if (topNodes.length === 0) return null;
+  if (topNodes.length === 1 && topNodes[0].kind === 'group') {
+    return topNodes[0];
+  }
+  return {
+    kind: 'group',
+    id: 'root',
+    logic: 'and',
+    children: topNodes,
+  };
+}
+
 export function DataExplorerWidget({
   table,
   allTables,
@@ -100,6 +377,7 @@ export function DataExplorerWidget({
 }: DataExplorerWidgetProps) {
   const queryClient = useQueryClient();
 
+  const [searchQuery, setSearchQuery] = useState('');
   const [sort, setSort] = useState<string | undefined>(undefined);
   const [offset, setOffset] = useState(0);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -112,8 +390,10 @@ export function DataExplorerWidget({
   const [pendingFieldDelete, setPendingFieldDelete] = useState<string | null>(null);
 
   const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
+  const [tableMenuOpen, setTableMenuOpen] = useState(false);
 
   useEffect(() => {
+    setSearchQuery('');
     setSort(undefined);
     setOffset(0);
     setSelectedIds(new Set());
@@ -121,6 +401,7 @@ export function DataExplorerWidget({
     setColumnModalState(null);
     setPendingFieldDelete(null);
     setBulkDeleteOpen(false);
+    setTableMenuOpen(false);
   }, [table.name]);
 
   useEffect(() => {
@@ -131,6 +412,26 @@ export function DataExplorerWidget({
   const visibleColumns = useMemo(
     () => table.columns.filter((col) => !isHiddenColumn(table.name, col.name)),
     [table.columns, table.name],
+  );
+
+  const columnMap = useMemo(
+    () => new Map(visibleColumns.map((col) => [col.name, col])),
+    [visibleColumns],
+  );
+
+  const filterFields = useMemo(
+    () => visibleColumns.map(columnToFilterField),
+    [visibleColumns],
+  );
+
+  const sortFields = useMemo(
+    () => visibleColumns.map(columnToSortField),
+    [visibleColumns],
+  );
+
+  const textSearchColumns = useMemo(
+    () => visibleColumns.filter(isTextSearchableColumn),
+    [visibleColumns],
   );
 
   const { parsedFilterObject, filterParseError } = useMemo(() => {
@@ -158,9 +459,46 @@ export function DataExplorerWidget({
     }
   }, [filter]);
 
+  const filterGroupValue = useMemo(
+    () => freebaseJsonToFilterGroup(parsedFilterObject),
+    [parsedFilterObject],
+  );
+
+  const sortRule = useMemo<CollectionSortRule | null>(() => {
+    if (!sort) return null;
+    if (sort.startsWith('-')) {
+      return { fieldId: sort.slice(1), direction: 'desc' };
+    }
+    return { fieldId: sort, direction: 'asc' };
+  }, [sort]);
+
+  const trimmedSearch = searchQuery.trim();
+  const effectiveServerFilter = useMemo<Record<string, unknown> | null>(() => {
+    const searchClause: Record<string, unknown> | null =
+      trimmedSearch.length > 0 && textSearchColumns.length > 0
+        ? textSearchColumns.length === 1
+          ? { [textSearchColumns[0].name]: { _containsInsensitive: trimmedSearch } }
+          : {
+              _or: textSearchColumns.map((col) => ({
+                [col.name]: { _containsInsensitive: trimmedSearch },
+              })),
+            }
+        : null;
+
+    if (parsedFilterObject && searchClause) {
+      return { _and: [parsedFilterObject, searchClause] };
+    }
+    return parsedFilterObject ?? searchClause;
+  }, [parsedFilterObject, textSearchColumns, trimmedSearch]);
+
+  const effectiveFilterKey = useMemo(
+    () => (effectiveServerFilter ? JSON.stringify(effectiveServerFilter) : null),
+    [effectiveServerFilter],
+  );
+
   const rowsQuery = useQuery<ListResponse<Record<string, unknown>>>({
     queryKey: queryKeys.tableRows(table.routePath, {
-      filter: filter ?? null,
+      filter: effectiveFilterKey,
       sort: sort ?? null,
       limit: PAGE_LIMIT,
       offset,
@@ -175,7 +513,7 @@ export function DataExplorerWidget({
         };
       }
       return listRecords(table.routePath, {
-        filter: parsedFilterObject,
+        filter: effectiveServerFilter,
         sort,
         limit: PAGE_LIMIT,
         offset,
@@ -184,7 +522,18 @@ export function DataExplorerWidget({
     },
   });
 
-  const rows = rowsQuery.data?.data ?? [];
+  const rows = useMemo(() => {
+    const rawRows = rowsQuery.data?.data ?? [];
+    if (trimmedSearch.length > 0 && textSearchColumns.length === 0) {
+      const needle = trimmedSearch.toLowerCase();
+      return rawRows.filter((row) =>
+        visibleColumns.some((col) =>
+          formatScalarValue(row[col.name]).toLowerCase().includes(needle),
+        ),
+      );
+    }
+    return rawRows;
+  }, [rowsQuery.data?.data, textSearchColumns.length, trimmedSearch, visibleColumns]);
   const rowsErrorMessage = rowsQuery.error
     ? rowsQuery.error instanceof Error
       ? rowsQuery.error.message
@@ -411,12 +760,10 @@ export function DataExplorerWidget({
     onChangeFilter(JSON.stringify(clause));
   };
 
-  const tableColumns: DataColumn[] = visibleColumns.map((col) => {
+  const tableColumns: DataColumn[] = visibleColumns.map<DataColumn>((col) => {
     const fk = table.foreignKeys.find(
       (f) => f.columns.length === 1 && f.columns[0] === col.name,
     );
-    const isSortedAsc = sort === col.name;
-    const isSortedDesc = sort === `-${col.name}`;
     const canEditThisCol = canManageColumns && !col.isPrimaryKey && !col.isSystem;
     const isLocked = lockedColumnSet.has(col.name);
     const canToggleLock = Boolean(
@@ -426,51 +773,16 @@ export function DataExplorerWidget({
     return {
       key: col.name,
       label: col.name,
-      headerClassName: styles.th,
-      cellClassName: styles.td,
-      headerRender: () => (
-        <div className={styles.thInner}>
-          <button
-            type="button"
-            className={styles.thSortBtn}
-            onClick={() => handleHeaderSortClick(col.name)}
-            title={`Sort by ${col.name}`}
-          >
-            <span className={styles.colName}>{col.name}</span>
-            {isLocked ? (
-              <span
-                className={styles.colLockIcon}
-                title="Locked in Studio"
-                aria-label="Locked in Studio"
-              >
-                <Icon name="lock" size={11} />
-              </span>
-            ) : null}
-            {col.isPrimaryKey ? (
-              <span className={styles.colRoleBadge}>PK</span>
-            ) : fk ? (
-              <span className={styles.colRoleBadge}>FK</span>
-            ) : null}
-            <span className={styles.colTypeTag}>{compactTypeLabel(col)}</span>
-            {isSortedAsc ? (
-              <span className={styles.sortIndicator}>↑</span>
-            ) : isSortedDesc ? (
-              <span className={styles.sortIndicator}>↓</span>
-            ) : null}
-          </button>
-
-          {canEditThisCol || canToggleLock ? (
-            <div className={styles.colMenuWrap}>
-              <DropdownMenu
-                trigger={
-                  <span
-                    className={styles.colMenuTrigger}
-                    title={`Manage column ${col.name}`}
-                  >
-                    <Icon name="more-horizontal" size={13} />
-                  </span>
-                }
-              >
+      minWidth: '170px',
+      maxWidth: '280px',
+      sortable: true,
+      badge: col.isPrimaryKey ? 'PK' : fk ? 'FK' : undefined,
+      meta: compactTypeLabel(col),
+      locked: isLocked,
+      headerMenu:
+        canEditThisCol || canToggleLock
+          ? () => (
+              <>
                 {canToggleLock ? (
                   <DropdownItem onClick={() => void handleToggleColumnLock(col.name)}>
                     <Icon name={isLocked ? 'unlock' : 'lock'} size={14} />
@@ -501,11 +813,9 @@ export function DataExplorerWidget({
                     </DropdownItem>
                   </>
                 ) : null}
-              </DropdownMenu>
-            </div>
-          ) : null}
-        </div>
-      ),
+              </>
+            )
+          : undefined,
       render: (row) => {
         const cellVal = row[col.name];
         const rowPkId = singlePkCol ? formatScalarValue(row[singlePkCol]) : '';
@@ -522,84 +832,97 @@ export function DataExplorerWidget({
           editingCell.colName === col.name;
 
         return (
-          <div className={styles.cellContent}>
-            <div
-              className={
-                cellWritable && !isEditingThisCell
-                  ? `${styles.cellValueArea} ${styles.cellValueEditable}`
-                  : styles.cellValueArea
+          <div
+            className={
+              cellWritable && !isEditingThisCell ? styles.cellValueEditable : undefined
+            }
+            title={
+              isLocked
+                ? 'Column is locked in Studio'
+                : cellWritable && !isEditingThisCell
+                  ? 'Click to edit'
+                  : undefined
+            }
+            onClick={() => {
+              if (cellWritable && !isEditingThisCell) {
+                setEditingCell({ rowKey, colName: col.name });
               }
-              title={
-                isLocked
-                  ? 'Column is locked in Studio'
-                  : cellWritable && !isEditingThisCell
-                    ? 'Click to edit'
-                    : undefined
-              }
-              onClick={() => {
-                if (cellWritable && !isEditingThisCell) {
-                  setEditingCell({ rowKey, colName: col.name });
-                }
-              }}
-            >
-              {isEditingThisCell ? (
-                <InlineCellEditor
-                  column={col}
-                  value={cellVal}
-                  onSave={(nextVal) => saveCellValue(rowPkId, col.name, nextVal)}
-                  onCancel={() => setEditingCell(null)}
-                  onError={(message) => setActionError(message)}
-                />
-              ) : (
-                <DataCellValue value={cellVal} column={col} foreignKey={fk} />
-              )}
-            </div>
-
-            {!isEditingThisCell ? (
-              <div className={styles.cellMenuSlot}>
-                <DataCellMenu
-                  column={col}
-                  value={cellVal}
-                  row={row}
-                  foreignKey={fk}
-                  canEditCell={cellWritable}
-                  canEditRow={
-                    canUpdateRow && (Boolean(rowPkId) || table.name === 'system_settings')
-                  }
-                  canDeleteRow={canDeleteRow && Boolean(rowPkId)}
-                  onSaveCellValue={(nextVal) => saveCellValue(rowPkId, col.name, nextVal)}
-                  onFilterByCell={handleFilterByCell}
-                  onNavigateForeignKey={
-                    fk
-                      ? (refTable, refCol, fkVal) => {
-                          onNavigateTable(
-                            refTable,
-                            JSON.stringify({
-                              [refCol]: { _equals: fkVal },
-                            }),
-                          );
-                        }
-                      : undefined
-                  }
-                  onEditRow={() => onOpenEditRow(row)}
-                  onDeleteRow={async () => {
-                    await deleteRecord(table.routePath, rowPkId);
-                    setSelectedIds((prev) => {
-                      if (!prev.has(rowPkId)) {
-                        return prev;
-                      }
-                      const next = new Set(prev);
-                      next.delete(rowPkId);
-                      return next;
-                    });
-                    await queryClient.invalidateQueries({
-                      queryKey: ['table-rows', table.routePath],
-                    });
-                  }}
-                />
-              </div>
-            ) : null}
+            }}
+          >
+            {isEditingThisCell ? (
+              <InlineCellEditor
+                column={col}
+                value={cellVal}
+                onSave={(nextVal) => saveCellValue(rowPkId, col.name, nextVal)}
+                onCancel={() => setEditingCell(null)}
+                onError={(message) => setActionError(message)}
+              />
+            ) : (
+              <DataCellValue value={cellVal} column={col} foreignKey={fk} />
+            )}
           </div>
+        );
+      },
+      cellMenu: (row) => {
+        const cellVal = row[col.name];
+        const rowPkId = singlePkCol ? formatScalarValue(row[singlePkCol]) : '';
+        const rowKey = getRowKey(row);
+        const cellWritable =
+          canUpdateRow &&
+          !isLocked &&
+          isColumnWritableInForm(table, col, 'edit') &&
+          (Boolean(rowPkId) || table.name === 'system_settings');
+        const isEditingThisCell =
+          cellWritable &&
+          editingCell !== null &&
+          editingCell.rowKey === rowKey &&
+          editingCell.colName === col.name;
+
+        if (isEditingThisCell) {
+          return null;
+        }
+
+        return (
+          <DataCellMenu
+            column={col}
+            value={cellVal}
+            row={row}
+            foreignKey={fk}
+            canEditCell={cellWritable}
+            canEditRow={
+              canUpdateRow && (Boolean(rowPkId) || table.name === 'system_settings')
+            }
+            canDeleteRow={canDeleteRow && Boolean(rowPkId)}
+            onStartInlineEdit={() => setEditingCell({ rowKey, colName: col.name })}
+            onFilterByCell={handleFilterByCell}
+            onNavigateForeignKey={
+              fk
+                ? (refTable, refCol, fkVal) => {
+                    onNavigateTable(
+                      refTable,
+                      JSON.stringify({
+                        [refCol]: { _equals: fkVal },
+                      }),
+                    );
+                  }
+                : undefined
+            }
+            onEditRow={() => onOpenEditRow(row)}
+            onDeleteRow={async () => {
+              await deleteRecord(table.routePath, rowPkId);
+              setSelectedIds((prev) => {
+                if (!prev.has(rowPkId)) {
+                  return prev;
+                }
+                const next = new Set(prev);
+                next.delete(rowPkId);
+                return next;
+              });
+              await queryClient.invalidateQueries({
+                queryKey: ['table-rows', table.routePath],
+              });
+            }}
+          />
         );
       },
     };
@@ -615,64 +938,132 @@ export function DataExplorerWidget({
       </>
     ) : undefined;
 
+  const selectedRow =
+    selectedIds.size === 1
+      ? rows.find((row) => selectedIds.has(getRowKey(row)))
+      : undefined;
+
+  const canOpenSelectedRow = selectedRow !== undefined;
+  const canDeleteSelected = canDeleteRow && selectedIds.size > 0;
+
   const headerActions = (
     <>
-      {selectedIds.size > 0 && canDeleteRow ? (
-        <Button kind="danger" small onClick={() => setBulkDeleteOpen(true)}>
-          <span className={styles.btnContent}>
-            <Icon name="trash-2" size={14} />
-            <span>Delete selected ({selectedIds.size})</span>
-          </span>
-        </Button>
-      ) : null}
+      <Tooltip
+        side="bottom"
+        content={canOpenSelectedRow ? 'Edit selected row' : 'Select 1 row to edit'}
+      >
+        <IconButton
+          icon="panel-right"
+          size="sm"
+          variant="ghost"
+          label="Edit selected row"
+          disabled={!canOpenSelectedRow}
+          onClick={() => {
+            if (selectedRow) {
+              onOpenEditRow(selectedRow);
+            }
+          }}
+        />
+      </Tooltip>
 
-      {canManageColumns ? (
-        <Button
-          kind="info"
-          outlined
-          small
-          onClick={() => setColumnModalState({ mode: 'create' })}
-        >
-          <span className={styles.btnContent}>
-            <Icon name="plus" size={14} />
-            <span>Column</span>
-          </span>
-        </Button>
-      ) : null}
-
-      {canCreateRow ? (
-        <Button kind="primary" small onClick={onOpenCreateRow}>
-          <span className={styles.btnContent}>
-            <Icon name="plus" size={14} />
-            <span>Row</span>
-          </span>
-        </Button>
-      ) : null}
-
-      <DropdownMenu
-        trigger={
-          <span className={styles.moreMenuBtn} title="Table actions">
-            <Icon name="more-vertical" size={15} />
-          </span>
+      <Tooltip
+        side="bottom"
+        content={
+          !canDeleteRow
+            ? 'Rows cannot be deleted in this table'
+            : selectedIds.size === 0
+              ? 'Select rows to delete'
+              : `Delete ${selectedIds.size} selected ${selectedIds.size === 1 ? 'row' : 'rows'}`
         }
       >
-        <DropdownItem onClick={() => void handleRefresh()}>
-          <Icon name="rotate-cw" size={14} />
-          <span>Refresh rows</span>
-        </DropdownItem>
-        {isUserTable && onRequestRenameTable ? (
-          <DropdownItem onClick={() => onRequestRenameTable(table.name)}>
-            <Icon name="edit-2" size={14} />
-            <span>Rename table</span>
+        <IconButton
+          icon="trash-2"
+          size="sm"
+          variant={canDeleteSelected ? 'danger' : 'ghost'}
+          label="Delete selected rows"
+          disabled={!canDeleteSelected}
+          onClick={() => setBulkDeleteOpen(true)}
+        />
+      </Tooltip>
+
+      <Tooltip
+        side="bottom"
+        content={
+          canManageColumns
+            ? 'Add column'
+            : table.isView
+              ? 'Views are read-only'
+              : 'Columns cannot be added to this system table'
+        }
+      >
+        <IconButton
+          icon="columns-3"
+          size="sm"
+          variant="ghost"
+          label="Add column"
+          disabled={!canManageColumns}
+          onClick={() => setColumnModalState({ mode: 'create' })}
+        />
+      </Tooltip>
+
+      <Tooltip
+        side="bottom"
+        content={
+          canCreateRow
+            ? 'Add row'
+            : table.isView
+              ? 'Views are read-only'
+              : 'Rows cannot be inserted directly into this system table'
+        }
+      >
+        <IconButton
+          icon="plus"
+          size="sm"
+          variant="default"
+          label="Add row"
+          disabled={!canCreateRow}
+          onClick={onOpenCreateRow}
+        />
+      </Tooltip>
+
+      <Popover
+        open={tableMenuOpen}
+        onOpenChange={setTableMenuOpen}
+        align="end"
+        minWidth={160}
+        role="menu"
+        panelClassName={styles.menuPanel}
+        trigger={
+          <Tooltip side="bottom" content="Table actions">
+            <IconButton
+              icon="more-vertical"
+              size="sm"
+              variant="ghost"
+              label="Table actions"
+              onClick={() => setTableMenuOpen((open) => !open)}
+            />
+          </Tooltip>
+        }
+      >
+        <div className={styles.menuItems} onClick={() => setTableMenuOpen(false)}>
+          <DropdownItem onClick={() => void handleRefresh()}>
+            <Icon name="rotate-cw" size={14} />
+            <span>Refresh rows</span>
           </DropdownItem>
-        ) : null}
-        {isUserTable && onRequestDeleteTable ? (
-          <DropdownItem danger onClick={() => onRequestDeleteTable(table.name)}>
-            <Icon name="trash-2" size={14} />
-            <span>Delete table</span>
-          </DropdownItem>
-        ) : null}
-      </DropdownMenu>
+          {isUserTable && onRequestRenameTable ? (
+            <DropdownItem onClick={() => onRequestRenameTable(table.name)}>
+              <Icon name="edit-2" size={14} />
+              <span>Rename table</span>
+            </DropdownItem>
+          ) : null}
+          {isUserTable && onRequestDeleteTable ? (
+            <DropdownItem danger onClick={() => onRequestDeleteTable(table.name)}>
+              <Icon name="trash-2" size={14} />
+              <span>Delete table</span>
+            </DropdownItem>
+          ) : null}
+        </div>
+      </Popover>
     </>
   );
 
@@ -714,6 +1105,12 @@ export function DataExplorerWidget({
     </>
   ) : undefined;
 
+  const totalPages = Math.max(1, Math.ceil(totalCount / PAGE_LIMIT));
+  const currentPage = Math.min(totalPages, Math.floor(offset / PAGE_LIMIT) + 1);
+  const rangeStart = totalCount === 0 ? 0 : offset + 1;
+  const rangeEnd = Math.min(totalCount, offset + PAGE_LIMIT);
+  const hasActiveFilterOrSearch = Boolean(filter || trimmedSearch.length > 0);
+
   return (
     <>
       <ModuleWorkspace
@@ -723,21 +1120,63 @@ export function DataExplorerWidget({
         actions={headerActions}
         toolbar={
           table.name !== 'system_settings' ? (
-            <DataFilterBar
-              embedded
-              columns={visibleColumns}
-              filterJson={filter}
-              onChangeFilter={onChangeFilter}
-              sort={sort}
-              onChangeSort={(nextSort) => {
-                setOffset(0);
-                setSort(nextSort);
-              }}
-              limit={PAGE_LIMIT}
-              offset={offset}
-              totalCount={totalCount}
-              onChangeOffset={setOffset}
-            />
+            <div className={styles.toolbarControls}>
+              <CollectionControls
+                compact
+                search={{
+                  value: searchQuery,
+                  onChange: (next) => {
+                    setOffset(0);
+                    setSearchQuery(next);
+                  },
+                  placeholder: `Search ${table.name}…`,
+                  label: `Search ${table.name}`,
+                }}
+                filter={{
+                  value: filterGroupValue,
+                  fields: filterFields,
+                  onChange: (nextGroup) => {
+                    setOffset(0);
+                    const fbFilter = nextGroup
+                      ? filterNodeToFreebase(nextGroup, columnMap)
+                      : null;
+                    onChangeFilter(fbFilter ? JSON.stringify(fbFilter) : undefined);
+                  },
+                }}
+                sort={{
+                  value: sortRule,
+                  fields: sortFields,
+                  onChange: (nextSort) => {
+                    setOffset(0);
+                    setSort(
+                      nextSort
+                        ? nextSort.direction === 'desc'
+                          ? `-${nextSort.fieldId}`
+                          : nextSort.fieldId
+                        : undefined,
+                    );
+                  },
+                }}
+              />
+            </div>
+          ) : undefined
+        }
+        toolbarEnd={
+          table.name !== 'system_settings' ? (
+            <div className={styles.paginationGroup}>
+              <span className={styles.paginationSummary}>
+                {totalCount === 0
+                  ? '0 rows'
+                  : `${rangeStart}–${rangeEnd} of ${totalCount}`}
+              </span>
+              {totalPages > 1 ? (
+                <Pagination
+                  currentPage={currentPage}
+                  totalPages={totalPages}
+                  onChange={(nextPage) => setOffset((nextPage - 1) * PAGE_LIMIT)}
+                />
+              ) : null}
+            </div>
           ) : undefined
         }
         notices={workspaceNotices}
@@ -753,34 +1192,39 @@ export function DataExplorerWidget({
           </div>
         ) : (
           <DataTable
-            bleed
-            stickyHeader
-            selectable={canDeleteRow}
+            selectable
             selectedKeys={selectedIds}
             onSelectChange={setSelectedIds}
+            onRowDoubleClick={onOpenEditRow}
+            sortColumn={sortRule?.fieldId}
+            sortDirection={sortRule?.direction}
+            onSort={handleHeaderSortClick}
             columns={tableColumns}
             rows={rows}
             rowKey={getRowKey}
             emptyState={
               <div className={styles.emptyState}>
                 <p className={styles.emptyTitle}>
-                  {filter ? 'No matching rows' : 'No rows yet'}
+                  {hasActiveFilterOrSearch ? 'No matching rows' : 'No rows yet'}
                 </p>
                 <p className={styles.emptyDesc}>
-                  {filter
-                    ? 'No rows matched the active filter criteria.'
+                  {hasActiveFilterOrSearch
+                    ? 'No rows matched your search or filter criteria.'
                     : canCreateRow
                       ? 'Click "+ Row" to insert the first row.'
                       : 'This table currently has zero rows.'}
                 </p>
-                {filter ? (
+                {hasActiveFilterOrSearch ? (
                   <Button
                     kind="info"
                     outlined
                     small
-                    onClick={() => onChangeFilter(undefined)}
+                    onClick={() => {
+                      setSearchQuery('');
+                      onChangeFilter(undefined);
+                    }}
                   >
-                    Clear filter
+                    Clear search &amp; filter
                   </Button>
                 ) : null}
               </div>

@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/).
 
+## Versioning & Releases
+
+- **Lockstep versions** — All workspace packages (`freebase`, `@freebase-fun/server`, `@freebase-fun/admin-ui`, `@freebase-fun/filters`, `freebase-mcp`) share one version.
+- **Pre-1.0 (`0.x.y`)** — `patch` (`0.1.x`) for fixes and polish, `minor` (`0.x.0`) for new features or breaking beta changes, `1.0.0` for the stable launch.
+- **Day-to-day** — Log notable user-facing changes under `## [Unreleased]` as we go.
+- **Cutting a release** — Bump the version across all `package.json` files, move `[Unreleased]` into a dated `## [X.Y.Z]` section, and push a `vX.Y.Z` git tag (Docker CI publishes `:beta` on `main` and prerelease tags, and `:X.Y.Z` / `:latest` on stable tags).
+
 ## [Unreleased]
 
 ### Added
@@ -31,3 +38,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Rebranded the project, repo (`github.com/freebase-fun/freebase`), packages (`@freebase-fun/server`, `@freebase-fun/filters`, `freebase-mcp`), Docker image (`ghcr.io/freebase-fun/freebase`), API token prefix (`freebase_...`), webhook headers (`X-Freebase-*`), trigger payload (`auth.freebase_url`), env vars (`FREEBASE_PUBLIC_URL`, `FREEBASE_URL`, `FREEBASE_TOKEN`), and docs to **Freebase**.
 - Standardized API, MCP, WebSocket, and schema naming across the platform: `select` (reads) & `columns` (policies, schema builder routes/payloads, WebSockets, MCP tools), `UNKNOWN_COLUMN`, `MAX_COLUMNS_PER_REQUEST`, plain-English system columns (`system_files.original_filename`, `system_jobs.attempts`, `system_triggers.token_ttl_seconds`), `snake_case` + plural system routes (`/system/api_tokens`, `/system/emails/send`, `/system/password_reset/request|confirm`, `/system/magic_link/request`), `?include=` (`filter`/`sort`/`limit`) replacing `?deep=`, automatic `meta.next_cursor` with opt-in `?count=true` replacing `?meta=`, `$USER_ID` replacing `$CURRENT_USER`, and nested write `link`/`unlink`/`_unlink` replacing `connect`/`disconnect`/`_disconnect`.
+- Unified Freebase Studio navigation and browsing UX: merged Data and Schema into one Tables module with a sidebar view toggle and collapsible `App tables` / `System tables` groups; moved view-mode toggles (`titleAccessory`), `+` create actions, and universal search + filter + sort (`CollectionControls`) into module sidebars across Tables, Files, Users, Permissions, and Webhooks; added a Browse Triggers view (`TriggersBrowserWidget`) and Create File modal (`CreateFileModal` supporting file upload, metadata-only creation, or both); standardized edge-to-edge `DataTable` list views, snug detail cards, stacked permission rule sections, inline cell editing (removing the redundant edit-cell modal), unified Human/AI user form layouts, and `RecordFormWidget` lock-badge alignment.
+- Replaced the custom `DataFilterBar` in Studio's Data Explorer with `CollectionControls` and `Pagination`, consolidated the Realtime settings view into a single header switch and toolbar, and aligned the Account sidebar card to the bottom of the sidebar next to the nav avatar.
+- Unified all Studio tables (`DataExplorer`, `Files`, `Users`, `Triggers`, `Settings`, `Webhooks`) on a composable `DataTable` with opt-in `gridLines`, `density`, `headerCase`, `rowActions`, column `badge`/`meta`/`locked`/`headerMenu`, and `cellMenu` props, removing duplicated table CSS across modules.
