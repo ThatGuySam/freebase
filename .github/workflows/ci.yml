@@ -53,6 +53,7 @@ jobs:
         if: github.event_name == 'push'
       - run: pnpm build
       - run: pnpm docs:check
+      - run: node --test tooling/multiline-layout.test.js
       - run: pnpm lint
       - run: pnpm test
         env:
