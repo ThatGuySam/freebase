@@ -4,6 +4,7 @@ import path from 'node:path';
 import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { startTestPostgres, type TestPostgresInstance } from '@freebase-fun/test-harness';
+import seed from '../../../../scripts/mvp-seed.json' with { type: 'json' };
 import { runMvpSeedCommand } from '../../../../scripts/mvp-seed.js';
 import { createFreebaseServer, type FreebaseServerInstance } from '../index.js';
 
@@ -73,10 +74,7 @@ describe('Admin UI MVP seed & API contract integration', () => {
       },
     });
 
-    const loginRes = await request(server.app).post('/system/login').send({
-      email: 'admin@freebase.local',
-      password: 'admin-dev-password',
-    });
+    const loginRes = await request(server.app).post('/system/login').send(seed.admin);
     expect(loginRes.status).toBe(200);
     const loginBody = loginRes.body as {
       data: { access_token: string; user: { is_admin: boolean } };
