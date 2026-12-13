@@ -1,3 +1,6 @@
+import { Button } from '@ds/components/primitives/Button';
+import { Icon } from '@ds/components/primitives/Icon';
+import { ModuleWorkspace } from '@ds/components/widgets/ModuleWorkspace';
 import { useQuery } from '@tanstack/react-query';
 import {
   createRootRoute,
@@ -233,6 +236,12 @@ const dataRoute = createRoute({
               },
             });
           }}
+          onOpenSchema={(targetTable) => {
+            void navigate({
+              to: '/schema',
+              search: targetTable ? { table: targetTable } : {},
+            });
+          }}
         />
       </RequireAuth>
     );
@@ -262,7 +271,7 @@ const schemaRoute = createRoute({
           onOpenTableData={(targetTable) => {
             void navigate({
               to: '/data',
-              search: { table: targetTable },
+              search: targetTable ? { table: targetTable } : {},
             });
           }}
         />
@@ -427,18 +436,30 @@ const docsRoute = createRoute({
   path: '/docs',
   component: function DocsRouteComponent() {
     const shellProps = useAdminShellProps('docs');
+    const openApiDocs = () => {
+      window.open(buildApiUrl('/system/docs'), '_blank', 'noopener,noreferrer');
+    };
     return (
       <RequireAuth>
         <AdminAppShell {...shellProps}>
-          <ComingSoonWidget
+          <ModuleWorkspace
+            icon={<Icon name="book-open" size={18} />}
             title="Documentation"
-            description="Hosted Markdown guides are coming soon. The live caller-scoped OpenAPI explorer is already available on the API server."
-            icon="book-open"
-            actionLabel="Open Live OpenAPI Explorer →"
-            onAction={() => {
-              window.open(buildApiUrl('/system/docs'), '_blank', 'noopener,noreferrer');
-            }}
-          />
+            layout="padded"
+            actions={
+              <Button kind="primary" small onClick={openApiDocs}>
+                Open Live OpenAPI Explorer
+              </Button>
+            }
+          >
+            <ComingSoonWidget
+              title="Documentation"
+              description="Hosted Markdown guides are coming soon. The live caller-scoped OpenAPI explorer is already available on the API server."
+              icon="book-open"
+              actionLabel="Open Live OpenAPI Explorer →"
+              onAction={openApiDocs}
+            />
+          </ModuleWorkspace>
         </AdminAppShell>
       </RequireAuth>
     );

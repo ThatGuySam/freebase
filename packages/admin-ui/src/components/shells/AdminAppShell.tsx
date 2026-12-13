@@ -75,7 +75,9 @@ export function AdminAppShell({
   const setBrainZoneWidth = useUiStore((s) => s.setBrainZoneWidth);
 
   const navigateModule = (moduleId: AdminModuleId) => {
-    if (moduleId === activeModule) {
+    const isSameModule =
+      moduleId === activeModule || (moduleId === 'data' && activeModule === 'schema');
+    if (isSameModule) {
       if (accountOpen) {
         setAccountOpen(false);
         setSidebarOpen(true);
@@ -93,14 +95,8 @@ export function AdminAppShell({
     {
       label: 'Data',
       icon: <Icon name="table" size={18} />,
-      active: activeModule === 'data',
+      active: activeModule === 'data' || activeModule === 'schema',
       onClick: () => navigateModule('data'),
-    },
-    {
-      label: 'Schema',
-      icon: <Icon name="network" size={18} />,
-      active: activeModule === 'schema',
-      onClick: () => navigateModule('schema'),
     },
     {
       label: 'Files',
@@ -194,7 +190,7 @@ export function AdminAppShell({
     ) : undefined);
 
   const resolvedTopBarBanner = (
-    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+    <div className={styles.topBarBanner}>
       <AlertBanner variant="warning">
         Experimental Pre-Beta — Freebase Studio is under active development.
       </AlertBanner>
@@ -226,6 +222,7 @@ export function AdminAppShell({
           />
         }
         sideBar={resolvedSideBar}
+        sideBarAlign={accountOpen ? 'end' : 'start'}
         sideBarResizable
         sideBarWidth={sidebarWidth}
         onSideBarWidthChange={setSidebarWidth}

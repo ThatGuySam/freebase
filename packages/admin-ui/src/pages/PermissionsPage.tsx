@@ -1,9 +1,21 @@
+import type {
+  CollectionSortField,
+  CollectionSortRule,
+} from '@ds/components/inputs/CollectionControls';
+import {
+  matchesCollectionFilter,
+  sortCollection,
+} from '@ds/components/inputs/collectionQuery';
+import type {
+  FilterFieldDefinition,
+  FilterGroupValue,
+} from '@ds/components/inputs/FilterBuilder';
 import { Icon } from '@ds/components/primitives/Icon';
 import { IconButton } from '@ds/components/primitives/IconButton';
 import { ModuleSidebar, type SidebarRow } from '@ds/components/widgets/ModuleSidebar';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { createRole, listPolicies, listRolePolicies, listRoles } from '../api/access';
+import { useQuery } from '@tanstack/react-query';
+import { useEffect, useMemo, useState } from 'react';
+import { listPolicies, listRolePolicies, listRoles } from '../api/access';
 import { queryKeys } from '../api/query-keys';
 import { fetchSchema } from '../api/schema';
 import type { ManagedTableMetadata, SystemRoleRecord } from '../api/types';
@@ -29,6 +41,25 @@ export interface PermissionsPageProps {
 
 const VIRTUAL_ADMIN_ROLE_NAME = 'admin';
 
+const ROLE_FILTER_FIELDS: readonly FilterFieldDefinition[] = [
+  {
+    id: 'name',
+    label: 'Role name',
+    type: 'text',
+    operators: ['_icontains', '_starts_with', '_eq', '_neq'],
+  },
+  {
+    id: 'description',
+    label: 'Description',
+    type: 'text',
+    operators: ['_icontains', '_nempty', '_empty'],
+  },
+];
+
+const ROLE_SORT_FIELDS: readonly CollectionSortField[] = [
+  { id: 'name', label: 'Name', kind: 'alpha' },
+];
+
 export function PermissionsPage({
   role,
   table,
@@ -36,11 +67,11 @@ export function PermissionsPage({
   onSelectTable,
 }: PermissionsPageProps) {
   const shellProps = useAdminShellProps('permissions');
-  const queryClient = useQueryClient();
 
   const [roleSearch, setRoleSearch] = useState('');
+  const [roleFilters, setRoleFilters] = useState<FilterGroupValue | null>(null);
+  const [roleSort, setRoleSort] = useState<CollectionSortRule | null>(null);
   const [createRoleOpen, setCreateRoleOpen] = useState(false);
-  const [creatingPublic, setCreatingPublic] = useState(false);
   const [customRuleTarget, setCustomRuleTarget] = useState<{
     tableName: string;
     action: TableCrudAction;
@@ -82,11 +113,6 @@ export function PermissionsPage({
     return publicRole ? [publicRole, ...others] : others;
   }, [rolesQuery.data]);
 
-  const hasPublicRole = useMemo(
-    () => sortedRoles.some((r) => r.name === 'public'),
-    [sortedRoles],
-  );
-
   const isVirtualAdminSelected = role !== undefined && isReservedAdminRoleName(role);
 
   const selectedRole = useMemo<SystemRoleRecord | null>(() => {
@@ -127,25 +153,6 @@ export function PermissionsPage({
     }
   }, [role, isVirtualAdminSelected, sortedRoles, rolesQuery.isLoading, onSelectRole]);
 
-  const handleQuickCreatePublic = useCallback(async () => {
-    if (creatingPublic || hasPublicRole) {
-      return;
-    }
-    setCreatingPublic(true);
-    try {
-      const created = await createRole({
-        name: 'public',
-        description: 'Baseline access for anonymous and signed-in callers',
-      });
-      await queryClient.invalidateQueries({ queryKey: queryKeys.roles });
-      onSelectRole(created.name);
-    } catch {
-      setCreateRoleOpen(true);
-    } finally {
-      setCreatingPublic(false);
-    }
-  }, [creatingPublic, hasPublicRole, queryClient, onSelectRole]);
-
   const sidebarRows = useMemo<SidebarRow[]>(() => {
     const query = roleSearch.trim().toLowerCase();
     const rows: SidebarRow[] = [];
@@ -165,29 +172,24 @@ export function PermissionsPage({
       });
     }
 
-    if (
-      !rolesQuery.isLoading &&
-      !rolesQuery.isError &&
-      !hasPublicRole &&
-      (query.length === 0 || 'public'.includes(query))
-    ) {
-      rows.push({
-        id: '__quick_create_public__',
-        icon: <Icon name="plus" size={14} />,
-        label: creatingPublic ? 'Creating public…' : 'Create "public" role',
-        sortable: false,
-        onClick: () => void handleQuickCreatePublic(),
-      });
-    }
+    const visibleRoles = sortCollection(
+      sortedRoles.filter((r) => {
+        if (!matchesCollectionFilter(r, roleFilters)) {
+          return false;
+        }
+        if (
+          query.length > 0 &&
+          !r.name.toLowerCase().includes(query) &&
+          !(r.description ?? '').toLowerCase().includes(query)
+        ) {
+          return false;
+        }
+        return true;
+      }),
+      roleSort,
+    );
 
-    for (const r of sortedRoles) {
-      if (
-        query.length > 0 &&
-        !r.name.toLowerCase().includes(query) &&
-        !(r.description ?? '').toLowerCase().includes(query)
-      ) {
-        continue;
-      }
+    for (const r of visibleRoles) {
       const isPublic = r.name === 'public';
       rows.push({
         id: r.id,
@@ -202,12 +204,9 @@ export function PermissionsPage({
     return rows;
   }, [
     roleSearch,
+    roleFilters,
+    roleSort,
     isVirtualAdminSelected,
-    rolesQuery.isLoading,
-    rolesQuery.isError,
-    hasPublicRole,
-    creatingPublic,
-    handleQuickCreatePublic,
     sortedRoles,
     selectedRole?.id,
     onSelectRole,
@@ -236,6 +235,17 @@ export function PermissionsPage({
           searchPlaceholder="Search roles..."
           searchValue={roleSearch}
           onSearchChange={setRoleSearch}
+          collectionFilter={{
+            value: roleFilters,
+            fields: ROLE_FILTER_FIELDS,
+            onChange: setRoleFilters,
+          }}
+          collectionSort={{
+            value: roleSort,
+            fields: ROLE_SORT_FIELDS,
+            onChange: setRoleSort,
+            label: 'Sort roles',
+          }}
           rows={sidebarRows}
           emptyMessage={
             rolesQuery.isLoading
@@ -290,7 +300,6 @@ export function PermissionsPage({
         isSchemaLoading={schemaQuery.isLoading}
         schemaError={schemaErrorMessage}
         onRetrySchema={() => void schemaQuery.refetch()}
-        onOpenCreateRole={() => setCreateRoleOpen(true)}
         onSelectRole={(nextRole) => onSelectRole(nextRole)}
         activeCustomTarget={customRuleTarget}
         onOpenCustomRule={(targetTable, action) => {
