@@ -393,6 +393,9 @@ export function DataPage({ table, filter, onSelectTable, onOpenSchema }: DataPag
           }
           onOpenCreateRow={() => setDrawerState({ mode: 'create' })}
           onOpenEditRow={(row) => setDrawerState({ mode: 'edit', row })}
+          onCloseRowInspector={() =>
+            setDrawerState((prev) => (prev?.mode === 'edit' ? null : prev))
+          }
           onRequestRenameTable={openRenameDialog}
           onRequestDeleteTable={handleRequestDeleteTable}
         />
