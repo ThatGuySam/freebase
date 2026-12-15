@@ -203,9 +203,7 @@ export function FileMetadataForm({
     return null;
   };
 
-  const handleSaveJson = async (
-    parsed: Record<string, unknown>,
-  ): Promise<boolean> => {
+  const handleSaveJson = async (parsed: Record<string, unknown>): Promise<boolean> => {
     const nextTitle =
       typeof parsed.title === 'string' && parsed.title.trim().length > 0
         ? parsed.title.trim()
@@ -216,9 +214,7 @@ export function FileMetadataForm({
       typeof parsed.original_filename === 'string'
         ? parsed.original_filename.trim()
         : file.original_filename;
-    const nextMetadata = isPlainObject(parsed.metadata)
-      ? parsed.metadata
-      : file.metadata;
+    const nextMetadata = isPlainObject(parsed.metadata) ? parsed.metadata : file.metadata;
 
     try {
       await saveMutation.mutateAsync({
@@ -282,6 +278,7 @@ export function FileMetadataForm({
     {
       name: 'title',
       label: 'Title',
+      meta: 'text',
       type: 'text',
       value: title,
       placeholder: 'Optional display title',
@@ -290,6 +287,7 @@ export function FileMetadataForm({
     {
       name: 'original_filename',
       label: 'Download filename',
+      meta: 'text',
       type: 'text',
       value: filenameDownload,
       placeholder: 'example.png',
@@ -298,6 +296,7 @@ export function FileMetadataForm({
     {
       name: 'metadata',
       label: 'Metadata JSON',
+      meta: 'jsonb',
       type: 'json',
       value: metadataText,
       rows: 4,
@@ -306,6 +305,8 @@ export function FileMetadataForm({
     {
       name: 'id',
       label: 'ID',
+      badge: 'PK',
+      meta: 'uuid',
       type: 'text',
       value: file.id,
       readOnly: true,
@@ -315,6 +316,7 @@ export function FileMetadataForm({
     {
       name: 'storage',
       label: 'Storage',
+      meta: 'text',
       type: 'badge',
       value: file.storage === 'local' ? 'LOCAL' : 'S3',
       badgeTone: file.storage === 'local' ? 'info' : 'neutral',
@@ -324,6 +326,7 @@ export function FileMetadataForm({
     {
       name: 'size_bytes',
       label: 'Size',
+      meta: 'bigint',
       type: 'text',
       value: formatHumanBytes(file.size_bytes),
       readOnly: true,
@@ -332,6 +335,7 @@ export function FileMetadataForm({
     {
       name: 'mime_type',
       label: 'MIME',
+      meta: 'text',
       type: 'text',
       value: file.mime_type,
       readOnly: true,
@@ -341,6 +345,7 @@ export function FileMetadataForm({
     {
       name: 'created_at',
       label: 'Created',
+      meta: 'timestamptz',
       type: 'text',
       value: formatTimestamp(file.created_at),
       readOnly: true,
@@ -349,6 +354,7 @@ export function FileMetadataForm({
     {
       name: 'checksum_sha256',
       label: 'SHA-256',
+      meta: 'text',
       type: 'text',
       value: file.checksum_sha256,
       readOnly: true,

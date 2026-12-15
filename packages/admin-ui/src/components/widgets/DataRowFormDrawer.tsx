@@ -3,7 +3,7 @@ import type { RecordFieldDef } from '@ds/components/widgets/RecordFormWidget';
 import { useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 import { queryKeys } from '../../api/query-keys';
-import { createRecord, updateRecord } from '../../api/records';
+import { createRecord, deleteRecord, updateRecord } from '../../api/records';
 import { updateSettings } from '../../api/settings';
 import type { ManagedColumnMetadata, ManagedTableMetadata } from '../../api/types';
 import { formatScalarValue } from '../displays/DataCellValue';
@@ -310,6 +310,7 @@ export function DataRowFormDrawer({
   const [signingSecret, setSigningSecret] = useState('');
   const [webhookSecret, setWebhookSecret] = useState('');
   const [busy, setBusy] = useState(false);
+  const [isEditing, setIsEditing] = useState(mode === 'create');
   const [error, setError] = useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
 
@@ -320,6 +321,7 @@ export function DataRowFormDrawer({
     setSigningSecret('');
     setWebhookSecret('');
     setBusy(false);
+    setIsEditing(mode === 'create');
     setError(null);
     setFieldErrors({});
   }, [table, mode, initialRow]);
@@ -540,17 +542,13 @@ export function DataRowFormDrawer({
       (f) => f.columns.length === 1 && f.columns[0] === col.name,
     );
 
-    const hintParts: string[] = [];
-    if (col.isPrimaryKey) {
-      hintParts.push('PK');
-    } else if (fk) {
-      hintParts.push(`FK → ${fk.referencedTable}`);
+    const badge = col.isPrimaryKey ? 'PK' : fk ? `FK → ${fk.referencedTable}` : undefined;
+
+    const metaParts: string[] = [col.type];
+    if (isEditing && writable && col.nullable) {
+      metaParts.push('nullable');
     }
-    hintParts.push(col.type);
-    if (writable && col.nullable) {
-      hintParts.push('nullable');
-    }
-    const hint = hintParts.join(' · ');
+    const meta = metaParts.join(' · ');
 
     const placeholder =
       mode === 'create' && col.hasDefault
@@ -597,7 +595,8 @@ export function DataRowFormDrawer({
             { label: 'true', value: 'true' },
             { label: 'false', value: 'false' },
           ],
-          hint,
+          badge,
+          meta,
           error: colError,
           onChange: (next) => {
             const val = String(next);
@@ -617,7 +616,8 @@ export function DataRowFormDrawer({
           type: 'text',
           value: '',
           readOnly: true,
-          hint,
+          badge,
+          meta,
         };
       }
 
@@ -628,7 +628,8 @@ export function DataRowFormDrawer({
         value: draft.boolVal,
         booleanLabel: draft.boolVal ? 'true' : 'false',
         readOnly: !writable,
-        hint,
+        badge,
+        meta,
         error: colError,
         onChange: (next) =>
           updateDraft(col.name, { boolVal: Boolean(next), isNull: false }),
@@ -653,7 +654,8 @@ export function DataRowFormDrawer({
               : draft.textVal,
         options,
         readOnly: !writable,
-        hint,
+        badge,
+        meta,
         error: colError,
         onChange: (next) => {
           const val = String(next);
@@ -675,7 +677,8 @@ export function DataRowFormDrawer({
         placeholder: placeholder || (col.jsonType === 'array' ? '[]' : '{}'),
         rows: 4,
         readOnly: !writable,
-        hint,
+        badge,
+        meta,
         error: colError,
         onChange: (next) => {
           const val = String(next);
@@ -694,7 +697,8 @@ export function DataRowFormDrawer({
         type: 'number',
         value: draft.isNull ? '' : draft.textVal,
         placeholder,
-        hint,
+        badge,
+        meta,
         error: colError,
         onChange: (next) => {
           const val = String(next);
@@ -716,7 +720,8 @@ export function DataRowFormDrawer({
         rows: 4,
         readOnly: !writable,
         mono: isMono,
-        hint,
+        badge,
+        meta,
         error: colError,
         onChange: (next) => {
           const val = String(next);
@@ -737,7 +742,8 @@ export function DataRowFormDrawer({
       readOnly: !writable,
       mono: isMono,
       copyable: isCopyable,
-      hint,
+      badge,
+      meta,
       error: colError,
       onChange: (next) => {
         const val = String(next);
@@ -760,7 +766,7 @@ export function DataRowFormDrawer({
           mode === 'create'
             ? 'Optional password (min 8 chars)'
             : 'New password (leave blank to keep)',
-        hint: 'virtual · hashed',
+        meta: 'virtual · hashed',
         error: fieldErrors.__virtual_password,
         onChange: (next) => {
           clearFieldError('__virtual_password');
@@ -778,7 +784,7 @@ export function DataRowFormDrawer({
         booleanLabel: clearPassword
           ? 'Clears password hash (null)'
           : 'Keep existing password',
-        hint: 'virtual · sets password_hash to null',
+        meta: 'virtual · sets password_hash to null',
         onChange: (next) => {
           const checked = Boolean(next);
           clearFieldError('__virtual_password');
@@ -802,7 +808,7 @@ export function DataRowFormDrawer({
           mode === 'create'
             ? 'Required signing secret (min 8 chars)'
             : 'Leave blank to keep existing',
-        hint: mode === 'create' ? 'write-only · required' : 'write-only',
+        meta: mode === 'create' ? 'write-only · required' : 'write-only',
         error: fieldErrors.__virtual_signing_secret,
         onChange: (next) => {
           clearFieldError('__virtual_signing_secret');
@@ -818,7 +824,7 @@ export function DataRowFormDrawer({
           mode === 'create'
             ? 'Optional (min 8 chars, used when endpoint_auth="secret")'
             : 'Leave blank to keep existing',
-        hint: 'virtual · endpoint_auth="secret"',
+        meta: 'virtual · endpoint_auth="secret"',
         error: fieldErrors.__virtual_webhook_secret,
         onChange: (next) => {
           clearFieldError('__virtual_webhook_secret');
@@ -836,7 +842,9 @@ export function DataRowFormDrawer({
             const val = initialRow[pk];
             if (val === null || val === undefined) return null;
             const formatted =
-              typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean'
+              typeof val === 'string' ||
+              typeof val === 'number' ||
+              typeof val === 'boolean'
                 ? String(val)
                 : JSON.stringify(val);
             return `${pk}:${formatted}`;
@@ -861,9 +869,7 @@ export function DataRowFormDrawer({
     return null;
   };
 
-  const handleSaveRowJson = async (
-    parsed: Record<string, unknown>,
-  ): Promise<boolean> => {
+  const handleSaveRowJson = async (parsed: Record<string, unknown>): Promise<boolean> => {
     if (!hasWritableFields || mode !== 'edit' || !initialRow) {
       return false;
     }
@@ -905,11 +911,52 @@ export function DataRowFormDrawer({
     }
   };
 
+  const singlePkCol = table.primaryKey.length === 1 ? table.primaryKey[0] : undefined;
+  const rowPkId =
+    mode === 'edit' && singlePkCol && initialRow
+      ? formatScalarValue(initialRow[singlePkCol])
+      : '';
+  const canDeleteRow =
+    mode === 'edit' &&
+    !table.isView &&
+    table.name !== 'system_settings' &&
+    table.name !== 'system_tables' &&
+    Boolean(rowPkId);
+
+  const handleDeleteRow = async () => {
+    if (!canDeleteRow || !rowPkId) {
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      await deleteRecord(table.routePath, rowPkId);
+      const invalidations: Array<Promise<unknown>> = [
+        queryClient.invalidateQueries({ queryKey: ['table-rows', table.routePath] }),
+      ];
+      if (table.name === 'system_users') {
+        invalidations.push(queryClient.invalidateQueries({ queryKey: ['system-users'] }));
+      } else if (table.name === 'system_roles') {
+        invalidations.push(queryClient.invalidateQueries({ queryKey: queryKeys.roles }));
+      } else if (table.name === 'system_files') {
+        invalidations.push(queryClient.invalidateQueries({ queryKey: ['system-files'] }));
+      }
+      await Promise.all(invalidations);
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete row.');
+      throw err;
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <ItemDetailsWidget
       itemKey={`${table.name}:${pkSummary}`}
       initialEditing={mode === 'create'}
       canEdit={hasWritableFields}
+      onEditingChange={setIsEditing}
       notices={
         error ? (
           <AlertBanner variant="warning" onDismiss={() => setError(null)}>
@@ -927,6 +974,10 @@ export function DataRowFormDrawer({
       }}
       validateJson={mode === 'edit' && hasWritableFields ? validateRowJson : undefined}
       onSaveJson={mode === 'edit' && hasWritableFields ? handleSaveRowJson : undefined}
+      onDelete={canDeleteRow ? handleDeleteRow : undefined}
+      deleteTitle={`Delete ${table.name} row?`}
+      deleteDescription={`Permanently delete this record from "${table.name}"? This cannot be undone.`}
+      deleteConfirmLabel="Delete row"
     />
   );
 }

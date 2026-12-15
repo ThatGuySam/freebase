@@ -29,6 +29,8 @@ export interface RecordFieldDef {
   onChange?: (value: unknown) => void;
   readOnly?: boolean;
   placeholder?: string;
+  badge?: string;
+  meta?: string;
   hint?: string;
   error?: string;
   mono?: boolean;
@@ -258,10 +260,16 @@ export function RecordFormWidget({
             <div key={field.name} className={fieldCls}>
               <div className={styles.labelRow}>
                 <label htmlFor={`rf-${field.name}`} className={styles.label}>
-                  <Text preset="label-sm" color="muted">
+                  <Text preset="label-base" size="md" color="default" weight="semibold">
                     {field.label}
                   </Text>
                 </label>
+                {field.badge ? (
+                  <span className={styles.fieldBadge}>{field.badge}</span>
+                ) : null}
+                {field.meta ? (
+                  <span className={styles.fieldMeta}>{field.meta}</span>
+                ) : null}
                 {isPermanentlyLocked ? (
                   <span
                     className={styles.lockBadge}
