@@ -6,10 +6,7 @@ import {
 import { useQueryClient } from '@tanstack/react-query';
 import { useMemo, useState } from 'react';
 import { queryKeys } from '../../api/query-keys';
-import type {
-  ManagedColumnMetadata,
-  ManagedTableMetadata,
-} from '../../api/types';
+import type { ManagedColumnMetadata, ManagedTableMetadata } from '../../api/types';
 import {
   buildErdColumns,
   buildNewErdTableColumns,

@@ -31,10 +31,7 @@ import {
 } from '@xyflow/react';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { refreshSchema } from '../../api/schema';
-import type {
-  ManagedColumnMetadata,
-  ManagedTableMetadata,
-} from '../../api/types';
+import type { ManagedColumnMetadata, ManagedTableMetadata } from '../../api/types';
 import { useNotificationsStore } from '../../state/notifications-store';
 import { useUiStore, type NodePosition } from '../../state/ui-store';
 import {

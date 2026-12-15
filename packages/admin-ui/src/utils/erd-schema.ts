@@ -3,10 +3,7 @@ import {
   type ErdColumnDef,
   type ErdForeignKeyTargetOption,
 } from '@ds/components/displays/ErdFieldRow';
-import {
-  parseIndexFields,
-  type ErdIndexDef,
-} from '@ds/components/displays/ErdIndexRow';
+import { parseIndexFields, type ErdIndexDef } from '@ds/components/displays/ErdIndexRow';
 import {
   createField,
   createTable,
@@ -40,9 +37,7 @@ export function canTableModifyColumns(table: ManagedTableMetadata): boolean {
   return true;
 }
 
-export function inferManagedFieldType(
-  col: ManagedColumnMetadata,
-): ManagedFieldType {
+export function inferManagedFieldType(col: ManagedColumnMetadata): ManagedFieldType {
   if (col.isEnum) {
     return 'enum';
   }
@@ -270,9 +265,7 @@ export async function commitErdTableChanges({
       const orig = initialById.get(nextCol.id);
       if (!orig && nextCol.keyKind === 'fk') {
         if (!nextCol.fkTarget) {
-          throw new Error(
-            `Select a target table for foreign key "${nextColName}".`,
-          );
+          throw new Error(`Select a target table for foreign key "${nextColName}".`);
         }
         if (nextCol.fkOnDelete === 'set_null' && !nextCol.optional) {
           throw new Error(
@@ -311,10 +304,7 @@ export async function commitErdTableChanges({
           nextCol.defaultValue !== null &&
           nextCol.defaultValue.trim().length > 0
         ) {
-          resolvedDefault = parseDefaultValueInput(
-            resolvedType,
-            nextCol.defaultValue,
-          );
+          resolvedDefault = parseDefaultValueInput(resolvedType, nextCol.defaultValue);
         }
 
         const input: CreateFieldInput = {
@@ -326,9 +316,7 @@ export async function commitErdTableChanges({
           ...(resolvedType === 'enum' && nextCol.enumValues
             ? { enumValues: nextCol.enumValues }
             : {}),
-          ...(resolvedDefault !== undefined
-            ? { defaultValue: resolvedDefault }
-            : {}),
+          ...(resolvedDefault !== undefined ? { defaultValue: resolvedDefault } : {}),
           ...(nextCol.keyKind === 'fk' && nextCol.fkTarget
             ? {
                 references: {
@@ -366,7 +354,11 @@ export async function commitErdTableChanges({
         patch.indexed = nextIndexed;
       }
 
-      if (nextCol.clearDefault && orig.defaultValue !== null && orig.defaultValue !== undefined) {
+      if (
+        nextCol.clearDefault &&
+        orig.defaultValue !== null &&
+        orig.defaultValue !== undefined
+      ) {
         patch.defaultValue = null;
       } else if (
         nextCol.defaultValue !== orig.defaultValue &&
@@ -374,10 +366,7 @@ export async function commitErdTableChanges({
         nextCol.defaultValue !== null &&
         nextCol.defaultValue.trim().length > 0
       ) {
-        patch.defaultValue = parseDefaultValueInput(
-          resolvedType,
-          nextCol.defaultValue,
-        );
+        patch.defaultValue = parseDefaultValueInput(resolvedType, nextCol.defaultValue);
       }
 
       if (Object.keys(patch).length > 0) {
@@ -459,9 +448,7 @@ export async function commitErdCreateTable({
 
   const pkCol = columns.find((col) => col.keyKind === 'pk');
   const primaryKey: ManagedPrimaryKeyKind =
-    pkCol && erdTypeToManagedFieldType(pkCol.type) === 'bigint'
-      ? 'bigint'
-      : 'uuid';
+    pkCol && erdTypeToManagedFieldType(pkCol.type) === 'bigint' ? 'bigint' : 'uuid';
 
   const indexedNames = new Set<string>();
   if (indexes) {
@@ -483,8 +470,7 @@ export async function commitErdCreateTable({
 
   const customCols = useTimestamps
     ? nonPkCols.filter(
-        (c) =>
-          c.name.trim() !== 'created_at' && c.name.trim() !== 'updated_at',
+        (c) => c.name.trim() !== 'created_at' && c.name.trim() !== 'updated_at',
       )
     : nonPkCols;
 
@@ -495,10 +481,7 @@ export async function commitErdCreateTable({
       throw new Error('Every column must have a name.');
     }
     const resolvedType = erdTypeToManagedFieldType(col.type);
-    if (
-      resolvedType === 'enum' &&
-      (!col.enumValues || col.enumValues.length === 0)
-    ) {
+    if (resolvedType === 'enum' && (!col.enumValues || col.enumValues.length === 0)) {
       throw new Error(
         `Column "${colName}" needs at least one enum value (comma-separated).`,
       );
@@ -524,8 +507,7 @@ export async function commitErdCreateTable({
     }
 
     const nextIndexed =
-      col.keyKind === 'fk' ||
-      (indexes ? indexedNames.has(colName) : col.indexed);
+      col.keyKind === 'fk' || (indexes ? indexedNames.has(colName) : col.indexed);
 
     preparedFields.push({
       name: colName,
@@ -536,9 +518,7 @@ export async function commitErdCreateTable({
       ...(resolvedType === 'enum' && col.enumValues
         ? { enumValues: col.enumValues }
         : {}),
-      ...(resolvedDefault !== undefined
-        ? { defaultValue: resolvedDefault }
-        : {}),
+      ...(resolvedDefault !== undefined ? { defaultValue: resolvedDefault } : {}),
       ...(col.keyKind === 'fk' && col.fkTarget
         ? {
             references: {
