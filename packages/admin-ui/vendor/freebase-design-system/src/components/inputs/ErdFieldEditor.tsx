@@ -4,6 +4,7 @@ import { Select } from "../primitives/Select";
 import { Chip } from "../primitives/Chip";
 import { IconButton } from "../primitives/IconButton";
 import { Text } from "../primitives/Text";
+import { Textarea } from "../primitives/Textarea";
 import { Tooltip } from "../primitives/Tooltip";
 import { InputTags } from "./InputTags";
 import {
@@ -150,6 +151,29 @@ function normalizeEnumDefault(raw: string | null | undefined, enumValues: string
     return match[1];
   }
   return "";
+}
+
+function normalizeJsonDefault(raw: string | null | undefined): string {
+  if (!raw) return "";
+  const match = raw.trim().match(/^'([\s\S]*)'::jsonb?$/i);
+  if (match && match[1] !== undefined) {
+    return match[1].replace(/''/g, "'");
+  }
+  return raw;
+}
+
+function getJsonDefaultError(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (typeof parsed === "object" && parsed !== null) {
+      return null;
+    }
+    return "Must be a JSON object ({}) or array ([]).";
+  } catch {
+    return "Must be valid JSON.";
+  }
 }
 
 export interface ErdFieldEditorProps {
@@ -494,13 +518,15 @@ export function ErdFieldEditor({
               style={{
                 display: "grid",
                 gridTemplateColumns: "96px 1fr",
-                alignItems: "center",
+                alignItems: resolvedType === "jsonb" ? "start" : "center",
                 gap: 8,
               }}
             >
-              <Text size="xs" color="subdued">
-                Default
-              </Text>
+              <div style={{ paddingTop: resolvedType === "jsonb" ? 6 : 0 }}>
+                <Text size="xs" color="subdued">
+                  Default
+                </Text>
+              </div>
               {resolvedType === "boolean" ? (
                 <SegmentedChoice
                   ariaLabel="Boolean default value"
@@ -588,6 +614,75 @@ export function ErdFieldEditor({
                     })
                   }
                 />
+              ) : resolvedType === "jsonb" ? (
+                (() => {
+                  const jsonVal = column.clearDefault
+                    ? ""
+                    : normalizeJsonDefault(column.defaultValue);
+                  const jsonError = getJsonDefaultError(jsonVal);
+                  return (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                      <div style={{ display: "flex", alignItems: "flex-start", gap: 4 }}>
+                        <Textarea
+                          rows={3}
+                          spellCheck={false}
+                          value={jsonVal}
+                          placeholder={'{\n  "key": "value"\n}'}
+                          aria-label="Default JSON value"
+                          aria-invalid={Boolean(jsonError)}
+                          style={{
+                            flex: 1,
+                            minHeight: 72,
+                            padding: "8px 10px",
+                            borderWidth: 1,
+                            borderRadius: "var(--radius-sm)",
+                            fontFamily: "var(--font-mono)",
+                            fontSize: "var(--font-size-xs)",
+                            lineHeight: 1.5,
+                            ...(jsonError
+                              ? { borderColor: "var(--semantic-danger)" }
+                              : {}),
+                          }}
+                          onChange={(e) => {
+                            const nextVal = e.target.value;
+                            const isEmpty = nextVal.trim().length === 0;
+                            onChange({
+                              defaultValue: isEmpty ? null : nextVal,
+                              clearDefault: isEmpty && !column.isNew,
+                            });
+                          }}
+                        />
+                        {hasDefaultValue && (
+                          <Tooltip content="Clear default">
+                            <IconButton
+                              icon="close"
+                              size="sm"
+                              variant="ghost"
+                              label="Clear default value"
+                              onClick={() =>
+                                onChange({
+                                  defaultValue: null,
+                                  clearDefault: !column.isNew,
+                                })
+                              }
+                            />
+                          </Tooltip>
+                        )}
+                      </div>
+                      {jsonError && (
+                        <span
+                          role="alert"
+                          style={{
+                            fontSize: "var(--font-size-xs)",
+                            color: "var(--semantic-danger)",
+                          }}
+                        >
+                          {jsonError}
+                        </span>
+                      )}
+                    </div>
+                  );
+                })()
               ) : (
                 <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
                   <div style={{ flex: 1, minWidth: 0 }}>
@@ -595,13 +690,11 @@ export function ErdFieldEditor({
                       small
                       value={column.clearDefault ? "" : (column.defaultValue ?? "")}
                       placeholder={
-                        resolvedType === "jsonb"
-                          ? "{}"
-                          : resolvedType === "integer" ||
-                              resolvedType === "bigint" ||
-                              resolvedType === "numeric"
-                            ? "0"
-                            : "No default"
+                        resolvedType === "integer" ||
+                        resolvedType === "bigint" ||
+                        resolvedType === "numeric"
+                          ? "0"
+                          : "No default"
                       }
                       aria-label="Default value"
                       onChange={(e) => {
