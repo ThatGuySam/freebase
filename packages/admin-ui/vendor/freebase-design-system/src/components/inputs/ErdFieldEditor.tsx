@@ -2,13 +2,13 @@ import { useState } from "react";
 import { Input } from "../primitives/Input";
 import { Select } from "../primitives/Select";
 import { Chip } from "../primitives/Chip";
+import { Icon } from "../primitives/Icon";
 import { IconButton } from "../primitives/IconButton";
 import { Text } from "../primitives/Text";
 import { Textarea } from "../primitives/Textarea";
 import { Tooltip } from "../primitives/Tooltip";
 import { InputTags } from "./InputTags";
 import {
-  ErdFieldRow,
   normalizeErdType,
   type ErdColumnDef,
   type ErdForeignKeyTargetOption,
@@ -208,13 +208,16 @@ export function ErdFieldEditor({
       (column.keyKind === "fk" && Boolean(column.isNew)),
   );
 
-  // Locked columns (existing primary keys & built-in system columns) stay read-only
-  if (column.locked) {
-    return <ErdFieldRow column={{ ...column, locked: true }} />;
-  }
+  // Locked columns (existing PKs, built-in system columns) and create-mode PKs
+  // render in the exact same 5-column editor grid with inert controls so every row aligns vertically.
+  if (column.locked || column.keyKind === "pk") {
+    const isEditablePkType = column.keyKind === "pk" && !column.locked;
+    const isPk = column.keyKind === "pk";
+    const isFk = column.keyKind === "fk";
+    const hasInertDefault = Boolean(
+      column.defaultValue && column.defaultValue.trim().length > 0,
+    );
 
-  // Unlocked primary key (create-table mode): allow choosing uuid vs bigint
-  if (column.keyKind === "pk") {
     return (
       <div
         className="nodrag"
@@ -229,23 +232,103 @@ export function ErdFieldEditor({
           background: "var(--bg-page)",
         }}
       >
+        {/* 1. Key Kind */}
         <div style={{ display: "flex", alignItems: "center" }}>
-          <Chip label="PK" tone="primary" small />
+          {isPk ? (
+            <Chip label="PK" tone="primary" small />
+          ) : isFk ? (
+            <Chip label="FK" tone="warning" small />
+          ) : (
+            <Chip label="Col" tone="neutral" outlined small />
+          )}
         </div>
-        <Text preset="label-sm" weight="bold">
-          {column.name}
-        </Text>
-        <Select
+
+        {/* 2. Column Name (inert Input) */}
+        <Input
           small
-          value={resolvedType === "bigint" ? "bigint" : "uuid"}
-          options={ERD_PK_TYPE_OPTIONS}
-          ariaLabel="Primary key type"
-          onChange={(val) => onChange({ type: val })}
+          value={column.name}
+          disabled
+          aria-label="Column name"
         />
-        <Text preset="caption" color="subdued">
-          Primary key
-        </Text>
-        <div />
+
+        {/* 3. Column Type (Select for create-mode PK, inert Input otherwise) */}
+        {isEditablePkType ? (
+          <Select
+            small
+            value={resolvedType === "bigint" ? "bigint" : "uuid"}
+            options={ERD_PK_TYPE_OPTIONS}
+            ariaLabel="Primary key type"
+            onChange={(val) => onChange({ type: val })}
+          />
+        ) : (
+          <Input
+            small
+            value={resolvedType}
+            disabled
+            aria-label="Column type"
+          />
+        )}
+
+        {/* 4. Inert Nullable, Unique, Indexed & Default chips */}
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: "46px 62px 56px 64px",
+            alignItems: "center",
+            gap: 4,
+            justifyItems: "stretch",
+            pointerEvents: "none",
+          }}
+        >
+          <div style={{ opacity: column.optional ? 0.85 : 0.45, display: "flex", justifyContent: "center" }}>
+            <Chip
+              small
+              label="null?"
+              tone={column.optional ? "primary" : "neutral"}
+              outlined={!column.optional}
+            />
+          </div>
+          <div style={{ opacity: column.unique || isPk ? 0.85 : 0.45, display: "flex", justifyContent: "center" }}>
+            <Chip
+              small
+              label="unique"
+              tone={column.unique || isPk ? "primary" : "neutral"}
+              outlined={!(column.unique || isPk)}
+            />
+          </div>
+          <div style={{ opacity: column.indexed || isPk ? 0.85 : 0.45, display: "flex", justifyContent: "center" }}>
+            <Chip
+              small
+              label="index"
+              tone={column.indexed || isPk ? "primary" : "neutral"}
+              outlined={!(column.indexed || isPk)}
+            />
+          </div>
+          <div style={{ opacity: hasInertDefault ? 0.85 : 0.45, display: "flex", justifyContent: "center" }}>
+            <Chip
+              small
+              label="default"
+              tone={hasInertDefault ? "primary" : "neutral"}
+              outlined={!hasInertDefault}
+            />
+          </div>
+        </div>
+
+        {/* 5. Lock indicator aligned with delete icon slot */}
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            color: "var(--fg-muted)",
+          }}
+        >
+          <Tooltip content={isPk ? "Primary key" : "Locked system column"}>
+            <span style={{ display: "inline-flex", alignItems: "center" }}>
+              <Icon name="lock" size={14} color="currentColor" />
+            </span>
+          </Tooltip>
+        </div>
       </div>
     );
   }
