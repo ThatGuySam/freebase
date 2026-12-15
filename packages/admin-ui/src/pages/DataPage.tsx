@@ -28,10 +28,11 @@ import { ModuleSidebar, type SidebarRow } from '@ds/components/widgets/ModuleSid
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useState } from 'react';
 import { queryKeys } from '../api/query-keys';
-import { createTable, deleteTable, fetchSchema, renameTable } from '../api/schema';
+import { deleteTable, fetchSchema, renameTable } from '../api/schema';
 import { DataRowFormDrawer } from '../components/widgets/DataRowFormDrawer';
 import { AdminAppShell } from '../components/shells/AdminAppShell';
 import { DataExplorerWidget } from '../components/widgets/DataExplorerWidget';
+import { ErdTableEditorModal } from '../components/widgets/ErdTableEditorModal';
 import { useAdminShellProps } from '../hooks/useAdminShellProps';
 import { useUiStore } from '../state/ui-store';
 import styles from './DataPage.module.css';
@@ -108,33 +109,9 @@ export function DataPage({ table, filter, onSelectTable, onOpenSchema }: DataPag
   const [pendingDeleteTable, setPendingDeleteTable] = useState<string | null>(null);
 
   const [createDialogOpen, setCreateDialogOpen] = useState(false);
-  const [createDraft, setCreateDraft] = useState('');
-  const [createBusy, setCreateBusy] = useState(false);
-  const [createError, setCreateError] = useState<string | null>(null);
 
   const openCreateDialog = () => {
-    setCreateDraft('');
-    setCreateError(null);
-    setCreateBusy(false);
     setCreateDialogOpen(true);
-  };
-
-  const handleConfirmCreateDialog = async () => {
-    const trimmed = createDraft.trim();
-    if (!trimmed || createBusy) {
-      return;
-    }
-    setCreateBusy(true);
-    setCreateError(null);
-    try {
-      await handleCreateTable(trimmed);
-      setCreateDialogOpen(false);
-      setCreateDraft('');
-    } catch (err) {
-      setCreateError(err instanceof Error ? err.message : 'Failed to create table.');
-    } finally {
-      setCreateBusy(false);
-    }
   };
 
   useEffect(() => {
@@ -210,16 +187,6 @@ export function DataPage({ table, filter, onSelectTable, onOpenSchema }: DataPag
       setPageError(err instanceof Error ? err.message : 'Failed to delete table.');
       throw err;
     }
-  };
-
-  const handleCreateTable = async (newTableName: string) => {
-    const created = await createTable({
-      name: newTableName,
-      primaryKey: 'uuid',
-      timestamps: true,
-    });
-    await queryClient.invalidateQueries({ queryKey: queryKeys.schema });
-    onSelectTable(created.name);
   };
 
   const [tableFilters, setTableFilters] = useState<FilterGroupValue | null>(null);
@@ -435,64 +402,20 @@ export function DataPage({ table, filter, onSelectTable, onOpenSchema }: DataPag
         </div>
       )}
 
-      {createDialogOpen ? (
-        <Dialog
-          open
-          portal
-          preventClose={createBusy}
-          onOpenChange={(nextOpen) => {
-            if (!nextOpen && !createBusy) {
-              setCreateDialogOpen(false);
-            }
-          }}
-          title={
-            allTables.some((t) => !t.isSystem)
-              ? 'Create new table'
-              : 'Create your first table'
-          }
-          maxWidth="420px"
-          actions={
-            <>
-              <Button
-                kind="info"
-                outlined
-                small
-                disabled={createBusy}
-                onClick={() => setCreateDialogOpen(false)}
-              >
-                Cancel
-              </Button>
-              <Button
-                kind="primary"
-                small
-                disabled={createBusy || createDraft.trim().length === 0}
-                onClick={() => void handleConfirmCreateDialog()}
-              >
-                {createBusy ? 'Creating…' : 'Create table'}
-              </Button>
-            </>
-          }
-        >
-          <Input
-            value={createDraft}
-            placeholder="Table name"
-            aria-label="Table name"
-            disabled={createBusy}
-            onChange={(e) => setCreateDraft(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') {
-                e.preventDefault();
-                void handleConfirmCreateDialog();
-              }
-            }}
-          />
-          {createError ? (
-            <AlertBanner variant="warning" hideIcon>
-              {createError}
-            </AlertBanner>
-          ) : null}
-        </Dialog>
-      ) : null}
+      <ErdTableEditorModal
+        open={createDialogOpen}
+        onOpenChange={setCreateDialogOpen}
+        allTables={allTables}
+        mode="create-table"
+        title={
+          allTables.some((t) => !t.isSystem)
+            ? 'Create new table'
+            : 'Create your first table'
+        }
+        onCreated={(created) => {
+          onSelectTable(created.name);
+        }}
+      />
 
       {renameTarget !== null ? (
         <Dialog

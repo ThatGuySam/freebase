@@ -158,6 +158,10 @@ export interface ErdTableWidgetProps {
   initialExpandedColumnId?: string;
   /** Lock table name editing (e.g. on system tables). */
   disableNameEdit?: boolean;
+  /** Placeholder text for the table name input in edit mode. */
+  namePlaceholder?: string;
+  /** Focus the table name input when opening directly in edit mode. */
+  autoFocusName?: boolean;
   /** Eligible target tables for creating foreign key references on new columns. */
   fkTargetOptions?: ErdForeignKeyTargetOption[];
   /** Disable Save/Cancel while an async commit is running. */
@@ -190,6 +194,8 @@ export function ErdTableWidget({
   autoAddColumn = false,
   initialExpandedColumnId,
   disableNameEdit = false,
+  namePlaceholder = "Table name",
+  autoFocusName = false,
   fkTargetOptions = [],
   saving = false,
   error = null,
@@ -511,6 +517,8 @@ export function ErdTableWidget({
               <Input
                 small
                 value={draftName}
+                placeholder={namePlaceholder}
+                autoFocus={autoFocusName}
                 aria-label="Table name"
                 onChange={(e) => setDraftName(e.target.value)}
               />

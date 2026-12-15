@@ -9,6 +9,7 @@ import {
 } from '@ds/components/displays/ErdIndexRow';
 import {
   createField,
+  createTable,
   deleteField,
   renameTable,
   updateField,
@@ -18,6 +19,7 @@ import type {
   FieldDefaultValueInput,
   ManagedColumnMetadata,
   ManagedFieldType,
+  ManagedPrimaryKeyKind,
   ManagedTableMetadata,
   UpdateFieldRequest,
 } from '../api/types';
@@ -364,7 +366,7 @@ export async function commitErdTableChanges({
         patch.indexed = nextIndexed;
       }
 
-      if (nextCol.clearDefault) {
+      if (nextCol.clearDefault && orig.defaultValue !== null && orig.defaultValue !== undefined) {
         patch.defaultValue = null;
       } else if (
         nextCol.defaultValue !== orig.defaultValue &&
@@ -385,4 +387,173 @@ export async function commitErdTableChanges({
   }
 
   return currentTableName;
+}
+
+export function buildNewErdTableColumns(): ErdColumnDef[] {
+  return [
+    {
+      id: 'col-pk-id',
+      name: 'id',
+      type: 'uuid',
+      keyKind: 'pk',
+      optional: false,
+      unique: true,
+      indexed: true,
+      locked: false,
+    },
+    {
+      id: 'col-ts-created_at',
+      name: 'created_at',
+      type: 'timestamptz',
+      keyKind: 'none',
+      optional: false,
+      unique: false,
+      indexed: false,
+      isNew: true,
+    },
+    {
+      id: 'col-ts-updated_at',
+      name: 'updated_at',
+      type: 'timestamptz',
+      keyKind: 'none',
+      optional: false,
+      unique: false,
+      indexed: false,
+      isNew: true,
+    },
+  ];
+}
+
+export interface CommitErdCreateTableParams {
+  name: string;
+  columns: ErdColumnDef[];
+  indexes?: ErdIndexDef[];
+}
+
+function isUntouchedTimestampCol(
+  col: ErdColumnDef,
+  expectedName: 'created_at' | 'updated_at',
+  indexedNames: Set<string>,
+): boolean {
+  return (
+    col.name.trim() === expectedName &&
+    col.keyKind === 'none' &&
+    erdTypeToManagedFieldType(col.type) === 'timestamptz' &&
+    !col.optional &&
+    !col.unique &&
+    !col.indexed &&
+    !indexedNames.has(expectedName) &&
+    (!col.defaultValue || col.defaultValue.trim().length === 0)
+  );
+}
+
+export async function commitErdCreateTable({
+  name,
+  columns,
+  indexes,
+}: CommitErdCreateTableParams): Promise<ManagedTableMetadata> {
+  const trimmedName = name.trim();
+  if (!trimmedName) {
+    throw new Error('Table name is required.');
+  }
+
+  const pkCol = columns.find((col) => col.keyKind === 'pk');
+  const primaryKey: ManagedPrimaryKeyKind =
+    pkCol && erdTypeToManagedFieldType(pkCol.type) === 'bigint'
+      ? 'bigint'
+      : 'uuid';
+
+  const indexedNames = new Set<string>();
+  if (indexes) {
+    for (const idx of indexes) {
+      for (const fieldName of parseIndexFields(idx.fields)) {
+        indexedNames.add(fieldName);
+      }
+    }
+  }
+
+  const nonPkCols = columns.filter((col) => col.keyKind !== 'pk');
+  const hasDefaultCreatedAt = nonPkCols.some((c) =>
+    isUntouchedTimestampCol(c, 'created_at', indexedNames),
+  );
+  const hasDefaultUpdatedAt = nonPkCols.some((c) =>
+    isUntouchedTimestampCol(c, 'updated_at', indexedNames),
+  );
+  const useTimestamps = hasDefaultCreatedAt && hasDefaultUpdatedAt;
+
+  const customCols = useTimestamps
+    ? nonPkCols.filter(
+        (c) =>
+          c.name.trim() !== 'created_at' && c.name.trim() !== 'updated_at',
+      )
+    : nonPkCols;
+
+  const preparedFields: CreateFieldInput[] = [];
+  for (const col of customCols) {
+    const colName = col.name.trim();
+    if (!colName) {
+      throw new Error('Every column must have a name.');
+    }
+    const resolvedType = erdTypeToManagedFieldType(col.type);
+    if (
+      resolvedType === 'enum' &&
+      (!col.enumValues || col.enumValues.length === 0)
+    ) {
+      throw new Error(
+        `Column "${colName}" needs at least one enum value (comma-separated).`,
+      );
+    }
+    if (col.keyKind === 'fk') {
+      if (!col.fkTarget) {
+        throw new Error(`Select a target table for foreign key "${colName}".`);
+      }
+      if (col.fkOnDelete === 'set_null' && !col.optional) {
+        throw new Error(
+          `Column "${colName}" must be nullable when onDelete is "set_null".`,
+        );
+      }
+    }
+
+    let resolvedDefault: FieldDefaultValueInput | undefined;
+    if (
+      col.defaultValue !== undefined &&
+      col.defaultValue !== null &&
+      col.defaultValue.trim().length > 0
+    ) {
+      resolvedDefault = parseDefaultValueInput(resolvedType, col.defaultValue);
+    }
+
+    const nextIndexed =
+      col.keyKind === 'fk' ||
+      (indexes ? indexedNames.has(colName) : col.indexed);
+
+    preparedFields.push({
+      name: colName,
+      type: resolvedType,
+      nullable: col.optional,
+      unique: Boolean(col.unique),
+      indexed: nextIndexed,
+      ...(resolvedType === 'enum' && col.enumValues
+        ? { enumValues: col.enumValues }
+        : {}),
+      ...(resolvedDefault !== undefined
+        ? { defaultValue: resolvedDefault }
+        : {}),
+      ...(col.keyKind === 'fk' && col.fkTarget
+        ? {
+            references: {
+              table: col.fkTarget,
+              onDelete: col.fkOnDelete ?? 'restrict',
+            },
+          }
+        : {}),
+    });
+  }
+
+  return createTable({
+    name: trimmedName,
+    primaryKey,
+    timestamps: useTimestamps,
+    ...(preparedFields.length > 0 ? { columns: preparedFields } : {}),
+  });
 }

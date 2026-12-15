@@ -2,9 +2,9 @@ import { useState } from "react";
 import { Input } from "../primitives/Input";
 import { Select } from "../primitives/Select";
 import { Chip } from "../primitives/Chip";
-import { Checkbox } from "../primitives/Checkbox";
 import { IconButton } from "../primitives/IconButton";
 import { Text } from "../primitives/Text";
+import { Tooltip } from "../primitives/Tooltip";
 import {
   ErdFieldRow,
   normalizeErdType,
@@ -36,17 +36,120 @@ const ERD_EDITABLE_KEY_OPTIONS = [
   { label: "FK", value: "fk" },
 ];
 
+const ERD_PK_TYPE_OPTIONS = [
+  { label: "uuid", value: "uuid" },
+  { label: "bigint", value: "bigint" },
+];
+
 const ON_DELETE_OPTIONS = [
   { label: "restrict", value: "restrict" },
   { label: "cascade", value: "cascade" },
   { label: "set_null", value: "set_null" },
 ];
 
-const BOOLEAN_DEFAULT_OPTIONS = [
-  { label: "None", value: "" },
-  { label: "true", value: "true" },
-  { label: "false", value: "false" },
-];
+interface SegmentedOption<T extends string> {
+  label: string;
+  value: T;
+}
+
+function SegmentedChoice<T extends string>({
+  value,
+  options,
+  ariaLabel,
+  onChange,
+}: {
+  value: T;
+  options: readonly SegmentedOption<T>[];
+  ariaLabel: string;
+  onChange: (value: T) => void;
+}) {
+  return (
+    <div
+      role="radiogroup"
+      aria-label={ariaLabel}
+      style={{
+        display: "inline-flex",
+        alignItems: "center",
+        gap: 2,
+        padding: 2,
+        border: "1px solid var(--border-default)",
+        borderRadius: "var(--radius-md)",
+        background: "var(--bg-normal)",
+        width: "fit-content",
+      }}
+    >
+      {options.map((opt) => {
+        const isActive = opt.value === value;
+        return (
+          <button
+            key={opt.value}
+            type="button"
+            role="radio"
+            aria-checked={isActive}
+            onClick={() => onChange(opt.value)}
+            style={{
+              height: 26,
+              padding: "0 12px",
+              border: 0,
+              borderRadius: "calc(var(--radius-md) - 2px)",
+              background: isActive ? "var(--bg-page)" : "transparent",
+              color: isActive ? "var(--fg-default)" : "var(--fg-muted)",
+              fontFamily: "var(--font-sans)",
+              fontSize: "var(--font-size-xs)",
+              fontWeight: isActive ? "var(--font-weight-semibold)" : "var(--font-weight-medium)",
+              boxShadow: isActive ? "0 1px 2px var(--bg-subtle)" : "none",
+              cursor: "pointer",
+              transition: "background 120ms ease, color 120ms ease",
+              whiteSpace: "nowrap",
+            }}
+          >
+            {opt.label}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function isNowDefault(raw: string | null | undefined): boolean {
+  if (!raw) return false;
+  const normalized = raw.trim().toLowerCase();
+  return (
+    normalized === "$now" ||
+    normalized === "now()" ||
+    normalized === "current_timestamp" ||
+    normalized === "current_date"
+  );
+}
+
+function isAutoUuidDefault(raw: string | null | undefined): boolean {
+  if (!raw) return false;
+  const normalized = raw.trim().toLowerCase();
+  return (
+    normalized === "$uuid" ||
+    normalized === "gen_random_uuid()" ||
+    normalized === "uuid_generate_v4()"
+  );
+}
+
+function normalizeBooleanDefault(raw: string | null | undefined): "false" | "" | "true" {
+  if (!raw) return "";
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "true") return "true";
+  if (normalized === "false") return "false";
+  return "";
+}
+
+function normalizeEnumDefault(raw: string | null | undefined, enumValues: string[]): string {
+  if (!raw) return "";
+  const trimmed = raw.trim();
+  if (enumValues.includes(trimmed)) return trimmed;
+  const match = trimmed.match(/^'([^']*)'(?:::[a-zA-Z0-9_."]+)?$/);
+  if (match && match[1] && enumValues.includes(match[1])) {
+    return match[1];
+  }
+  return "";
+}
 
 export interface ErdFieldEditorProps {
   column: ErdColumnDef;
@@ -80,21 +183,60 @@ export function ErdFieldEditor({
       (column.keyKind === "fk" && Boolean(column.isNew)),
   );
 
-  // Locked columns (primary keys & built-in system columns) stay read-only
-  if (column.locked || column.keyKind === "pk") {
+  // Locked columns (existing primary keys & built-in system columns) stay read-only
+  if (column.locked) {
     return <ErdFieldRow column={{ ...column, locked: true }} />;
+  }
+
+  // Unlocked primary key (create-table mode): allow choosing uuid vs bigint
+  if (column.keyKind === "pk") {
+    return (
+      <div
+        className="nodrag"
+        style={{
+          display: "grid",
+          gridTemplateColumns:
+            "60px minmax(100px, 1.3fr) minmax(96px, 1fr) 228px 32px",
+          alignItems: "center",
+          columnGap: 8,
+          padding: "10px 16px",
+          boxSizing: "border-box",
+          background: "var(--bg-page)",
+        }}
+      >
+        <div style={{ display: "flex", alignItems: "center" }}>
+          <Chip label="PK" tone="primary" small />
+        </div>
+        <Text preset="label-sm" weight="bold">
+          {column.name}
+        </Text>
+        <Select
+          small
+          value={resolvedType === "bigint" ? "bigint" : "uuid"}
+          options={ERD_PK_TYPE_OPTIONS}
+          ariaLabel="Primary key type"
+          onChange={(val) => onChange({ type: val })}
+        />
+        <Text preset="caption" color="subdued">
+          Primary key
+        </Text>
+        <div />
+      </div>
+    );
   }
 
   const canConfigureFk = Boolean(column.isNew) && fkTargetOptions.length > 0;
   const keyOptions = canConfigureFk ? ERD_EDITABLE_KEY_OPTIONS : [{ label: column.keyKind === "fk" ? "FK" : "Col", value: column.keyKind }];
-  const hasAdvancedConfig =
-    resolvedType === "enum" ||
-    (column.keyKind === "fk" && Boolean(column.isNew)) ||
-    Boolean(column.defaultValue && column.defaultValue.length > 0) ||
-    Boolean(column.clearDefault);
+  const supportsDefault = !(column.keyKind === "fk" && resolvedType === "uuid");
+  const hasDefaultValue =
+    supportsDefault &&
+    !column.clearDefault &&
+    Boolean(column.defaultValue && column.defaultValue.trim().length > 0);
 
   const showDetails =
-    expanded || resolvedType === "enum" || (column.keyKind === "fk" && Boolean(column.isNew));
+    (expanded && supportsDefault) ||
+    resolvedType === "enum" ||
+    (column.keyKind === "fk" && Boolean(column.isNew));
 
   const targetSelectOptions = fkTargetOptions.map((opt) => ({
     label: opt.table,
@@ -158,10 +300,10 @@ export function ErdFieldEditor({
         style={{
           display: "grid",
           gridTemplateColumns:
-            "64px minmax(110px, 1.3fr) minmax(104px, 1fr) 172px 60px",
+            "60px minmax(100px, 1.3fr) minmax(96px, 1fr) 228px 32px",
           alignItems: "center",
-          columnGap: 10,
-          padding: "10px 20px",
+          columnGap: 8,
+          padding: "10px 16px",
           boxSizing: "border-box",
         }}
       >
@@ -206,13 +348,13 @@ export function ErdFieldEditor({
           }}
         />
 
-        {/* 4. Uniform Nullable, Unique & Indexed Toggles (L5 Chip) */}
+        {/* 4. Uniform Nullable, Unique, Indexed & Default Toggles (L5 Chip) */}
         <div
           style={{
             display: "grid",
-            gridTemplateColumns: "46px 54px 62px",
+            gridTemplateColumns: "46px 50px 56px 64px",
             alignItems: "center",
-            gap: 5,
+            gap: 4,
             justifyItems: "stretch",
           }}
         >
@@ -246,25 +388,34 @@ export function ErdFieldEditor({
               onClick={() => onChange({ indexed: !column.indexed })}
             />
           </div>
+          <div style={{ display: "flex", justifyContent: "center" }}>
+            {supportsDefault ? (
+              <Tooltip content="Set default value">
+                <Chip
+                  small
+                  label="default"
+                  tone={expanded || hasDefaultValue ? "primary" : "neutral"}
+                  outlined={!(expanded || hasDefaultValue)}
+                  active={expanded || hasDefaultValue}
+                  onClick={() => setExpanded((prev) => !prev)}
+                />
+              </Tooltip>
+            ) : null}
+          </div>
         </div>
 
-        {/* 5. Details & Delete (L5 IconButton) */}
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 2 }}>
-          <IconButton
-            icon="sliders"
-            size="sm"
-            variant={showDetails || hasAdvancedConfig ? "default" : "ghost"}
-            label={`Configure ${column.name || "column"} options`}
-            onClick={() => setExpanded((prev) => !prev)}
-          />
+        {/* 5. Delete (L5 IconButton) */}
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end" }}>
           {onDelete && (
-            <IconButton
-              icon="trash-2"
-              size="sm"
-              variant="ghost"
-              label={`Delete ${column.name || "column"}`}
-              onClick={onDelete}
-            />
+            <Tooltip content="Delete column">
+              <IconButton
+                icon="trash-2"
+                size="sm"
+                variant="ghost"
+                label={`Delete ${column.name || "column"}`}
+                onClick={onDelete}
+              />
+            </Tooltip>
           )}
         </div>
       </div>
@@ -329,57 +480,152 @@ export function ErdFieldEditor({
             </div>
           )}
 
-          {/* Default value */}
-          <div style={{ display: "grid", gridTemplateColumns: "96px 1fr auto", alignItems: "center", gap: 8 }}>
-            <Text size="xs" color="subdued">
-              Default
-            </Text>
-            {resolvedType === "boolean" ? (
-              <Select
-                small
-                value={column.clearDefault ? "" : (column.defaultValue ?? "")}
-                options={BOOLEAN_DEFAULT_OPTIONS}
-                onChange={(v) =>
-                  onChange({
-                    defaultValue: v || null,
-                    clearDefault: !v && !column.isNew,
-                  })
-                }
-              />
-            ) : (
-              <Input
-                small
-                value={column.clearDefault ? "" : (column.defaultValue ?? "")}
-                disabled={Boolean(column.clearDefault)}
-                placeholder={
-                  resolvedType === "jsonb"
-                    ? '{"key": "value"}'
-                    : resolvedType === "integer" || resolvedType === "bigint" || resolvedType === "numeric"
-                      ? "0"
-                      : "Leave empty for no default"
-                }
-                aria-label="Default value"
-                onChange={(e) =>
-                  onChange({
-                    defaultValue: e.target.value,
-                    clearDefault: false,
-                  })
-                }
-              />
-            )}
-            {!column.isNew && (
-              <Checkbox
-                label="Clear"
-                checked={Boolean(column.clearDefault)}
-                onChange={(checked) =>
-                  onChange({
-                    clearDefault: checked,
-                    ...(checked ? { defaultValue: null } : {}),
-                  })
-                }
-              />
-            )}
-          </div>
+          {/* Default value (type-aware) */}
+          {!(column.keyKind === "fk" && resolvedType === "uuid") && (
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "96px 1fr",
+                alignItems: "center",
+                gap: 8,
+              }}
+            >
+              <Text size="xs" color="subdued">
+                Default
+              </Text>
+              {resolvedType === "boolean" ? (
+                <SegmentedChoice
+                  ariaLabel="Boolean default value"
+                  value={
+                    column.clearDefault
+                      ? ""
+                      : normalizeBooleanDefault(column.defaultValue)
+                  }
+                  options={[
+                    { label: "False", value: "false" },
+                    { label: "None", value: "" },
+                    { label: "True", value: "true" },
+                  ]}
+                  onChange={(v) =>
+                    onChange({
+                      defaultValue: v || null,
+                      clearDefault: !v && !column.isNew,
+                    })
+                  }
+                />
+              ) : resolvedType === "uuid" ? (
+                <SegmentedChoice
+                  ariaLabel="UUID default value"
+                  value={
+                    !column.clearDefault && isAutoUuidDefault(column.defaultValue)
+                      ? "$UUID"
+                      : ""
+                  }
+                  options={[
+                    { label: "None", value: "" },
+                    { label: "Auto-generate", value: "$UUID" },
+                  ]}
+                  onChange={(v) =>
+                    onChange({
+                      defaultValue: v || null,
+                      clearDefault: !v && !column.isNew,
+                    })
+                  }
+                />
+              ) : resolvedType === "timestamptz" || resolvedType === "date" ? (
+                <SegmentedChoice
+                  ariaLabel="Timestamp default value"
+                  value={
+                    !column.clearDefault && isNowDefault(column.defaultValue)
+                      ? "$NOW"
+                      : ""
+                  }
+                  options={[
+                    { label: "None", value: "" },
+                    {
+                      label: resolvedType === "date" ? "Current date" : "Current time",
+                      value: "$NOW",
+                    },
+                  ]}
+                  onChange={(v) =>
+                    onChange({
+                      defaultValue: v || null,
+                      clearDefault: !v && !column.isNew,
+                    })
+                  }
+                />
+              ) : resolvedType === "enum" ? (
+                <Select
+                  small
+                  value={
+                    column.clearDefault
+                      ? ""
+                      : normalizeEnumDefault(
+                          column.defaultValue,
+                          column.enumValues ?? [],
+                        )
+                  }
+                  options={[
+                    { label: "No default", value: "" },
+                    ...(column.enumValues ?? []).map((val) => ({
+                      label: val,
+                      value: val,
+                    })),
+                  ]}
+                  ariaLabel="Enum default value"
+                  onChange={(v) =>
+                    onChange({
+                      defaultValue: v || null,
+                      clearDefault: !v && !column.isNew,
+                    })
+                  }
+                />
+              ) : (
+                <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <Input
+                      small
+                      value={column.clearDefault ? "" : (column.defaultValue ?? "")}
+                      placeholder={
+                        resolvedType === "jsonb"
+                          ? "{}"
+                          : resolvedType === "integer" ||
+                              resolvedType === "bigint" ||
+                              resolvedType === "numeric"
+                            ? "0"
+                            : "No default"
+                      }
+                      aria-label="Default value"
+                      onChange={(e) => {
+                        const nextVal = e.target.value;
+                        const isEmpty = nextVal.trim().length === 0;
+                        onChange({
+                          defaultValue: isEmpty ? null : nextVal,
+                          clearDefault: isEmpty && !column.isNew,
+                        });
+                      }}
+                    />
+                  </div>
+                  {hasDefaultValue && (
+                    <Tooltip content="Clear default">
+                      <IconButton
+                        icon="close"
+                        size="sm"
+                        variant="ghost"
+                        label="Clear default value"
+                        onClick={() =>
+                          onChange({
+                            defaultValue: null,
+                            clearDefault: !column.isNew,
+                          })
+                        }
+                      />
+                    </Tooltip>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
     </div>

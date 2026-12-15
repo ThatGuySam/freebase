@@ -12,44 +12,76 @@ import type {
 } from '../../api/types';
 import {
   buildErdColumns,
+  buildNewErdTableColumns,
   canTableModifyColumns,
+  commitErdCreateTable,
   commitErdTableChanges,
   getEligibleFkTargetOptions,
 } from '../../utils/erd-schema';
 import styles from './ErdTableEditorModal.module.css';
 
-export interface ErdTableEditorModalProps {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  table: ManagedTableMetadata;
-  allTables: ManagedTableMetadata[];
-  mode: 'create' | 'edit';
-  column?: ManagedColumnMetadata;
-}
+export type ErdTableEditorModalProps =
+  | {
+      open: boolean;
+      onOpenChange: (open: boolean) => void;
+      allTables: ManagedTableMetadata[];
+      mode: 'create-table';
+      title?: string;
+      onCreated?: (table: ManagedTableMetadata) => Promise<void> | void;
+      table?: undefined;
+      column?: undefined;
+    }
+  | {
+      open: boolean;
+      onOpenChange: (open: boolean) => void;
+      table: ManagedTableMetadata;
+      allTables: ManagedTableMetadata[];
+      mode: 'create' | 'edit';
+      column?: ManagedColumnMetadata;
+      title?: undefined;
+      onCreated?: undefined;
+    };
 
-export function ErdTableEditorModal({
-  open,
-  onOpenChange,
-  table,
-  allTables,
-  mode,
-  column,
-}: ErdTableEditorModalProps) {
+export function ErdTableEditorModal(props: ErdTableEditorModalProps) {
+  const { open, onOpenChange, allTables, mode } = props;
+  const table = mode === 'create-table' ? undefined : props.table;
+  const column = mode === 'create-table' ? undefined : props.column;
+  const isCreateTable = mode === 'create-table';
+
   const queryClient = useQueryClient();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const initialColumns = useMemo(() => buildErdColumns(table), [table]);
+  const initialColumns = useMemo(
+    () => (table ? buildErdColumns(table) : buildNewErdTableColumns()),
+    [table],
+  );
   const fkTargetOptions = useMemo(
     () => getEligibleFkTargetOptions(allTables),
     [allTables],
   );
-  const canEdit = canTableModifyColumns(table);
+  const canEdit = isCreateTable || (table ? canTableModifyColumns(table) : false);
 
   const handleCommit = async (payload: ErdTableCommitPayload) => {
     setSaving(true);
     setError(null);
     try {
+      if (isCreateTable) {
+        const created = await commitErdCreateTable({
+          name: payload.name,
+          columns: payload.columns,
+          indexes: payload.indexes,
+        });
+        await queryClient.invalidateQueries({ queryKey: queryKeys.schema });
+        await props.onCreated?.(created);
+        onOpenChange(false);
+        return;
+      }
+
+      if (!table) {
+        return;
+      }
+
       const finalTableName = await commitErdTableChanges({
         table,
         initialColumns,
@@ -66,13 +98,21 @@ export function ErdTableEditorModal({
       onOpenChange(false);
     } catch (err) {
       const msg =
-        err instanceof Error ? err.message : 'Failed to save table changes.';
+        err instanceof Error
+          ? err.message
+          : isCreateTable
+            ? 'Failed to create table.'
+            : 'Failed to save table changes.';
       setError(msg);
       throw err;
     } finally {
       setSaving(false);
     }
   };
+
+  const dialogTitle = isCreateTable
+    ? (props.title ?? 'Create new table')
+    : `Edit ${table?.name ?? ''}`;
 
   return (
     <Dialog
@@ -85,14 +125,16 @@ export function ErdTableEditorModal({
           onOpenChange(nextOpen);
         }
       }}
-      title={`Edit ${table.name}`}
+      title={dialogTitle}
       maxWidth="760px"
       portal
     >
       <div className={styles.body}>
         <ErdTableWidget
-          key={`${table.name}-${mode}-${column?.name ?? 'new'}-${open ? 'open' : 'closed'}`}
-          name={table.name}
+          key={`${table?.name ?? 'new-table'}-${mode}-${column?.name ?? 'new'}-${open ? 'open' : 'closed'}`}
+          name={table?.name ?? ''}
+          namePlaceholder="Table name (e.g. projects)"
+          autoFocusName={isCreateTable}
           initialColumns={initialColumns}
           readOnly={!canEdit}
           initialEditing={canEdit}
@@ -100,7 +142,7 @@ export function ErdTableEditorModal({
           initialExpandedColumnId={
             mode === 'edit' && column ? `col-${column.name}` : undefined
           }
-          disableNameEdit={table.isSystem || table.isView}
+          disableNameEdit={!isCreateTable && Boolean(table?.isSystem || table?.isView)}
           fkTargetOptions={fkTargetOptions}
           saving={saving}
           error={error}
