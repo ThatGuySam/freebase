@@ -44,9 +44,10 @@ import type {
 } from '../../api/types';
 import { DataCellValue, formatScalarValue } from '../displays/DataCellValue';
 import { DataCellMenu } from '../inputs/DataCellMenu';
+import { InlineCellEditor } from '../inputs/InlineCellEditor';
+import { SchemaRelationshipModal } from '../inputs/SchemaRelationshipModal';
 import { ErdTableEditorModal } from './ErdTableEditorModal';
 import { isColumnWritableInForm, isHiddenColumn } from './DataRowFormDrawer';
-import { InlineCellEditor } from '../inputs/InlineCellEditor';
 import styles from './DataExplorerWidget.module.css';
 
 export interface DataExplorerWidgetProps {
@@ -386,6 +387,7 @@ export function DataExplorerWidget({
   const [columnModalState, setColumnModalState] = useState<
     { mode: 'create' } | { mode: 'edit'; column: ManagedColumnMetadata } | null
   >(null);
+  const [relationshipModalOpen, setRelationshipModalOpen] = useState(false);
 
   const [pendingFieldDelete, setPendingFieldDelete] = useState<string | null>(null);
 
@@ -399,6 +401,7 @@ export function DataExplorerWidget({
     setSelectedIds(new Set());
     setActionError(null);
     setColumnModalState(null);
+    setRelationshipModalOpen(false);
     setPendingFieldDelete(null);
     setBulkDeleteOpen(false);
     setTableMenuOpen(false);
@@ -1009,6 +1012,26 @@ export function DataExplorerWidget({
       <Tooltip
         side="bottom"
         content={
+          canManageColumns
+            ? 'Link tables'
+            : table.isView
+              ? 'Views cannot be linked'
+              : 'This system table cannot be linked'
+        }
+      >
+        <IconButton
+          icon="link-2"
+          size="sm"
+          variant="ghost"
+          label="Link tables"
+          disabled={!canManageColumns}
+          onClick={() => setRelationshipModalOpen(true)}
+        />
+      </Tooltip>
+
+      <Tooltip
+        side="bottom"
+        content={
           canCreateRow
             ? 'Add row'
             : table.isView
@@ -1247,6 +1270,19 @@ export function DataExplorerWidget({
           column={columnModalState.mode === 'edit' ? columnModalState.column : undefined}
         />
       ) : null}
+
+      <SchemaRelationshipModal
+        open={relationshipModalOpen}
+        onOpenChange={setRelationshipModalOpen}
+        tables={allTables}
+        defaultSourceTable={table.name}
+        onCreated={async () => {
+          await Promise.all([
+            queryClient.invalidateQueries({ queryKey: queryKeys.schema }),
+            queryClient.invalidateQueries({ queryKey: ['table-rows', table.routePath] }),
+          ]);
+        }}
+      />
 
       {pendingFieldDelete !== null ? (
         <ConfirmDialog
