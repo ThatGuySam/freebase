@@ -117,7 +117,7 @@ Single-direction components that capture user input.
 - `CreateMenu` (`inputs/CreateMenu.tsx`)
 - `EditorToolbar` (`inputs/EditorToolbar.tsx`)
 - `EmojiPicker` (`inputs/EmojiPicker.tsx`)
-- `ErdFieldEditor` (`inputs/ErdFieldEditor.tsx`) — L4 Input: Schema column row editor composed strictly from L5 Primitives (`Select`, `Input`, `Chip`, `IconButton`).
+- `ErdFieldEditor` (`inputs/ErdFieldEditor.tsx`) — L4 Input: Schema column row editor composed strictly from L5 Primitives (`Select`, `Input`, `Chip`, `Checkbox`, `IconButton`). Includes a collapsible sub-row for defaults, enum values, and foreign key targets.
 - `ErdIndexEditor` (`inputs/ErdIndexEditor.tsx`) — L4 Input: Editable ERD schema index row composed from L4 `InputSelectMultipleDropdown` and L5 Primitives (`Input`, `IconButton`). Presents only the table's actual fields.
 - `ExploreCategories` (`inputs/ExploreCategories.tsx`)
 - `FancySelect` (`inputs/FancySelect.tsx`)
@@ -210,7 +210,7 @@ Single-direction components that render data.
 - `DisplayLabel` (`displays/DisplayLabel.tsx`)
 - `DrilldownBitePanel` (`displays/DrilldownBitePanel.tsx`)
 - `DrilldownOverlay` (`displays/DrilldownOverlay.tsx`)
-- `ErdFieldRow` (`displays/ErdFieldRow.tsx`) — L4 Display: Read-only ERD schema column row composed strictly from L5 Primitives (`Chip`, `Text`). Uses fixed column widths and renders both `null?` and `indexed` in every row so all columns align vertically.
+- `ErdFieldRow` (`displays/ErdFieldRow.tsx`) — L4 Display: Read-only ERD schema column row composed strictly from L5 Primitives (`Chip`, `Icon`, `Text`). Uses fixed column widths and renders uniform constraint chips so all columns align vertically.
 - `ErdIndexRow` (`displays/ErdIndexRow.tsx`) — L4 Display: Read-only ERD schema index row composed strictly from L5 Primitives (`Chip`, `Text`).
 - `ErdTable` (`displays/ErdTable.tsx`)
 - `ExampleCarousel` (`displays/ExampleCarousel.tsx`)
