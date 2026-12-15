@@ -32,20 +32,59 @@
 .labelRow {
   display: flex;
   align-items: center;
+  justify-content: space-between;
+  gap: var(--space-sm);
+  min-width: 0;
+}
+
+.labelStart {
+  display: inline-flex;
+  align-items: center;
   gap: var(--space-xs);
+  min-width: 0;
 }
 
 .label {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  min-width: 0;
+}
+
+.fieldBadge {
+  flex-shrink: 0;
+  padding: 0 5px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-accent);
+  color: var(--fg-default);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-semibold);
+  line-height: 1.45;
+  letter-spacing: 0.02em;
+}
+
+.fieldMeta {
+  flex-shrink: 0;
+  max-width: 55%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--bg-normal);
+  color: var(--fg-muted);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-medium);
+  line-height: 1.45;
 }
 
 .lockBadge {
   display: inline-flex;
   align-items: center;
-  color: var(--fg-subdued);
-  opacity: 0.75;
+  color: var(--fg-muted);
 }
 
 .mono {
