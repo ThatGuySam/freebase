@@ -44,9 +44,10 @@ import type {
 } from '../../api/types';
 import { DataCellValue, formatScalarValue } from '../displays/DataCellValue';
 import { DataCellMenu } from '../inputs/DataCellMenu';
+import { InlineCellEditor } from '../inputs/InlineCellEditor';
+import { SchemaRelationshipModal } from '../inputs/SchemaRelationshipModal';
 import { ErdTableEditorModal } from './ErdTableEditorModal';
 import { isColumnWritableInForm, isHiddenColumn } from './DataRowFormDrawer';
-import { InlineCellEditor } from '../inputs/InlineCellEditor';
 import styles from './DataExplorerWidget.module.css';
 
 export interface DataExplorerWidgetProps {
@@ -57,6 +58,7 @@ export interface DataExplorerWidgetProps {
   onNavigateTable: (targetTable: string, targetFilter?: string) => void;
   onOpenCreateRow: () => void;
   onOpenEditRow: (row: Record<string, unknown>) => void;
+  onCloseRowInspector?: () => void;
   onRequestRenameTable?: (tableName: string) => void;
   onRequestDeleteTable?: (tableName: string) => void;
 }
@@ -372,6 +374,7 @@ export function DataExplorerWidget({
   onNavigateTable,
   onOpenCreateRow,
   onOpenEditRow,
+  onCloseRowInspector,
   onRequestRenameTable,
   onRequestDeleteTable,
 }: DataExplorerWidgetProps) {
@@ -386,6 +389,7 @@ export function DataExplorerWidget({
   const [columnModalState, setColumnModalState] = useState<
     { mode: 'create' } | { mode: 'edit'; column: ManagedColumnMetadata } | null
   >(null);
+  const [relationshipModalOpen, setRelationshipModalOpen] = useState(false);
 
   const [pendingFieldDelete, setPendingFieldDelete] = useState<string | null>(null);
 
@@ -399,6 +403,7 @@ export function DataExplorerWidget({
     setSelectedIds(new Set());
     setActionError(null);
     setColumnModalState(null);
+    setRelationshipModalOpen(false);
     setPendingFieldDelete(null);
     setBulkDeleteOpen(false);
     setTableMenuOpen(false);
@@ -938,34 +943,10 @@ export function DataExplorerWidget({
       </>
     ) : undefined;
 
-  const selectedRow =
-    selectedIds.size === 1
-      ? rows.find((row) => selectedIds.has(getRowKey(row)))
-      : undefined;
-
-  const canOpenSelectedRow = selectedRow !== undefined;
   const canDeleteSelected = canDeleteRow && selectedIds.size > 0;
 
   const headerActions = (
     <>
-      <Tooltip
-        side="bottom"
-        content={canOpenSelectedRow ? 'Edit selected row' : 'Select 1 row to edit'}
-      >
-        <IconButton
-          icon="panel-right"
-          size="sm"
-          variant="ghost"
-          label="Edit selected row"
-          disabled={!canOpenSelectedRow}
-          onClick={() => {
-            if (selectedRow) {
-              onOpenEditRow(selectedRow);
-            }
-          }}
-        />
-      </Tooltip>
-
       <Tooltip
         side="bottom"
         content={
@@ -1003,6 +984,26 @@ export function DataExplorerWidget({
           label="Edit table"
           disabled={!canManageColumns}
           onClick={() => setColumnModalState({ mode: 'create' })}
+        />
+      </Tooltip>
+
+      <Tooltip
+        side="bottom"
+        content={
+          canManageColumns
+            ? 'Link tables'
+            : table.isView
+              ? 'Views cannot be linked'
+              : 'This system table cannot be linked'
+        }
+      >
+        <IconButton
+          icon="link-2"
+          size="sm"
+          variant="ghost"
+          label="Link tables"
+          disabled={!canManageColumns}
+          onClick={() => setRelationshipModalOpen(true)}
         />
       </Tooltip>
 
@@ -1194,7 +1195,17 @@ export function DataExplorerWidget({
           <DataTable
             selectable
             selectedKeys={selectedIds}
-            onSelectChange={setSelectedIds}
+            onSelectChange={(nextSelected) => {
+              setSelectedIds(nextSelected);
+              if (nextSelected.size === 1) {
+                const matched = rows.find((row) => nextSelected.has(getRowKey(row)));
+                if (matched) {
+                  onOpenEditRow(matched);
+                }
+              } else {
+                onCloseRowInspector?.();
+              }
+            }}
             onRowDoubleClick={onOpenEditRow}
             sortColumn={sortRule?.fieldId}
             sortDirection={sortRule?.direction}
@@ -1247,6 +1258,19 @@ export function DataExplorerWidget({
           column={columnModalState.mode === 'edit' ? columnModalState.column : undefined}
         />
       ) : null}
+
+      <SchemaRelationshipModal
+        open={relationshipModalOpen}
+        onOpenChange={setRelationshipModalOpen}
+        tables={allTables}
+        defaultSourceTable={table.name}
+        onCreated={async () => {
+          await Promise.all([
+            queryClient.invalidateQueries({ queryKey: queryKeys.schema }),
+            queryClient.invalidateQueries({ queryKey: ['table-rows', table.routePath] }),
+          ]);
+        }}
+      />
 
       {pendingFieldDelete !== null ? (
         <ConfirmDialog
