@@ -259,27 +259,25 @@ export function RecordFormWidget({
           return (
             <div key={field.name} className={fieldCls}>
               <div className={styles.labelRow}>
-                <div className={styles.labelStart}>
-                  <label htmlFor={`rf-${field.name}`} className={styles.label}>
-                    <Text preset="label-sm" color="default" weight="semibold">
-                      {field.label}
-                    </Text>
-                  </label>
-                  {field.badge ? (
-                    <span className={styles.fieldBadge}>{field.badge}</span>
-                  ) : null}
-                  {isPermanentlyLocked ? (
-                    <span
-                      className={styles.lockBadge}
-                      title="Read-only"
-                      aria-label="Read-only"
-                    >
-                      <Icon name="lock" size={11} />
-                    </span>
-                  ) : null}
-                </div>
+                <label htmlFor={`rf-${field.name}`} className={styles.label}>
+                  <Text preset="label-base" size="md" color="default" weight="semibold">
+                    {field.label}
+                  </Text>
+                </label>
+                {field.badge ? (
+                  <span className={styles.fieldBadge}>{field.badge}</span>
+                ) : null}
                 {field.meta ? (
                   <span className={styles.fieldMeta}>{field.meta}</span>
+                ) : null}
+                {isPermanentlyLocked ? (
+                  <span
+                    className={styles.lockBadge}
+                    title="Read-only"
+                    aria-label="Read-only"
+                  >
+                    <Icon name="lock" size={11} />
+                  </span>
                 ) : null}
               </div>
 

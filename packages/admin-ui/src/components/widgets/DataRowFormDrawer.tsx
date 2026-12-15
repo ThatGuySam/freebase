@@ -3,7 +3,7 @@ import type { RecordFieldDef } from '@ds/components/widgets/RecordFormWidget';
 import { useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 import { queryKeys } from '../../api/query-keys';
-import { createRecord, updateRecord } from '../../api/records';
+import { createRecord, deleteRecord, updateRecord } from '../../api/records';
 import { updateSettings } from '../../api/settings';
 import type { ManagedColumnMetadata, ManagedTableMetadata } from '../../api/types';
 import { formatScalarValue } from '../displays/DataCellValue';
@@ -310,6 +310,7 @@ export function DataRowFormDrawer({
   const [signingSecret, setSigningSecret] = useState('');
   const [webhookSecret, setWebhookSecret] = useState('');
   const [busy, setBusy] = useState(false);
+  const [isEditing, setIsEditing] = useState(mode === 'create');
   const [error, setError] = useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
 
@@ -320,6 +321,7 @@ export function DataRowFormDrawer({
     setSigningSecret('');
     setWebhookSecret('');
     setBusy(false);
+    setIsEditing(mode === 'create');
     setError(null);
     setFieldErrors({});
   }, [table, mode, initialRow]);
@@ -547,7 +549,7 @@ export function DataRowFormDrawer({
         : undefined;
 
     const metaParts: string[] = [col.type];
-    if (writable && col.nullable) {
+    if (isEditing && writable && col.nullable) {
       metaParts.push('nullable');
     }
     const meta = metaParts.join(' · ');
@@ -913,11 +915,52 @@ export function DataRowFormDrawer({
     }
   };
 
+  const singlePkCol = table.primaryKey.length === 1 ? table.primaryKey[0] : undefined;
+  const rowPkId =
+    mode === 'edit' && singlePkCol && initialRow
+      ? formatScalarValue(initialRow[singlePkCol])
+      : '';
+  const canDeleteRow =
+    mode === 'edit' &&
+    !table.isView &&
+    table.name !== 'system_settings' &&
+    table.name !== 'system_tables' &&
+    Boolean(rowPkId);
+
+  const handleDeleteRow = async () => {
+    if (!canDeleteRow || !rowPkId) {
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      await deleteRecord(table.routePath, rowPkId);
+      const invalidations: Array<Promise<unknown>> = [
+        queryClient.invalidateQueries({ queryKey: ['table-rows', table.routePath] }),
+      ];
+      if (table.name === 'system_users') {
+        invalidations.push(queryClient.invalidateQueries({ queryKey: ['system-users'] }));
+      } else if (table.name === 'system_roles') {
+        invalidations.push(queryClient.invalidateQueries({ queryKey: queryKeys.roles }));
+      } else if (table.name === 'system_files') {
+        invalidations.push(queryClient.invalidateQueries({ queryKey: ['system-files'] }));
+      }
+      await Promise.all(invalidations);
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete row.');
+      throw err;
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <ItemDetailsWidget
       itemKey={`${table.name}:${pkSummary}`}
       initialEditing={mode === 'create'}
       canEdit={hasWritableFields}
+      onEditingChange={setIsEditing}
       notices={
         error ? (
           <AlertBanner variant="warning" onDismiss={() => setError(null)}>
@@ -935,6 +978,10 @@ export function DataRowFormDrawer({
       }}
       validateJson={mode === 'edit' && hasWritableFields ? validateRowJson : undefined}
       onSaveJson={mode === 'edit' && hasWritableFields ? handleSaveRowJson : undefined}
+      onDelete={canDeleteRow ? handleDeleteRow : undefined}
+      deleteTitle={`Delete ${table.name} row?`}
+      deleteDescription={`Permanently delete this record from "${table.name}"? This cannot be undone.`}
+      deleteConfirmLabel="Delete row"
     />
   );
 }

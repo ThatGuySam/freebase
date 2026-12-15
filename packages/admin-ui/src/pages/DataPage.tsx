@@ -339,11 +339,8 @@ export function DataPage({ table, filter, onSelectTable, onOpenSchema }: DataPag
           ? [
               {
                 id: 'row-form',
-                label:
-                  drawerState.mode === 'create'
-                    ? `New ${activeTable.name} row`
-                    : `Edit ${activeTable.name} row`,
-                icon: drawerState.mode === 'create' ? 'plus' : 'edit-2',
+                label: drawerState.mode === 'create' ? 'New row' : 'Details',
+                icon: drawerState.mode === 'create' ? 'plus' : 'layers',
               },
             ]
           : undefined

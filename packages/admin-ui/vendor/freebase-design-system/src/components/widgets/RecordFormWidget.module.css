@@ -9,7 +9,7 @@
 .grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--space-sm) var(--space-md);
+  gap: var(--space-md) var(--space-md);
   width: 100%;
 }
 
@@ -31,16 +31,9 @@
 
 .labelRow {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
+  align-items: baseline;
+  flex-wrap: wrap;
   gap: var(--space-sm);
-  min-width: 0;
-}
-
-.labelStart {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-xs);
   min-width: 0;
 }
 
@@ -55,8 +48,8 @@
   flex-shrink: 0;
   padding: 0 5px;
   border-radius: var(--radius-sm);
-  background: var(--bg-accent);
-  color: var(--fg-default);
+  background: var(--bg-normal);
+  color: var(--fg-muted);
   font-family: var(--font-mono);
   font-size: var(--font-size-xs);
   font-weight: var(--font-weight-semibold);
@@ -66,18 +59,14 @@
 
 .fieldMeta {
   flex-shrink: 0;
-  max-width: 55%;
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  padding: 0 6px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border-default);
-  background: var(--bg-normal);
-  color: var(--fg-muted);
+  color: var(--fg-subdued);
   font-family: var(--font-mono);
   font-size: var(--font-size-xs);
-  font-weight: var(--font-weight-medium);
+  font-weight: var(--font-weight-normal);
   line-height: 1.45;
 }
 
