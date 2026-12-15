@@ -542,11 +542,7 @@ export function DataRowFormDrawer({
       (f) => f.columns.length === 1 && f.columns[0] === col.name,
     );
 
-    const badge = col.isPrimaryKey
-      ? 'PK'
-      : fk
-        ? `FK → ${fk.referencedTable}`
-        : undefined;
+    const badge = col.isPrimaryKey ? 'PK' : fk ? `FK → ${fk.referencedTable}` : undefined;
 
     const metaParts: string[] = [col.type];
     if (isEditing && writable && col.nullable) {
@@ -846,7 +842,9 @@ export function DataRowFormDrawer({
             const val = initialRow[pk];
             if (val === null || val === undefined) return null;
             const formatted =
-              typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean'
+              typeof val === 'string' ||
+              typeof val === 'number' ||
+              typeof val === 'boolean'
                 ? String(val)
                 : JSON.stringify(val);
             return `${pk}:${formatted}`;
@@ -871,9 +869,7 @@ export function DataRowFormDrawer({
     return null;
   };
 
-  const handleSaveRowJson = async (
-    parsed: Record<string, unknown>,
-  ): Promise<boolean> => {
+  const handleSaveRowJson = async (parsed: Record<string, unknown>): Promise<boolean> => {
     if (!hasWritableFields || mode !== 'edit' || !initialRow) {
       return false;
     }

@@ -203,9 +203,7 @@ export function FileMetadataForm({
     return null;
   };
 
-  const handleSaveJson = async (
-    parsed: Record<string, unknown>,
-  ): Promise<boolean> => {
+  const handleSaveJson = async (parsed: Record<string, unknown>): Promise<boolean> => {
     const nextTitle =
       typeof parsed.title === 'string' && parsed.title.trim().length > 0
         ? parsed.title.trim()
@@ -216,9 +214,7 @@ export function FileMetadataForm({
       typeof parsed.original_filename === 'string'
         ? parsed.original_filename.trim()
         : file.original_filename;
-    const nextMetadata = isPlainObject(parsed.metadata)
-      ? parsed.metadata
-      : file.metadata;
+    const nextMetadata = isPlainObject(parsed.metadata) ? parsed.metadata : file.metadata;
 
     try {
       await saveMutation.mutateAsync({
