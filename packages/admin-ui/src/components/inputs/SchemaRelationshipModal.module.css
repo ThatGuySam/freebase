@@ -47,14 +47,116 @@
   border-radius: var(--radius-md);
 }
 
-.allowedGrid {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-xs);
-  padding: var(--space-sm);
-  background: var(--bg-normal);
-  border: 1px solid var(--border-default);
+.allowedTrigger {
+  width: 100%;
+  height: 44px;
+  border: 2px solid var(--border-default);
   border-radius: var(--radius-md);
-  max-height: 150px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-sm);
+  padding: 0 12px;
+  box-sizing: border-box;
+  background-color: var(--bg-input);
+  color: var(--fg-default);
+  font-family: var(--font-sans);
+  cursor: pointer;
+  transition: border-color 125ms cubic-bezier(0.4, 0, 0.2, 1);
+  text-align: left;
+}
+
+.allowedTrigger:hover:not(:disabled) {
+  border-color: var(--fg-subdued);
+}
+
+.allowedTrigger:focus-visible {
+  outline: 2px solid var(--interactive-focus);
+  outline-offset: 2px;
+}
+
+.allowedTriggerOpen {
+  border-color: var(--interactive-focus);
+}
+
+.allowedTrigger:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.allowedTriggerText {
+  font-size: var(--font-size-md);
+  font-weight: var(--font-weight-medium);
+  color: var(--fg-default);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.allowedPlaceholder {
+  font-size: var(--font-size-md);
+  font-weight: var(--font-weight-medium);
+  color: var(--fg-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.allowedChevron {
+  font-size: var(--font-size-sm);
+  color: var(--fg-subdued);
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.allowedPanel {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.allowedSearchBar {
+  flex-shrink: 0;
+  padding: var(--space-xs);
+  border-bottom: 1px solid var(--border-default);
+}
+
+.allowedList {
   overflow-y: auto;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.allowedRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-sm);
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  transition: background-color 100ms ease;
+}
+
+.allowedRow:hover {
+  background-color: var(--bg-highlight);
+}
+
+.allowedRowName {
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-medium);
+  color: var(--fg-default);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.allowedEmpty {
+  padding: var(--space-md) var(--space-sm);
+  text-align: center;
+  font-size: var(--font-size-xs);
+  color: var(--fg-subdued);
+  margin: 0;
 }
