@@ -1,6 +1,7 @@
 import js from '@eslint/js';
 import boundaries from 'eslint-plugin-boundaries';
 import tseslint from 'typescript-eslint';
+import layout from './tooling/multiline-layout.js';
 import { createUiContractRules } from './packages/admin-ui/vendor/freebase-design-system/eslint-ui-contract.mjs';
 
 export default tseslint.config(
@@ -15,6 +16,11 @@ export default tseslint.config(
     ],
   },
   js.configs.recommended,
+  {
+    files: ['packages/admin-ui/src/**/*.{ts,tsx}'],
+    plugins: { layout: { rules: { 'multiline-items': layout } } },
+    rules: { 'layout/multiline-items': 'error' },
+  },
   ...tseslint.configs.strictTypeChecked,
   {
     files: [
