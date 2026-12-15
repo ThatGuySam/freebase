@@ -114,7 +114,7 @@ export function ErdFieldRow({
       <div
         style={{
           display: "grid",
-          gridTemplateColumns: "46px 54px 62px",
+          gridTemplateColumns: "46px 62px 56px",
           alignItems: "center",
           gap: 5,
           justifyItems: "stretch",
@@ -131,7 +131,7 @@ export function ErdFieldRow({
         <div style={{ opacity: column.unique ? 1 : 0.4, display: "flex", justifyContent: "center" }}>
           <Chip
             small
-            label="uniq"
+            label="unique"
             tone={column.unique ? "primary" : "neutral"}
             outlined={!column.unique}
           />

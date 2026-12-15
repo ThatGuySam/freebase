@@ -221,7 +221,7 @@ export function ErdFieldEditor({
         style={{
           display: "grid",
           gridTemplateColumns:
-            "60px minmax(100px, 1.3fr) minmax(96px, 1fr) 228px 32px",
+            "60px minmax(100px, 1.3fr) minmax(96px, 1fr) 240px 32px",
           alignItems: "center",
           columnGap: 8,
           padding: "10px 16px",
@@ -325,7 +325,7 @@ export function ErdFieldEditor({
         style={{
           display: "grid",
           gridTemplateColumns:
-            "60px minmax(100px, 1.3fr) minmax(96px, 1fr) 228px 32px",
+            "60px minmax(100px, 1.3fr) minmax(96px, 1fr) 240px 32px",
           alignItems: "center",
           columnGap: 8,
           padding: "10px 16px",
@@ -377,7 +377,7 @@ export function ErdFieldEditor({
         <div
           style={{
             display: "grid",
-            gridTemplateColumns: "46px 50px 56px 64px",
+            gridTemplateColumns: "46px 62px 56px 64px",
             alignItems: "center",
             gap: 4,
             justifyItems: "stretch",
@@ -396,7 +396,7 @@ export function ErdFieldEditor({
           <div style={{ display: "flex", justifyContent: "center" }}>
             <Chip
               small
-              label="uniq"
+              label="unique"
               tone={column.unique ? "primary" : "neutral"}
               outlined={!column.unique}
               active={Boolean(column.unique)}
