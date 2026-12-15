@@ -1,11 +1,12 @@
 import { Button } from '@ds/components/primitives/Button';
 import { Checkbox } from '@ds/components/primitives/Checkbox';
-import { Chip } from '@ds/components/primitives/Chip';
 import { Dialog } from '@ds/components/primitives/Dialog';
 import { Input } from '@ds/components/primitives/Input';
 import { Notice } from '@ds/components/primitives/Notice';
+import { Popover } from '@ds/components/primitives/Popover';
 import { Select, type SelectOption } from '@ds/components/primitives/Select';
-import { useEffect, useMemo, useState } from 'react';
+import { Toggle } from '@ds/components/primitives/Toggle';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { createRelationship } from '../../api/schema';
 import type {
   CreateRelationshipRequest,
@@ -101,6 +102,10 @@ export function SchemaRelationshipModal({
   const [typeColumn, setTypeColumn] = useState('');
   const [keyColumn, setKeyColumn] = useState('');
   const [allowedTables, setAllowedTables] = useState<string[]>([]);
+  const [allowedMenuOpen, setAllowedMenuOpen] = useState(false);
+  const [allowedSearch, setAllowedSearch] = useState('');
+  const allowedSearchRef = useRef<HTMLInputElement>(null);
+  const allowedTriggerRef = useRef<HTMLButtonElement>(null);
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -137,6 +142,8 @@ export function SchemaRelationshipModal({
     setTypeColumn('');
     setKeyColumn('');
     setAllowedTables(resolvedTarget ? [resolvedTarget] : []);
+    setAllowedMenuOpen(false);
+    setAllowedSearch('');
     setBusy(false);
     setError(null);
   }, [
@@ -147,6 +154,35 @@ export function SchemaRelationshipModal({
     defaultTargetTable,
     defaultSourceColumn,
   ]);
+
+  useEffect(() => {
+    if (!allowedMenuOpen) {
+      setAllowedSearch('');
+      return;
+    }
+    const frame = window.requestAnimationFrame(() => {
+      allowedSearchRef.current?.focus();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [allowedMenuOpen]);
+
+  const filteredAllowedTables = useMemo(() => {
+    const query = allowedSearch.trim().toLowerCase();
+    if (!query) {
+      return referencableTables;
+    }
+    return referencableTables.filter((t) => t.name.toLowerCase().includes(query));
+  }, [referencableTables, allowedSearch]);
+
+  const allowedSummary = useMemo(() => {
+    if (allowedTables.length === 0) {
+      return '';
+    }
+    if (allowedTables.length <= 3) {
+      return allowedTables.join(', ');
+    }
+    return `${allowedTables.slice(0, 2).join(', ')} +${allowedTables.length - 2} more`;
+  }, [allowedTables]);
 
   const handleTargetChange = (nextTarget: string) => {
     setTargetTable(nextTarget);
@@ -327,11 +363,11 @@ export function SchemaRelationshipModal({
 
             <div className={styles.rowGrid}>
               <div className={styles.fieldGroup}>
-                <span className={styles.label}>Foreign key column</span>
+                <span className={styles.label}>Set foreign key column name</span>
                 <Input
                   value={sourceColumn}
                   placeholder="e.g. author_id"
-                  aria-label="Foreign key column"
+                  aria-label="Set foreign key column name"
                   disabled={busy}
                   onChange={(e) => {
                     setSourceColumnDirty(true);
@@ -389,7 +425,7 @@ export function SchemaRelationshipModal({
             </div>
 
             <div className={styles.fieldGroup}>
-              <span className={styles.label}>Junction table name (optional)</span>
+              <span className={styles.label}>Set junction table name (optional)</span>
               <Input
                 value={junctionTable}
                 placeholder={
@@ -397,37 +433,51 @@ export function SchemaRelationshipModal({
                     ? `${sourceTable}_${targetTable}`
                     : 'posts_tags'
                 }
-                aria-label="Junction table name"
+                aria-label="Set junction table name"
                 disabled={busy}
                 onChange={(e) => setJunctionTable(e.target.value)}
               />
               <p className={styles.hint}>
-                Creates a composite-PK join table with indexed foreign keys to both
-                tables.
+                Creates a join table with indexed foreign keys to both tables.
+                <br />
+                If blank, it defaults to:{' '}
+                {sourceTable && targetTable
+                  ? `${sourceTable}_${targetTable}`
+                  : 'source_target'}
               </p>
             </div>
 
-            <div className={styles.rowGrid}>
-              <div className={styles.fieldGroup}>
-                <span className={styles.label}>Source FK column (optional)</span>
-                <Input
-                  value={m2mSourceCol}
-                  placeholder={suggestFkColumnName(sourceTable) || 'source_id'}
-                  aria-label="Junction source column"
-                  disabled={busy}
-                  onChange={(e) => setM2mSourceCol(e.target.value)}
-                />
+            <div className={styles.fieldGroup}>
+              <div className={styles.rowGrid}>
+                <div className={styles.fieldGroup}>
+                  <span className={styles.label}>
+                    Set source FK column name (optional)
+                  </span>
+                  <Input
+                    value={m2mSourceCol}
+                    placeholder={suggestFkColumnName(sourceTable) || 'source_id'}
+                    aria-label="Set source FK column name"
+                    disabled={busy}
+                    onChange={(e) => setM2mSourceCol(e.target.value)}
+                  />
+                </div>
+                <div className={styles.fieldGroup}>
+                  <span className={styles.label}>
+                    Set target FK column name (optional)
+                  </span>
+                  <Input
+                    value={m2mTargetCol}
+                    placeholder={suggestFkColumnName(targetTable) || 'target_id'}
+                    aria-label="Set target FK column name"
+                    disabled={busy}
+                    onChange={(e) => setM2mTargetCol(e.target.value)}
+                  />
+                </div>
               </div>
-              <div className={styles.fieldGroup}>
-                <span className={styles.label}>Target FK column (optional)</span>
-                <Input
-                  value={m2mTargetCol}
-                  placeholder={suggestFkColumnName(targetTable) || 'target_id'}
-                  aria-label="Junction target column"
-                  disabled={busy}
-                  onChange={(e) => setM2mTargetCol(e.target.value)}
-                />
-              </div>
+              <p className={styles.hint}>
+                If blank, defaults to: {suggestFkColumnName(sourceTable) || 'source_id'}{' '}
+                and {suggestFkColumnName(targetTable) || 'target_id'}
+              </p>
             </div>
           </>
         ) : (
@@ -443,60 +493,122 @@ export function SchemaRelationshipModal({
                 />
               </div>
               <div className={styles.fieldGroup}>
-                <span className={styles.label}>Relation name</span>
+                <span className={styles.label}>Set relation name</span>
                 <Input
                   value={polyName}
                   placeholder="e.g. subject"
-                  aria-label="Polymorphic relation name"
+                  aria-label="Set relation name"
                   disabled={busy}
                   onChange={(e) => setPolyName(e.target.value)}
                 />
               </div>
             </div>
 
-            <div className={styles.rowGrid}>
-              <div className={styles.fieldGroup}>
-                <span className={styles.label}>Type column (optional)</span>
-                <Input
-                  value={typeColumn}
-                  placeholder={`${polyName.trim() || 'subject'}_type`}
-                  aria-label="Polymorphic type column"
-                  disabled={busy}
-                  onChange={(e) => setTypeColumn(e.target.value)}
-                />
+            <div className={styles.fieldGroup}>
+              <div className={styles.rowGrid}>
+                <div className={styles.fieldGroup}>
+                  <span className={styles.label}>Set type column name (optional)</span>
+                  <Input
+                    value={typeColumn}
+                    placeholder={`${polyName.trim() || 'subject'}_table`}
+                    aria-label="Set type column name"
+                    disabled={busy}
+                    onChange={(e) => setTypeColumn(e.target.value)}
+                  />
+                </div>
+                <div className={styles.fieldGroup}>
+                  <span className={styles.label}>Set key column name (optional)</span>
+                  <Input
+                    value={keyColumn}
+                    placeholder={`${polyName.trim() || 'subject'}_id`}
+                    aria-label="Set key column name"
+                    disabled={busy}
+                    onChange={(e) => setKeyColumn(e.target.value)}
+                  />
+                </div>
               </div>
-              <div className={styles.fieldGroup}>
-                <span className={styles.label}>Key column (optional)</span>
-                <Input
-                  value={keyColumn}
-                  placeholder={`${polyName.trim() || 'subject'}_id`}
-                  aria-label="Polymorphic key column"
-                  disabled={busy}
-                  onChange={(e) => setKeyColumn(e.target.value)}
-                />
-              </div>
+              <p className={styles.hint}>
+                If blank, defaults to: {polyName.trim() || 'subject'}_table and{' '}
+                {polyName.trim() || 'subject'}_id
+              </p>
             </div>
 
             <div className={styles.fieldGroup}>
               <span className={styles.label}>
                 Allowed target tables ({allowedTables.length} selected)
               </span>
-              <div className={styles.allowedGrid}>
-                {referencableTables.map((t) => {
-                  const selected = allowedTables.includes(t.name);
-                  return (
-                    <Chip
-                      key={t.name}
-                      small
-                      label={t.name}
-                      tone={selected ? 'primary' : 'neutral'}
-                      outlined={!selected}
-                      active={selected}
-                      onClick={() => toggleAllowedTable(t.name)}
-                    />
-                  );
-                })}
-              </div>
+              <Popover
+                open={allowedMenuOpen}
+                onOpenChange={setAllowedMenuOpen}
+                matchTriggerWidth
+                maxHeight={300}
+                panelClassName={styles.allowedPanel}
+                returnFocusRef={allowedTriggerRef}
+                ariaLabel="Allowed target tables"
+                trigger={
+                  <button
+                    ref={allowedTriggerRef}
+                    type="button"
+                    className={`${styles.allowedTrigger} ${allowedMenuOpen ? styles.allowedTriggerOpen : ''}`}
+                    disabled={busy}
+                    aria-expanded={allowedMenuOpen}
+                    aria-haspopup="listbox"
+                    onClick={() => setAllowedMenuOpen((prev) => !prev)}
+                  >
+                    {allowedSummary ? (
+                      <span className={styles.allowedTriggerText}>{allowedSummary}</span>
+                    ) : (
+                      <span className={styles.allowedPlaceholder}>
+                        Select allowed tables…
+                      </span>
+                    )}
+                    <span className={styles.allowedChevron} aria-hidden>
+                      ▾
+                    </span>
+                  </button>
+                }
+              >
+                <div className={styles.allowedSearchBar}>
+                  <Input
+                    ref={allowedSearchRef}
+                    small
+                    value={allowedSearch}
+                    placeholder="Search tables…"
+                    aria-label="Search allowed target tables"
+                    onChange={(e) => setAllowedSearch(e.target.value)}
+                  />
+                </div>
+                <div
+                  className={styles.allowedList}
+                  role="listbox"
+                  aria-multiselectable="true"
+                >
+                  {filteredAllowedTables.length === 0 ? (
+                    <p className={styles.allowedEmpty}>No matching tables</p>
+                  ) : (
+                    filteredAllowedTables.map((t) => {
+                      const selected = allowedTables.includes(t.name);
+                      return (
+                        <div
+                          key={t.name}
+                          className={styles.allowedRow}
+                          role="option"
+                          aria-selected={selected}
+                          onClick={() => toggleAllowedTable(t.name)}
+                        >
+                          <span className={styles.allowedRowName}>{t.name}</span>
+                          <span onClick={(e) => e.stopPropagation()}>
+                            <Toggle
+                              checked={selected}
+                              onChange={() => toggleAllowedTable(t.name)}
+                            />
+                          </span>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </Popover>
             </div>
 
             <div className={styles.checkboxWrap}>
