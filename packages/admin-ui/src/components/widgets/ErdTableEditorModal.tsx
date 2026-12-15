@@ -85,7 +85,7 @@ export function ErdTableEditorModal({
           onOpenChange(nextOpen);
         }
       }}
-      title={mode === 'create' ? `Edit ${table.name} columns` : `Edit ${table.name} schema`}
+      title={`Edit ${table.name}`}
       maxWidth="760px"
       portal
     >

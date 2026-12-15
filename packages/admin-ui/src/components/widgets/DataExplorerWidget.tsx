@@ -990,17 +990,17 @@ export function DataExplorerWidget({
         side="bottom"
         content={
           canManageColumns
-            ? 'Add column'
+            ? 'Edit table'
             : table.isView
               ? 'Views are read-only'
-              : 'Columns cannot be added to this system table'
+              : 'This system table cannot be edited'
         }
       >
         <IconButton
           icon="columns-3"
           size="sm"
           variant="ghost"
-          label="Add column"
+          label="Edit table"
           disabled={!canManageColumns}
           onClick={() => setColumnModalState({ mode: 'create' })}
         />
