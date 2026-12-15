@@ -450,7 +450,9 @@ export function SchemaRelationshipModal({
             <div className={styles.fieldGroup}>
               <div className={styles.rowGrid}>
                 <div className={styles.fieldGroup}>
-                  <span className={styles.label}>Set source FK column name (optional)</span>
+                  <span className={styles.label}>
+                    Set source FK column name (optional)
+                  </span>
                   <Input
                     value={m2mSourceCol}
                     placeholder={suggestFkColumnName(sourceTable) || 'source_id'}
@@ -460,7 +462,9 @@ export function SchemaRelationshipModal({
                   />
                 </div>
                 <div className={styles.fieldGroup}>
-                  <span className={styles.label}>Set target FK column name (optional)</span>
+                  <span className={styles.label}>
+                    Set target FK column name (optional)
+                  </span>
                   <Input
                     value={m2mTargetCol}
                     placeholder={suggestFkColumnName(targetTable) || 'target_id'}
@@ -552,9 +556,7 @@ export function SchemaRelationshipModal({
                     onClick={() => setAllowedMenuOpen((prev) => !prev)}
                   >
                     {allowedSummary ? (
-                      <span className={styles.allowedTriggerText}>
-                        {allowedSummary}
-                      </span>
+                      <span className={styles.allowedTriggerText}>{allowedSummary}</span>
                     ) : (
                       <span className={styles.allowedPlaceholder}>
                         Select allowed tables…
@@ -576,7 +578,11 @@ export function SchemaRelationshipModal({
                     onChange={(e) => setAllowedSearch(e.target.value)}
                   />
                 </div>
-                <div className={styles.allowedList} role="listbox" aria-multiselectable="true">
+                <div
+                  className={styles.allowedList}
+                  role="listbox"
+                  aria-multiselectable="true"
+                >
                   {filteredAllowedTables.length === 0 ? (
                     <p className={styles.allowedEmpty}>No matching tables</p>
                   ) : (
