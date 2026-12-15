@@ -5,7 +5,12 @@ import { Button } from "../primitives/Button";
 import { IconButton } from "../primitives/IconButton";
 import { Icon } from "../primitives/Icon";
 import { GroupAccordion } from "../primitives/GroupAccordion";
-import { ErdFieldRow, normalizeErdType, type ErdColumnDef } from "../displays/ErdFieldRow";
+import {
+  ErdFieldRow,
+  normalizeErdType,
+  type ErdColumnDef,
+  type ErdForeignKeyTargetOption,
+} from "../displays/ErdFieldRow";
 import { ErdFieldEditor } from "../inputs/ErdFieldEditor";
 import {
   ErdIndexRow,
@@ -16,7 +21,7 @@ import {
 import { ErdIndexEditor } from "../inputs/ErdIndexEditor";
 import type { ErdField } from "../displays/ErdTable";
 
-export type { ErdColumnDef, ErdIndexDef };
+export type { ErdColumnDef, ErdForeignKeyTargetOption, ErdIndexDef };
 
 export const DEFAULT_ERD_COLUMNS: ErdColumnDef[] = [
   { id: "c1", name: "_id", type: "id", keyKind: "pk", optional: false, indexed: true },
@@ -128,6 +133,12 @@ function sanitizeIndexesForColumns(
   return result;
 }
 
+export interface ErdTableCommitPayload {
+  name: string;
+  columns: ErdColumnDef[];
+  indexes: ErdIndexDef[];
+}
+
 export interface ErdTableWidgetProps {
   name?: string;
   initialName?: string;
@@ -139,11 +150,31 @@ export interface ErdTableWidgetProps {
   searchIndex?: string;
   readOnly?: boolean;
   selected?: boolean;
+  /** Start directly in edit mode (e.g. when rendered inside a modal). */
+  initialEditing?: boolean;
+  /** When `initialEditing` is true, append a blank new column and focus its name input. */
+  autoAddColumn?: boolean;
+  /** Column id whose advanced options drawer should open automatically in edit mode. */
+  initialExpandedColumnId?: string;
+  /** Lock table name editing (e.g. on system tables). */
+  disableNameEdit?: boolean;
+  /** Placeholder text for the table name input in edit mode. */
+  namePlaceholder?: string;
+  /** Focus the table name input when opening directly in edit mode. */
+  autoFocusName?: boolean;
+  /** Eligible target tables for creating foreign key references on new columns. */
+  fkTargetOptions?: ErdForeignKeyTargetOption[];
+  /** Disable Save/Cancel while an async commit is running. */
+  saving?: boolean;
+  /** Optional inline error message displayed below the table header. */
+  error?: string | null;
   headerActions?: ReactNode;
   renderRowHandles?: (column: ErdColumnDef, index: number) => ReactNode;
   onNameChange?: (name: string) => void;
   onColumnsChange?: (columns: ErdColumnDef[]) => void;
   onIndexesChange?: (indexes: ErdIndexDef[]) => void;
+  onCommit?: (payload: ErdTableCommitPayload) => void | Promise<void>;
+  onCancel?: () => void;
 }
 
 /**
@@ -159,11 +190,22 @@ export function ErdTableWidget({
   indexes: initialIndexes,
   readOnly = false,
   selected = false,
+  initialEditing = false,
+  autoAddColumn = false,
+  initialExpandedColumnId,
+  disableNameEdit = false,
+  namePlaceholder = "Table name",
+  autoFocusName = false,
+  fkTargetOptions = [],
+  saving = false,
+  error = null,
   headerActions,
   renderRowHandles,
   onNameChange,
   onColumnsChange,
   onIndexesChange,
+  onCommit,
+  onCancel,
 }: ErdTableWidgetProps) {
   const isDefaultColumns = initialColumns === undefined && fields === undefined;
   const resolvedName =
@@ -197,11 +239,29 @@ export function ErdTableWidget({
   }, [resolvedInitialColumns, initialIndexes, isDefaultColumns]);
 
   // Single table-level edit mode with snapshot for Cancel
-  const [isEditing, setIsEditing] = useState(false);
+  const [initialAutoCol] = useState<ErdColumnDef | null>(() =>
+    initialEditing && autoAddColumn && !readOnly
+      ? {
+          id: `col-new-${Date.now()}`,
+          name: "",
+          type: "text",
+          keyKind: "none",
+          optional: true,
+          unique: false,
+          indexed: false,
+          isNew: true,
+        }
+      : null,
+  );
+  const [isEditing, setIsEditing] = useState(() => initialEditing && !readOnly);
   const [draftName, setDraftName] = useState(resolvedName);
-  const [draftColumns, setDraftColumns] = useState<ErdColumnDef[]>(columns);
+  const [draftColumns, setDraftColumns] = useState<ErdColumnDef[]>(() =>
+    initialAutoCol ? [...resolvedInitialColumns, initialAutoCol] : resolvedInitialColumns,
+  );
   const [draftIndexes, setDraftIndexes] = useState<ErdIndexDef[]>(indexes);
-  const [newlyAddedId, setNewlyAddedId] = useState<string | null>(null);
+  const [newlyAddedId, setNewlyAddedId] = useState<string | null>(
+    () => initialAutoCol?.id ?? null,
+  );
   const [newlyAddedIndexId, setNewlyAddedIndexId] = useState<string | null>(null);
   const [indexesOpen, setIndexesOpen] = useState(false);
 
@@ -233,8 +293,9 @@ export function ErdTableWidget({
     setIsEditing(true);
   };
 
-  const handleCommitEditing = () => {
-    const nextName = draftName.trim() || name;
+  const handleCommitEditing = async () => {
+    if (saving) return;
+    const nextName = disableNameEdit ? name : (draftName.trim() || name);
     const validSet = new Set(draftColumns.map((c) => c.name.trim()).filter(Boolean));
     const cleanedIndexes = draftIndexes.map((idx) => ({
       ...idx,
@@ -242,6 +303,20 @@ export function ErdTableWidget({
         parseIndexFields(idx.fields).filter((f) => validSet.has(f)),
       ),
     }));
+
+    if (onCommit) {
+      try {
+        await onCommit({
+          name: nextName,
+          columns: draftColumns,
+          indexes: cleanedIndexes,
+        });
+      } catch {
+        // Keep edit mode open when parent rejects commit so user can fix input
+        return;
+      }
+    }
+
     setName(nextName);
     setColumns(draftColumns);
     setIndexes(cleanedIndexes);
@@ -254,23 +329,27 @@ export function ErdTableWidget({
   };
 
   const handleCancelEditing = () => {
+    if (saving) return;
     setDraftName(name);
     setDraftColumns(columns);
     setDraftIndexes(indexes);
     setIsEditing(false);
     setNewlyAddedId(null);
     setNewlyAddedIndexId(null);
+    onCancel?.();
   };
 
   const handleAddField = () => {
     const id = `col-${Date.now()}`;
     const newCol: ErdColumnDef = {
       id,
-      name: `field_${(isEditing ? draftColumns : columns).length + 1}`,
-      type: "string",
+      name: "",
+      type: "text",
       keyKind: "none",
       optional: true,
+      unique: false,
       indexed: false,
+      isNew: true,
     };
 
     if (isEditing) {
@@ -421,14 +500,14 @@ export function ErdTableWidget({
       >
         <div style={{ display: "flex", alignItems: "center", gap: 10, flex: 1, minWidth: 0 }}>
           <Icon name="table" size={16} color="var(--semantic-primary)" />
-          {isEditing ? (
+          {isEditing && !disableNameEdit ? (
             <div
               className="nodrag"
               style={{ flex: 1, minWidth: 120 }}
               onKeyDown={(e) => {
                 if (e.key === "Enter") {
                   e.preventDefault();
-                  handleCommitEditing();
+                  void handleCommitEditing();
                 } else if (e.key === "Escape") {
                   e.preventDefault();
                   handleCancelEditing();
@@ -438,6 +517,8 @@ export function ErdTableWidget({
               <Input
                 small
                 value={draftName}
+                placeholder={namePlaceholder}
+                autoFocus={autoFocusName}
                 aria-label="Table name"
                 onChange={(e) => setDraftName(e.target.value)}
               />
@@ -454,17 +535,19 @@ export function ErdTableWidget({
             isEditing ? (
               <>
                 <IconButton
-                  icon="check"
+                  icon={saving ? "loader" : "check"}
                   size="sm"
                   variant="ghost"
                   label="Save table changes"
-                  onClick={handleCommitEditing}
+                  disabled={saving}
+                  onClick={() => void handleCommitEditing()}
                 />
                 <IconButton
                   icon="close"
                   size="sm"
                   variant="ghost"
                   label="Cancel editing"
+                  disabled={saving}
                   onClick={handleCancelEditing}
                 />
               </>
@@ -482,6 +565,21 @@ export function ErdTableWidget({
         </div>
       </div>
 
+      {error && (
+        <div
+          role="alert"
+          style={{
+            padding: "8px 20px",
+            background: "var(--tint-danger-bg)",
+            color: "var(--tint-danger-fg)",
+            fontSize: "var(--font-size-xs)",
+            borderBottom: "1px solid var(--border-subtle)",
+          }}
+        >
+          {error}
+        </div>
+      )}
+
       {/* 2. Field Rows (with optional per-row outside handles) */}
       <div style={{ display: "flex", flexDirection: "column", flex: 1 }}>
         {activeColumns.map((col, idx) => (
@@ -497,18 +595,20 @@ export function ErdTableWidget({
               <ErdFieldEditor
                 column={{
                   ...col,
-                  indexed: col.keyKind === "pk" || indexedFieldNames.has(col.name),
+                  indexed: col.keyKind === "pk" || indexedFieldNames.has(col.name) || col.indexed,
                 }}
                 tableName={draftName || name}
                 autoFocusName={col.id === newlyAddedId}
+                defaultExpanded={col.id === initialExpandedColumnId}
+                fkTargetOptions={fkTargetOptions}
                 onChange={(patch) => handleUpdateDraftCol(col.id, patch)}
-                onDelete={() => handleDeleteDraftCol(col.id)}
+                onDelete={col.locked || col.keyKind === "pk" ? undefined : () => handleDeleteDraftCol(col.id)}
               />
             ) : (
               <ErdFieldRow
                 column={{
                   ...col,
-                  indexed: col.keyKind === "pk" || indexedFieldNames.has(col.name),
+                  indexed: col.keyKind === "pk" || indexedFieldNames.has(col.name) || col.indexed,
                 }}
               />
             )}

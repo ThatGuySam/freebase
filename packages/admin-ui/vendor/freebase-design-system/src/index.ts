@@ -59,7 +59,11 @@ export type { DrilldownOverlayProps } from "./components/displays/DrilldownOverl
 export { ErdTable } from "./components/displays/ErdTable";
 export type { ErdField, ErdIndex, ErdStatus, ErdTableProps } from "./components/displays/ErdTable";
 export { ErdFieldRow, normalizeErdType } from "./components/displays/ErdFieldRow";
-export type { ErdColumnDef, ErdFieldRowProps } from "./components/displays/ErdFieldRow";
+export type {
+  ErdColumnDef,
+  ErdFieldRowProps,
+  ErdForeignKeyTargetOption,
+} from "./components/displays/ErdFieldRow";
 export { ErdFieldEditor, ERD_TYPE_OPTIONS, ERD_KEY_OPTIONS } from "./components/inputs/ErdFieldEditor";
 export type { ErdFieldEditorProps } from "./components/inputs/ErdFieldEditor";
 export { ErdIndexRow, parseIndexFields, formatIndexFields } from "./components/displays/ErdIndexRow";
@@ -73,7 +77,10 @@ export {
   convertErdFieldsToColumns,
   inferTableNameFromFields,
 } from "./components/widgets/ErdTableWidget";
-export type { ErdTableWidgetProps } from "./components/widgets/ErdTableWidget";
+export type {
+  ErdTableCommitPayload,
+  ErdTableWidgetProps,
+} from "./components/widgets/ErdTableWidget";
 export { ExploreContentCard } from "./components/displays/ExploreContentCard";
 export type { ExploreContentType, ExploreContentCardProps } from "./components/displays/ExploreContentCard";
 export { FileRow } from "./components/displays/FileRow";

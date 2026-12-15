@@ -4,10 +4,10 @@ import { Icon } from '@ds/components/primitives/Icon';
 import { IconButton } from '@ds/components/primitives/IconButton';
 import { Spinner } from '@ds/components/primitives/Spinner';
 import { Tooltip } from '@ds/components/primitives/Tooltip';
-import { parseIndexFields } from '@ds/components/displays/ErdIndexRow';
 import {
   ErdTableWidget,
   type ErdColumnDef,
+  type ErdForeignKeyTargetOption,
   type ErdIndexDef,
 } from '@ds/components/widgets/ErdTableWidget';
 import { ModuleWorkspace } from '@ds/components/widgets/ModuleWorkspace';
@@ -30,114 +30,27 @@ import {
   type NodeProps,
 } from '@xyflow/react';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  createField,
-  deleteField,
-  refreshSchema,
-  renameTable,
-  updateField,
-} from '../../api/schema';
-import type {
-  ManagedColumnMetadata,
-  ManagedFieldType,
-  ManagedTableMetadata,
-  UpdateFieldRequest,
-} from '../../api/types';
+import { refreshSchema } from '../../api/schema';
+import type { ManagedColumnMetadata, ManagedTableMetadata } from '../../api/types';
 import { useNotificationsStore } from '../../state/notifications-store';
 import { useUiStore, type NodePosition } from '../../state/ui-store';
+import {
+  buildErdColumns,
+  canTableModifyColumns,
+  commitErdTableChanges,
+  getEligibleFkTargetOptions,
+} from '../../utils/erd-schema';
 import styles from './SchemaCanvasWidget.module.css';
 
-const EXTENSIBLE_SYSTEM_TABLES = new Set([
-  'system_users',
-  'system_files',
-  'system_roles',
-]);
+export { buildErdColumns };
 
-const NODE_WIDTH = 540;
+const NODE_WIDTH = 580;
 
 function estimateNodeHeight(table: ManagedTableMetadata): number {
   const headerHeight = 52;
   const rowsHeight = Math.max(1, table.columns.length) * 44;
   const indexesBarHeight = 44;
   return headerHeight + rowsHeight + indexesBarHeight;
-}
-
-function canTableModifyColumns(table: ManagedTableMetadata): boolean {
-  if (table.isView) {
-    return false;
-  }
-  if (table.isSystem) {
-    return EXTENSIBLE_SYSTEM_TABLES.has(table.name);
-  }
-  return true;
-}
-
-function pgColumnToErdType(col: ManagedColumnMetadata): string {
-  if (col.isEnum) {
-    return 'enum';
-  }
-  if (col.udtName === 'uuid' || col.type === 'uuid') {
-    return 'uuid';
-  }
-  if (col.isPrimaryKey && (col.udtName === 'int8' || col.udtName === 'int4')) {
-    return 'id';
-  }
-  if (col.udtName === 'bool' || col.jsonType === 'boolean') {
-    return 'boolean';
-  }
-  if (
-    col.udtName === 'timestamptz' ||
-    col.udtName === 'timestamp' ||
-    col.udtName === 'date' ||
-    col.type.includes('timestamp') ||
-    col.type === 'date'
-  ) {
-    return 'timestamp';
-  }
-  if (col.udtName === 'jsonb' || col.udtName === 'json') {
-    return 'json';
-  }
-  if (col.jsonType === 'array') {
-    return 'array';
-  }
-  if (
-    col.jsonType === 'number' ||
-    col.jsonType === 'integer' ||
-    col.udtName === 'numeric' ||
-    col.udtName === 'int8' ||
-    col.udtName === 'int4'
-  ) {
-    return 'number';
-  }
-  return 'string';
-}
-
-export function buildErdColumns(table: ManagedTableMetadata): ErdColumnDef[] {
-  const fkTargetByColumn = new Map<string, string>();
-  for (const fk of table.foreignKeys) {
-    const firstCol = fk.columns[0];
-    if (firstCol) {
-      fkTargetByColumn.set(firstCol, fk.referencedTable);
-    }
-  }
-
-  return table.columns.map((col) => {
-    const fkTarget = fkTargetByColumn.get(col.name);
-    const keyKind: ErdColumnDef['keyKind'] = col.isPrimaryKey
-      ? 'pk'
-      : fkTarget
-        ? 'fk'
-        : 'none';
-    return {
-      id: `col-${col.name}`,
-      name: col.name,
-      type: pgColumnToErdType(col),
-      keyKind,
-      ...(fkTarget ? { fkTarget } : {}),
-      optional: col.nullable,
-      indexed: col.indexed || col.isPrimaryKey,
-    };
-  });
 }
 
 function computeDagrePositions(
@@ -185,38 +98,6 @@ function computeDagrePositions(
   return positions;
 }
 
-function erdTypeToManagedFieldType(erdType: string): ManagedFieldType {
-  switch (erdType.toLowerCase()) {
-    case 'uuid':
-      return 'uuid';
-    case 'id':
-      return 'uuid';
-    case 'integer':
-    case 'int':
-      return 'integer';
-    case 'bigint':
-      return 'bigint';
-    case 'number':
-    case 'numeric':
-    case 'float':
-      return 'numeric';
-    case 'boolean':
-    case 'bool':
-      return 'boolean';
-    case 'timestamp':
-    case 'timestamptz':
-      return 'timestamptz';
-    case 'date':
-      return 'date';
-    case 'json':
-    case 'jsonb':
-    case 'array':
-      return 'jsonb';
-    default:
-      return 'text';
-  }
-}
-
 function isLinkableSourceColumn(
   pgCol: ManagedColumnMetadata | undefined,
   col: ErdColumnDef,
@@ -250,6 +131,7 @@ interface TableCommitPayload {
 type ErdTableNodeData = {
   table: ManagedTableMetadata;
   erdColumns: ErdColumnDef[];
+  fkTargetOptions: ErdForeignKeyTargetOption[];
   isSelected: boolean;
   onOpenTableData: (tableName: string) => void;
   onCommitTableChanges: (
@@ -309,6 +191,8 @@ const ErdTableNode = memo(function ErdTableNode({
         name={data.table.name}
         initialColumns={data.erdColumns}
         readOnly={!canEditColumns}
+        disableNameEdit={data.table.isSystem || data.table.isView}
+        fkTargetOptions={data.fkTargetOptions}
         selected={isHighlighted}
         headerActions={
           <div className={styles.headerActionsGroup} onClick={(e) => e.stopPropagation()}>
@@ -557,90 +441,19 @@ function SchemaCanvasInner({
       payload: TableCommitPayload,
     ) => {
       clearSchemaError();
-      let currentTableName = table.name;
-      const canRename = !table.isSystem && !table.isView;
-
       try {
-        // 1. Table rename
-        const trimmedNextName = payload.nextName?.trim();
-        if (trimmedNextName && trimmedNextName !== table.name) {
-          if (!canRename) {
-            throw new Error(`Cannot rename system table "${table.name}".`);
-          }
-          const updated = await renameTable(table.name, trimmedNextName);
-          renameErdPosition(table.name, updated.name);
-          currentTableName = updated.name;
+        const finalTableName = await commitErdTableChanges({
+          table,
+          initialColumns,
+          nextName: payload.nextName,
+          nextColumns: payload.nextColumns,
+          nextIndexes: payload.nextIndexes,
+        });
+
+        if (finalTableName !== table.name) {
+          renameErdPosition(table.name, finalTableName);
           if (selectedTable === table.name) {
-            onSelectTable(updated.name);
-          }
-        }
-
-        // 2. Column diffs (add, update, delete) + index flags
-        if (payload.nextColumns) {
-          const indexedNames = new Set<string>();
-          if (payload.nextIndexes) {
-            for (const idx of payload.nextIndexes) {
-              for (const fieldName of parseIndexFields(idx.fields)) {
-                indexedNames.add(fieldName);
-              }
-            }
-          }
-
-          const initialById = new Map(initialColumns.map((col) => [col.id, col]));
-          const nextById = new Map(payload.nextColumns.map((col) => [col.id, col]));
-
-          // Delete removed columns (never delete PK)
-          for (const orig of initialColumns) {
-            if (orig.keyKind === 'pk') {
-              continue;
-            }
-            if (!nextById.has(orig.id)) {
-              await deleteField(currentTableName, orig.name, { confirmDelete: true });
-            }
-          }
-
-          // Add or update columns
-          for (const nextCol of payload.nextColumns) {
-            const nextColName = nextCol.name.trim();
-            if (!nextColName) {
-              continue;
-            }
-            const nextIndexed =
-              nextCol.keyKind === 'pk' ||
-              (payload.nextIndexes ? indexedNames.has(nextColName) : nextCol.indexed);
-            const orig = initialById.get(nextCol.id);
-
-            if (!orig) {
-              await createField(currentTableName, {
-                name: nextColName,
-                type: erdTypeToManagedFieldType(nextCol.type),
-                nullable: nextCol.optional,
-                indexed: nextIndexed,
-              });
-              continue;
-            }
-
-            if (orig.keyKind === 'pk') {
-              continue;
-            }
-
-            const patch: UpdateFieldRequest = {};
-            if (nextColName !== orig.name) {
-              patch.newName = nextColName;
-            }
-            if (nextCol.type !== orig.type) {
-              patch.type = erdTypeToManagedFieldType(nextCol.type);
-            }
-            if (nextCol.optional !== orig.optional) {
-              patch.nullable = nextCol.optional;
-            }
-            if (nextIndexed !== orig.indexed) {
-              patch.indexed = nextIndexed;
-            }
-
-            if (Object.keys(patch).length > 0) {
-              await updateField(currentTableName, orig.name, patch);
-            }
+            onSelectTable(finalTableName);
           }
         }
 
@@ -681,6 +494,11 @@ function SchemaCanvasInner({
     }
   }, [filteredTables, erdPositions, resolvedPositions, setErdPositions]);
 
+  const fkTargetOptions = useMemo(
+    () => getEligibleFkTargetOptions(visibleTables),
+    [visibleTables],
+  );
+
   const computedNodes = useMemo<ErdTableFlowNode[]>(() => {
     return filteredTables.map((table, index) => {
       const pos = Object.hasOwn(resolvedPositions, table.name)
@@ -695,6 +513,7 @@ function SchemaCanvasInner({
         data: {
           table,
           erdColumns: buildErdColumns(table),
+          fkTargetOptions,
           isSelected: selectedTable === table.name,
           onOpenTableData,
           onCommitTableChanges: handleCommitTableChanges,
@@ -703,6 +522,7 @@ function SchemaCanvasInner({
     });
   }, [
     filteredTables,
+    fkTargetOptions,
     resolvedPositions,
     selectedTable,
     onOpenTableData,

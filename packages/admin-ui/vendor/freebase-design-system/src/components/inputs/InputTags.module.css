@@ -17,6 +17,15 @@
   border-color: var(--interactive-border);
 }
 
+.small {
+  min-height: 30px;
+  padding: 3px 8px;
+  gap: 4px;
+  border-width: 1px;
+  border-radius: var(--radius-sm);
+  box-sizing: border-box;
+}
+
 .input {
   flex: 1;
   min-width: 60px;
@@ -27,6 +36,11 @@
   font-size: var(--font-size-sm);
   color: var(--fg-default);
   padding: 2px 0;
+}
+
+.inputSmall {
+  font-size: var(--font-size-xs);
+  padding: 1px 0;
 }
 
 .input::placeholder {

@@ -27,8 +27,8 @@ import { fetchSchema } from '../api/schema';
 import type { ManagedTableMetadata } from '../api/types';
 import { SchemaInspectorPane } from '../components/displays/SchemaInspectorPane';
 import { DataRowFormDrawer } from '../components/widgets/DataRowFormDrawer';
-import { SchemaCreateTableModal } from '../components/inputs/SchemaCreateTableModal';
 import { SchemaRelationshipModal } from '../components/inputs/SchemaRelationshipModal';
+import { ErdTableEditorModal } from '../components/widgets/ErdTableEditorModal';
 import { AdminAppShell } from '../components/shells/AdminAppShell';
 import { DataExplorerWidget } from '../components/widgets/DataExplorerWidget';
 import { SchemaCanvasWidget } from '../components/widgets/SchemaCanvasWidget';
@@ -461,9 +461,11 @@ export function SchemaPage({
         />
       </AdminAppShell>
 
-      <SchemaCreateTableModal
+      <ErdTableEditorModal
         open={createTableModalOpen}
         onOpenChange={setCreateTableModalOpen}
+        allTables={allTables}
+        mode="create-table"
         onCreated={async (created) => {
           await invalidateSchema();
           onSelectTable(created.name);

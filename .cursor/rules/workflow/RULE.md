@@ -17,7 +17,7 @@ alwaysApply: true
   - Share a concise plan and wait for approval on non-trivial work.
   - Use `TodoWrite` for multi-step coding tasks; break work into small, testable increments.
   - Delegate bulk edits, refactors, or doc/test sweeps to subagents when helpful.
-  - Commit implementation atomically.
+- **Always commit your work atomically.**
 - **Branch & GitHub hygiene**
   - Work on a feature branch and open a PR — don't push directly to `main` unless asked.
   - **Never delete anything on GitHub** — only delete local branches; leave remote cleanup to the user.

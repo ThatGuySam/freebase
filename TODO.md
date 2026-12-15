@@ -58,8 +58,7 @@ AI Instructions:
   - [ ] "Request access" flow on invite-only login (emails an admin)
   - [ ] Full login card redesign polish
 - [ ] Content — table-style data browsing & editing
-  - [x] Click-to-edit inline cells & shared column read-only locks (`ui_config` on `system_tables`)
-- [x] File management
+- [ ] File management
 - [ ] Users
 - [ ] Roles and Policies
 - [ ] Webhooks

@@ -44,7 +44,7 @@ import type {
 } from '../../api/types';
 import { DataCellValue, formatScalarValue } from '../displays/DataCellValue';
 import { DataCellMenu } from '../inputs/DataCellMenu';
-import { DataColumnModal } from '../inputs/DataColumnModal';
+import { ErdTableEditorModal } from './ErdTableEditorModal';
 import { isColumnWritableInForm, isHiddenColumn } from './DataRowFormDrawer';
 import { InlineCellEditor } from '../inputs/InlineCellEditor';
 import styles from './DataExplorerWidget.module.css';
@@ -990,17 +990,17 @@ export function DataExplorerWidget({
         side="bottom"
         content={
           canManageColumns
-            ? 'Add column'
+            ? 'Edit table'
             : table.isView
               ? 'Views are read-only'
-              : 'Columns cannot be added to this system table'
+              : 'This system table cannot be edited'
         }
       >
         <IconButton
           icon="columns-3"
           size="sm"
           variant="ghost"
-          label="Add column"
+          label="Edit table"
           disabled={!canManageColumns}
           onClick={() => setColumnModalState({ mode: 'create' })}
         />
@@ -1234,7 +1234,7 @@ export function DataExplorerWidget({
       </ModuleWorkspace>
 
       {columnModalState ? (
-        <DataColumnModal
+        <ErdTableEditorModal
           open
           onOpenChange={(nextOpen) => {
             if (!nextOpen) {
