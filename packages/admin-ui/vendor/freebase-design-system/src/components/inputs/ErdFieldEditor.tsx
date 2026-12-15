@@ -5,6 +5,7 @@ import { Chip } from "../primitives/Chip";
 import { IconButton } from "../primitives/IconButton";
 import { Text } from "../primitives/Text";
 import { Tooltip } from "../primitives/Tooltip";
+import { InputTags } from "./InputTags";
 import {
   ErdFieldRow,
   normalizeErdType,
@@ -439,17 +440,24 @@ export function ErdFieldEditor({
               <Text size="xs" color="subdued">
                 Enum values
               </Text>
-              <Input
+              <InputTags
                 small
-                value={(column.enumValues ?? []).join(", ")}
-                placeholder="draft, published, archived"
-                aria-label="Enum values"
-                onChange={(e) => {
-                  const vals = e.target.value
-                    .split(",")
-                    .map((s) => s.trim())
-                    .filter(Boolean);
-                  onChange({ enumValues: vals });
+                value={column.enumValues ?? []}
+                placeholder="Type option and press Enter…"
+                ariaLabel="Enum values"
+                onChange={(vals) => {
+                  const currentDefault = normalizeEnumDefault(
+                    column.defaultValue,
+                    column.enumValues ?? [],
+                  );
+                  const shouldClearDefault =
+                    Boolean(currentDefault) && !vals.includes(currentDefault);
+                  onChange({
+                    enumValues: vals,
+                    ...(shouldClearDefault
+                      ? { defaultValue: null, clearDefault: !column.isNew }
+                      : {}),
+                  });
                 }}
               />
             </div>
