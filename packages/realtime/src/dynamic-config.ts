@@ -1,4 +1,4 @@
-import { matchAllowedTarget, type AllowedTargetRule } from './config.js';
+import { inferTargetKind, matchAllowedTarget, type AllowedTargetRule } from './config.js';
 import type { FreebaseClient } from './freebase-client.js';
 import type { ParsedRoom } from './room-name.js';
 
@@ -25,6 +25,7 @@ export class DynamicTargetManager {
 
   private dynamicRules: readonly AllowedTargetRule[] = [];
   private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private isRefreshing = false;
 
   constructor(options: DynamicTargetManagerOptions) {
     this.staticRules = [...options.staticRules];
@@ -45,11 +46,13 @@ export class DynamicTargetManager {
     const merged = new Map<string, AllowedTargetRule>();
 
     for (const rule of this.staticRules) {
-      merged.set(rule.target, rule);
+      const kind = rule.targetKind ?? inferTargetKind(rule.target);
+      merged.set(`${kind}:${rule.target}`, rule);
     }
 
     for (const rule of this.dynamicRules) {
-      merged.set(rule.target, rule);
+      const kind = rule.targetKind ?? inferTargetKind(rule.target);
+      merged.set(`${kind}:${rule.target}`, rule);
     }
 
     return Array.from(merged.values());
@@ -60,10 +63,15 @@ export class DynamicTargetManager {
   }
 
   async refreshNow(): Promise<void> {
-    if (this.configTable === undefined || this.serviceToken === undefined) {
+    if (
+      this.configTable === undefined ||
+      this.serviceToken === undefined ||
+      this.isRefreshing
+    ) {
       return;
     }
 
+    this.isRefreshing = true;
     try {
       const fetched = await this.freebaseClient.fetchDynamicTargets(
         this.configTable,
@@ -72,6 +80,8 @@ export class DynamicTargetManager {
       this.dynamicRules = fetched;
     } catch (error: unknown) {
       this.onError?.(error);
+    } finally {
+      this.isRefreshing = false;
     }
   }
 

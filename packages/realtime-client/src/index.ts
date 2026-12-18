@@ -65,13 +65,50 @@ export interface RealtimeRoomConnection {
 
 const DEFAULT_REFRESH_BUFFER_MS = 60_000;
 const MIN_REFRESH_DELAY_MS = 1_000;
+const SAME_TOKEN_BACKOFF_MS = 5_000;
+const RECONNECT_FALLBACK_MS = 2_000;
+const INVALID_SEGMENT_PATTERN = /[:/\\\s]/;
+
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function validateRoomSegment(value: string, fieldName: string): string {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new Error(
+      `Invalid realtime room target: "${fieldName}" must be a non-empty string`,
+    );
+  }
+
+  if (
+    INVALID_SEGMENT_PATTERN.test(value) ||
+    value.includes('..') ||
+    hasControlChar(value)
+  ) {
+    throw new Error(
+      `Invalid realtime room target: "${fieldName}" contains disallowed characters`,
+    );
+  }
+
+  return value;
+}
 
 export function formatRealtimeRoomName(target: RealtimeRoomTarget): string {
   if (target.type === 'table') {
-    return `table:${target.table}:${target.id}:${target.column}`;
+    const table = validateRoomSegment(target.table, 'table');
+    const id = validateRoomSegment(target.id, 'id');
+    const column = validateRoomSegment(target.column, 'column');
+    return `table:${table}:${id}:${column}`;
   }
 
-  return `file:${target.id}`;
+  const id = validateRoomSegment(target.id, 'id');
+  return `file:${id}`;
 }
 
 export function decodeJwtExpiryMs(token: string): number | null {
@@ -151,15 +188,22 @@ export function connectRealtimeRoom(
   options: ConnectRealtimeRoomOptions,
 ): RealtimeRoomConnection {
   const roomName = formatRealtimeRoomName(options.target);
+  const ownsDoc = options.doc === undefined;
   const doc = options.doc ?? new Y.Doc();
   const refreshBufferMs = options.refreshBufferMs ?? DEFAULT_REFRESH_BUFFER_MS;
 
   let destroyed = false;
   let hasConnectedOnce = false;
+  let currentStatus: WebSocketStatus = WebSocketStatus.Disconnected;
+  let lastEmittedStatus: RealtimeConnectionStatus | null = null;
   let isRefreshing = false;
+  let awaitingReconnect = false;
+  let lastToken: string | null = null;
   let cachedToken: string | null = null;
   let lastReadOnly: boolean | null = null;
   let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+  let reconnectFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingDisconnectResolve: (() => void) | null = null;
 
   const isDestroyed = (): boolean => destroyed;
 
@@ -170,12 +214,47 @@ export function connectRealtimeRoom(
     }
   };
 
+  const clearPendingReconnect = (): void => {
+    awaitingReconnect = false;
+    if (reconnectFallbackTimer !== null) {
+      clearTimeout(reconnectFallbackTimer);
+      reconnectFallbackTimer = null;
+    }
+    if (pendingDisconnectResolve !== null) {
+      const resolve = pendingDisconnectResolve;
+      pendingDisconnectResolve = null;
+      resolve();
+    }
+  };
+
   const emitReadOnly = (isReadOnly: boolean): void => {
     if (lastReadOnly === isReadOnly) {
       return;
     }
     lastReadOnly = isReadOnly;
     options.onReadOnly?.(isReadOnly);
+  };
+
+  const emitStatus = (nextStatus: RealtimeConnectionStatus): void => {
+    if (lastEmittedStatus === nextStatus) {
+      return;
+    }
+    lastEmittedStatus = nextStatus;
+    options.onStatus?.(nextStatus);
+  };
+
+  const scheduleRefreshIn = (delayMs: number): void => {
+    clearRefreshTimer();
+    if (destroyed) {
+      return;
+    }
+
+    refreshTimer = setTimeout(() => {
+      void refreshToken().catch((error: unknown) => {
+        const reason = error instanceof Error ? error.message : 'Token refresh failed';
+        options.onAuthError?.(reason);
+      });
+    }, delayMs);
   };
 
   const scheduleTokenRefresh = (token: string): void => {
@@ -190,24 +269,39 @@ export function connectRealtimeRoom(
       return;
     }
 
-    refreshTimer = setTimeout(() => {
-      void refreshToken().catch((error: unknown) => {
-        const reason = error instanceof Error ? error.message : 'Token refresh failed';
-        options.onAuthError?.(reason);
-      });
-    }, delayMs);
+    scheduleRefreshIn(delayMs);
   };
 
   const resolveToken = async (): Promise<string> => {
     if (cachedToken !== null) {
       const token = cachedToken;
       cachedToken = null;
+      lastToken = token;
       return token;
     }
 
     const token = await Promise.resolve(options.getToken());
+    lastToken = token;
     scheduleTokenRefresh(token);
     return token;
+  };
+
+  const triggerReconnect = (): void => {
+    if (!awaitingReconnect) {
+      return;
+    }
+
+    clearPendingReconnect();
+    if (isDestroyed()) {
+      return;
+    }
+
+    queueMicrotask(() => {
+      if (isDestroyed()) {
+        return;
+      }
+      void provider.connect();
+    });
   };
 
   const providerConfig: HocuspocusProviderConfiguration = {
@@ -216,18 +310,23 @@ export function connectRealtimeRoom(
     document: doc,
     token: () => resolveToken(),
     onStatus: ({ status }) => {
+      currentStatus = status;
+
       if (status === WebSocketStatus.Connected) {
         hasConnectedOnce = true;
-        options.onStatus?.('connected');
+        emitStatus('connected');
         return;
       }
 
       if (status === WebSocketStatus.Connecting) {
-        options.onStatus?.(hasConnectedOnce ? 'reconnecting' : 'connecting');
+        emitStatus(hasConnectedOnce ? 'reconnecting' : 'connecting');
         return;
       }
 
-      options.onStatus?.('disconnected');
+      emitStatus('disconnected');
+      if (awaitingReconnect) {
+        triggerReconnect();
+      }
     },
     onAuthenticated: ({ scope }) => {
       emitReadOnly(scope === 'readonly');
@@ -267,10 +366,46 @@ export function connectRealtimeRoom(
         return;
       }
 
+      if (lastToken !== null && freshToken === lastToken) {
+        const expiresAtMs = decodeJwtExpiryMs(freshToken);
+        const nowMs = Date.now();
+        if (expiresAtMs !== null && expiresAtMs <= nowMs) {
+          options.onAuthError?.('Token expired and refresh returned the same token');
+          scheduleRefreshIn(SAME_TOKEN_BACKOFF_MS);
+          return;
+        }
+
+        if (expiresAtMs !== null && expiresAtMs - refreshBufferMs <= nowMs) {
+          scheduleRefreshIn(SAME_TOKEN_BACKOFF_MS);
+          return;
+        }
+
+        scheduleTokenRefresh(freshToken);
+        return;
+      }
+
+      lastToken = freshToken;
       cachedToken = freshToken;
       scheduleTokenRefresh(freshToken);
+
+      if (currentStatus === WebSocketStatus.Disconnected) {
+        void provider.connect();
+        return;
+      }
+
+      clearPendingReconnect();
+      awaitingReconnect = true;
+
+      const waitForDisconnect = new Promise<void>((resolve) => {
+        pendingDisconnectResolve = resolve;
+      });
+
+      reconnectFallbackTimer = setTimeout(() => {
+        triggerReconnect();
+      }, RECONNECT_FALLBACK_MS);
+
       provider.disconnect();
-      void provider.connect();
+      await waitForDisconnect;
     } finally {
       isRefreshing = false;
     }
@@ -287,9 +422,16 @@ export function connectRealtimeRoom(
     getPeers: (): RealtimePeerState[] => getConnectedPeers(awareness),
     refreshToken,
     destroy: (): void => {
+      if (destroyed) {
+        return;
+      }
       destroyed = true;
       clearRefreshTimer();
+      clearPendingReconnect();
       provider.destroy();
+      if (ownsDoc) {
+        doc.destroy();
+      }
     },
   };
 }

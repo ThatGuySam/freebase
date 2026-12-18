@@ -1,12 +1,14 @@
 import { isSafeRoomSegment, toTargetKey, type ParsedRoom } from './room-name.js';
 
-export type DocumentFormat = 'text' | 'json' | 'richtext';
+export type DocumentFormat = 'text' | 'json' | 'richtext' | (string & {});
 export type StorageDriver = 'local' | 's3';
+export type TargetKind = 'table' | 'file';
 
 export interface AllowedTargetRule {
   readonly target: string;
   readonly format: DocumentFormat;
   readonly enabled: boolean;
+  readonly targetKind?: TargetKind;
   readonly maxUsers?: number;
 }
 
@@ -42,14 +44,29 @@ export interface RealtimeConfig {
 
 export type RealtimeConfigOverrides = Partial<RealtimeConfig>;
 
-const VALID_FORMATS: ReadonlySet<string> = new Set<DocumentFormat>([
-  'text',
-  'json',
-  'richtext',
-]);
+export function isDocumentFormat(value: string): boolean {
+  return isSafeRoomSegment(value);
+}
 
-export function isDocumentFormat(value: string): value is DocumentFormat {
-  return VALID_FORMATS.has(value);
+export function inferTargetKind(target: string): TargetKind {
+  if (target === 'files:*' || target === 'file:*' || target.startsWith('file:')) {
+    return 'file';
+  }
+  return 'table';
+}
+
+export function normalizeOrigin(raw: string): string {
+  const trimmed = raw.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid origin "${trimmed}" in CORS_ORIGINS`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`CORS_ORIGINS entry "${trimmed}" must use http or https protocol`);
+  }
+  return parsed.origin;
 }
 
 function normalizeOptionalString(value: string | undefined): string | undefined {
@@ -124,10 +141,10 @@ function parseCorsOrigins(raw: string | undefined): '*' | readonly string[] {
   if (origins.includes('*')) {
     return '*';
   }
-  return origins;
+  return origins.map((entry) => normalizeOrigin(entry));
 }
 
-function isValidTargetPattern(target: string): boolean {
+export function isValidTargetPattern(target: string): boolean {
   const parts = target.split(':');
   if (parts.length !== 2) {
     return false;
@@ -173,7 +190,7 @@ export function parseAllowedTargets(
     }
     if (!isDocumentFormat(format)) {
       throw new Error(
-        `Invalid format "${format}" in REALTIME_ALLOWED_TARGETS: expected text, json, or richtext`,
+        `Invalid format "${format}" in REALTIME_ALLOWED_TARGETS: expected a safe format identifier`,
       );
     }
 
@@ -181,6 +198,7 @@ export function parseAllowedTargets(
       target,
       format,
       enabled: true,
+      targetKind: inferTargetKind(target),
     });
   }
 
@@ -213,6 +231,9 @@ export function loadRealtimeConfig(
 
   const configTable =
     overrides.configTable ?? normalizeOptionalString(env.FREEBASE_CONFIG_TABLE);
+  if (configTable !== undefined && !isSafeRoomSegment(configTable)) {
+    throw new Error(`Invalid FREEBASE_CONFIG_TABLE "${configTable}"`);
+  }
   const serviceToken =
     overrides.serviceToken ?? normalizeOptionalString(env.FREEBASE_SERVICE_TOKEN);
 
@@ -221,7 +242,12 @@ export function loadRealtimeConfig(
 
   const port = overrides.port ?? parseIntInRange(env.PORT, 3001, 'PORT', 0, 65535);
   const host = overrides.host ?? normalizeOptionalString(env.HOST) ?? '0.0.0.0';
-  const corsOrigins = overrides.corsOrigins ?? parseCorsOrigins(env.CORS_ORIGINS);
+  const corsOrigins =
+    overrides.corsOrigins !== undefined
+      ? overrides.corsOrigins === '*'
+        ? '*'
+        : overrides.corsOrigins.map((entry) => normalizeOrigin(entry))
+      : parseCorsOrigins(env.CORS_ORIGINS);
 
   const maxConnections =
     overrides.maxConnections ??
@@ -344,32 +370,37 @@ export function matchAllowedTarget(
     return null;
   }
 
+  const getRuleKind = (rule: AllowedTargetRule): TargetKind =>
+    rule.targetKind ?? inferTargetKind(rule.target);
+
   if (room.type === 'table') {
+    const tableRules = enabledRules.filter((rule) => getRuleKind(rule) === 'table');
     const exactKey = toTargetKey(room);
-    const exact = enabledRules.find((rule) => rule.target === exactKey);
+    const exact = tableRules.find((rule) => rule.target === exactKey);
     if (exact !== undefined) {
       return exact;
     }
 
     const tableWildcard = `${room.table}:*`;
-    const wildcard = enabledRules.find((rule) => rule.target === tableWildcard);
+    const wildcard = tableRules.find((rule) => rule.target === tableWildcard);
     if (wildcard !== undefined) {
       return wildcard;
     }
 
-    const globalWildcard = enabledRules.find((rule) => rule.target === '*:*');
+    const globalWildcard = tableRules.find((rule) => rule.target === '*:*');
     return globalWildcard ?? null;
   }
 
   // File rooms: match exact file:<id> / files:<id>, then files:* / file:*
-  const exactFile = enabledRules.find(
+  const fileRules = enabledRules.filter((rule) => getRuleKind(rule) === 'file');
+  const exactFile = fileRules.find(
     (rule) => rule.target === `file:${room.id}` || rule.target === `files:${room.id}`,
   );
   if (exactFile !== undefined) {
     return exactFile;
   }
 
-  const fileWildcard = enabledRules.find(
+  const fileWildcard = fileRules.find(
     (rule) => rule.target === 'files:*' || rule.target === 'file:*',
   );
   return fileWildcard ?? null;

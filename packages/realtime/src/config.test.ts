@@ -61,10 +61,15 @@ describe('config', () => {
 
       expect(config.freebaseUrl).toBe('https://api.example.com');
       expect(config.allowedTargets).toEqual([
-        { target: 'posts:body', format: 'text', enabled: true },
-        { target: 'docs:content', format: 'richtext', enabled: true },
-        { target: 'files:*', format: 'text', enabled: true },
-        { target: 'configs:data', format: 'json', enabled: true },
+        { target: 'posts:body', format: 'text', enabled: true, targetKind: 'table' },
+        {
+          target: 'docs:content',
+          format: 'richtext',
+          enabled: true,
+          targetKind: 'table',
+        },
+        { target: 'files:*', format: 'text', enabled: true, targetKind: 'file' },
+        { target: 'configs:data', format: 'json', enabled: true, targetKind: 'table' },
       ]);
       expect(config.port).toBe(4000);
       expect(config.host).toBe('127.0.0.1');
@@ -104,9 +109,27 @@ describe('config', () => {
       expect(() =>
         loadRealtimeConfig({
           FREEBASE_URL: 'http://localhost:3000',
-          REALTIME_ALLOWED_TARGETS: 'posts:body:xml',
+          REALTIME_ALLOWED_TARGETS: 'posts:body:../bad',
         }),
       ).toThrow();
+      expect(() =>
+        loadRealtimeConfig({
+          FREEBASE_URL: 'http://localhost:3000',
+          FREEBASE_CONFIG_TABLE: '../secrets',
+        }),
+      ).toThrow('FREEBASE_CONFIG_TABLE');
+      expect(() =>
+        loadRealtimeConfig({
+          FREEBASE_URL: 'http://localhost:3000',
+          FREEBASE_CONFIG_TABLE: 'a/b',
+        }),
+      ).toThrow('FREEBASE_CONFIG_TABLE');
+      expect(() =>
+        loadRealtimeConfig({
+          FREEBASE_URL: 'http://localhost:3000',
+          CORS_ORIGINS: 'not-a-url',
+        }),
+      ).toThrow('CORS_ORIGINS');
       expect(() =>
         loadRealtimeConfig({
           FREEBASE_URL: 'http://localhost:3000',
@@ -132,8 +155,30 @@ describe('config', () => {
   describe('parseAllowedTargets', () => {
     it('rejects malformed entries', () => {
       expect(() => parseAllowedTargets('invalid')).toThrow();
-      expect(() => parseAllowedTargets('posts:body:unknown')).toThrow();
+      expect(() => parseAllowedTargets('posts:body:bad format')).toThrow();
       expect(() => parseAllowedTargets('../posts:body:text')).toThrow();
+    });
+
+    it('accepts custom safe codec format identifiers', () => {
+      expect(parseAllowedTargets('posts:body:custom_xml')).toEqual([
+        {
+          target: 'posts:body',
+          format: 'custom_xml',
+          enabled: true,
+          targetKind: 'table',
+        },
+      ]);
+    });
+
+    it('normalizes CORS_ORIGINS entries via URL origin', () => {
+      const config = loadRealtimeConfig({
+        FREEBASE_URL: 'http://localhost:3000',
+        CORS_ORIGINS: 'https://App.Example.com:443/path, http://localhost:5173/',
+      });
+      expect(config.corsOrigins).toEqual([
+        'https://app.example.com',
+        'http://localhost:5173',
+      ]);
     });
   });
 
@@ -185,6 +230,21 @@ describe('config', () => {
       }
       if (unknownRoom !== null) {
         expect(matchAllowedTarget(unknownRoom, rules)).toBeNull();
+      }
+    });
+
+    it('does not match files:* rule against a Postgres table named files', () => {
+      const filesTableRoom = parseRoomName('table:files:1:body');
+      const fileRoom = parseRoomName('file:1');
+      expect(filesTableRoom).not.toBeNull();
+      expect(fileRoom).not.toBeNull();
+
+      const parsedRules = parseAllowedTargets('files:*:text');
+      if (filesTableRoom !== null) {
+        expect(matchAllowedTarget(filesTableRoom, parsedRules)).toBeNull();
+      }
+      if (fileRoom !== null) {
+        expect(matchAllowedTarget(fileRoom, parsedRules)?.format).toBe('text');
       }
     });
   });

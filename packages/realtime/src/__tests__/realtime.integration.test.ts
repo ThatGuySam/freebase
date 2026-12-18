@@ -5,17 +5,21 @@ import {
   type Server,
   type ServerResponse,
 } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import { createConnection, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
 import {
   connectRealtimeRoom,
-  type RealtimeConnectionStatus,
   type RealtimeRoomConnection,
 } from '../../../realtime-client/src/index.js';
-import { loadRealtimeConfig, type AllowedTargetRule } from '../config.js';
+import { createDefaultCodecRegistry, type CodecRegistry } from '../codecs/index.js';
+import {
+  loadRealtimeConfig,
+  parseAllowedTargets,
+  type AllowedTargetRule,
+} from '../config.js';
 import { createRealtimeServer, type RealtimeServerInstance } from '../server.js';
 import { createLocalStorageAdapter } from '../storage/local-storage.js';
 
@@ -51,6 +55,7 @@ interface MockFreebaseServer {
   readonly patchHistory: MockFreebasePatchRecord[];
   healthy: boolean;
   supportPutFileContent: boolean;
+  wrapRowResponsesInDataEnvelope: boolean;
   close(): Promise<void>;
 }
 
@@ -100,6 +105,7 @@ async function startMockFreebaseServer(): Promise<MockFreebaseServer> {
     patchHistory,
     healthy: true,
     supportPutFileContent: false,
+    wrapRowResponsesInDataEnvelope: false,
     close: async () => {
       await new Promise<void>((resolve, reject) => {
         server.close((err) => {
@@ -277,7 +283,7 @@ async function startMockFreebaseServer(): Promise<MockFreebaseServer> {
             sendJson(res, 404, { error: 'Not found' });
             return;
           }
-          sendJson(res, 200, row);
+          sendJson(res, 200, state.wrapRowResponsesInDataEnvelope ? { data: row } : row);
           return;
         }
 
@@ -410,6 +416,7 @@ describe('realtime server end-to-end integration', () => {
   async function bootServer(
     overrides: Partial<{
       allowedTargets: readonly AllowedTargetRule[];
+      codecRegistry: CodecRegistry;
       saveDebounceMs: number;
       saveMaxWaitMs: number;
       authRecheckMs: number;
@@ -449,6 +456,9 @@ describe('realtime server end-to-end integration', () => {
 
     const server = await createRealtimeServer({
       config,
+      ...(overrides.codecRegistry !== undefined
+        ? { codecRegistry: overrides.codecRegistry }
+        : {}),
       logger: () => {
         // Silence structured logs during integration tests.
       },
@@ -631,18 +641,18 @@ describe('realtime server end-to-end integration', () => {
     const server = await bootServer({ authRecheckMs: 1_000 });
     const target = { type: 'table' as const, table: 'posts', id: '42', column: 'body' };
 
-    const statuses: RealtimeConnectionStatus[] = [];
+    let closedByServer = false;
     const client = trackClient(
       connectRealtimeRoom({
         url: server.wsUrl,
         target,
         getToken: () => 'token-human-1',
         WebSocketPolyfill: WebSocket,
-        onStatus: (status) => {
-          statuses.push(status);
-        },
       }),
     );
+    client.provider.on('close', () => {
+      closedByServer = true;
+    });
 
     await waitFor(() => client.doc.getText('content').toJSON() === 'Hello');
     expect(server.getStats().connections).toBe(1);
@@ -650,11 +660,10 @@ describe('realtime server end-to-end integration', () => {
     // Revoke token in Freebase.
     mockFreebase.tokens.delete('token-human-1');
 
-    // Periodic re-check should kick the client out.
-    await waitFor(() => server.getStats().connections === 0, 5_000);
-    expect(statuses.includes('disconnected') || statuses.includes('reconnecting')).toBe(
-      true,
-    );
+    // Periodic re-check should kick the client out of the room cleanly.
+    await waitFor(() => server.getStats().connections === 0 && closedByServer, 5_000);
+    expect(server.getStats().connections).toBe(0);
+    expect(closedByServer).toBe(true);
   });
 
   it('falls back to FREEBASE_SERVICE_TOKEN when the writer token expires before auto-save', async () => {
@@ -852,5 +861,163 @@ describe('realtime server end-to-end integration', () => {
     const storage = createLocalStorageAdapter({ storageDir });
     const persisted = await storage.loadState('table:posts:42:body');
     expect(persisted).not.toBeNull();
+  });
+
+  it('round-trips a column literally named "data" without envelope corruption', async () => {
+    mockFreebase.wrapRowResponsesInDataEnvelope = true;
+    mockFreebase.tables.set('docs', new Map([['1', { id: '1', data: 'Original data' }]]));
+    mockFreebase.tokens.set('token-docs', {
+      canReadTables: ['docs'],
+      canPatchTables: ['docs'],
+      canReadFiles: false,
+      canWriteFiles: false,
+    });
+
+    const server = await bootServer({
+      allowedTargets: parseAllowedTargets('docs:data:text'),
+      saveDebounceMs: 120,
+      saveMaxWaitMs: 400,
+    });
+
+    const client = trackClient(
+      connectRealtimeRoom({
+        url: server.wsUrl,
+        target: { type: 'table', table: 'docs', id: '1', column: 'data' },
+        getToken: () => 'token-docs',
+        WebSocketPolyfill: WebSocket,
+      }),
+    );
+
+    await waitFor(() => client.doc.getText('content').toJSON() === 'Original data');
+    client.doc.getText('content').insert(13, ' updated');
+
+    await waitFor(
+      () => mockFreebase.tables.get('docs')?.get('1')?.data === 'Original data updated',
+    );
+    expect(mockFreebase.tables.get('docs')?.get('1')?.data).toBe('Original data updated');
+  });
+
+  it('does NOT fall back to FREEBASE_SERVICE_TOKEN when Freebase returns 403 on save', async () => {
+    const server = await bootServer({
+      saveDebounceMs: 250,
+      saveMaxWaitMs: 500,
+      serviceToken: 'freebase_service_token',
+    });
+    const target = { type: 'table' as const, table: 'posts', id: '42', column: 'body' };
+
+    const writer = trackClient(
+      connectRealtimeRoom({
+        url: server.wsUrl,
+        target,
+        getToken: () => 'token-human-1',
+        WebSocketPolyfill: WebSocket,
+      }),
+    );
+
+    await waitFor(() => writer.doc.getText('content').toJSON() === 'Hello');
+
+    // Downgrade token-human-1 so PATCH returns 403 Forbidden (not 401).
+    mockFreebase.tokens.set('token-human-1', {
+      canReadTables: ['posts'],
+      canPatchTables: [],
+      canReadFiles: false,
+      canWriteFiles: false,
+    });
+
+    writer.doc.getText('content').insert(5, ' denied');
+
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 650);
+    });
+
+    expect(mockFreebase.tables.get('posts')?.get('42')?.body).toBe('Hello');
+    expect(
+      mockFreebase.patchHistory.some((p) => p.token === 'freebase_service_token'),
+    ).toBe(false);
+  });
+
+  it('returns 400 Bad Request instead of crashing on a malformed Host header during WS upgrade', async () => {
+    const server = await bootServer();
+
+    const rawResponse = await new Promise<string>((resolve, reject) => {
+      const socket = createConnection({ host: '127.0.0.1', port: server.port }, () => {
+        socket.write(
+          [
+            'GET /realtime HTTP/1.1',
+            'Host: bad host:notaport',
+            'Upgrade: websocket',
+            'Connection: Upgrade',
+            'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
+            'Sec-WebSocket-Version: 13',
+            '',
+            '',
+          ].join('\r\n'),
+        );
+      });
+
+      let data = '';
+      socket.setEncoding('utf8');
+      socket.on('data', (chunk: string) => {
+        data += chunk;
+      });
+      socket.on('end', () => {
+        resolve(data);
+      });
+      socket.on('error', (err) => {
+        reject(err);
+      });
+    });
+
+    expect(rawResponse).toContain('HTTP/1.1 400 Bad Request');
+
+    // Server must still be healthy after rejecting the malformed upgrade.
+    const healthRes = await fetch(`${server.url}/health`);
+    expect(healthRes.status).toBe(200);
+  });
+
+  it('supports custom codecs registered in CodecRegistry with REALTIME_ALLOWED_TARGETS', async () => {
+    const codecRegistry = createDefaultCodecRegistry();
+    codecRegistry.register({
+      format: 'uppercase',
+      seedFromExternal(doc, value) {
+        const yText = doc.getText('content');
+        yText.delete(0, yText.length);
+        yText.insert(0, typeof value === 'string' ? value.toUpperCase() : '');
+      },
+      exportToExternal(doc) {
+        return doc.getText('content').toJSON().toUpperCase();
+      },
+      seedFromBytes(doc, bytes) {
+        const decoded = new TextDecoder().decode(bytes);
+        this.seedFromExternal(doc, decoded);
+      },
+      exportToBytes(doc) {
+        return new TextEncoder().encode(String(this.exportToExternal(doc)));
+      },
+    });
+
+    const server = await bootServer({
+      allowedTargets: parseAllowedTargets('posts:body:uppercase'),
+      codecRegistry,
+      saveDebounceMs: 120,
+      saveMaxWaitMs: 400,
+    });
+
+    const client = trackClient(
+      connectRealtimeRoom({
+        url: server.wsUrl,
+        target: { type: 'table', table: 'posts', id: '42', column: 'body' },
+        getToken: () => 'token-human-1',
+        WebSocketPolyfill: WebSocket,
+      }),
+    );
+
+    await waitFor(() => client.doc.getText('content').toJSON() === 'HELLO');
+    client.doc.getText('content').insert(5, ' world');
+
+    await waitFor(
+      () => mockFreebase.tables.get('posts')?.get('42')?.body === 'HELLO WORLD',
+    );
+    expect(mockFreebase.tables.get('posts')?.get('42')?.body).toBe('HELLO WORLD');
   });
 });

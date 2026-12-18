@@ -1,4 +1,5 @@
 import * as Y from 'yjs';
+import { isPlainRecord } from '../utils.js';
 import type { DocumentCodec } from './codec-types.js';
 
 const FRAGMENT_NAME = 'default';
@@ -31,8 +32,28 @@ interface DeltaOp {
   readonly attributes?: Readonly<Record<string, unknown>>;
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+const SAFE_LINK_PROTOCOLS = new Set(['http:', 'https:', 'mailto:', 'tel:']);
+
+function sanitizeLinkHref(rawHref: unknown): string | null {
+  if (typeof rawHref !== 'string') {
+    return null;
+  }
+  const trimmed = rawHref.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+  if (trimmed.startsWith('#') || (trimmed.startsWith('/') && !trimmed.startsWith('//'))) {
+    return trimmed;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (SAFE_LINK_PROTOCOLS.has(parsed.protocol.toLowerCase())) {
+      return trimmed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 function isProseMirrorDoc(value: unknown): value is ProseMirrorDoc {
@@ -337,11 +358,10 @@ function renderNodeToHtml(node: ProseMirrorNode): string {
         } else if (mark.type === 'strike') {
           html = `<s>${html}</s>`;
         } else if (mark.type === 'link') {
-          const href =
-            mark.attrs !== undefined && typeof mark.attrs.href === 'string'
-              ? escapeHtml(mark.attrs.href)
-              : '';
-          html = `<a href="${href}">${html}</a>`;
+          const safeHref = sanitizeLinkHref(mark.attrs?.href);
+          if (safeHref !== null) {
+            html = `<a href="${escapeHtml(safeHref)}">${html}</a>`;
+          }
         }
       }
     }

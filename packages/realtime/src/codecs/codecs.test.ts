@@ -101,6 +101,20 @@ describe('codecs', () => {
       jsonCodec.seedFromExternal(arrayDoc, [1, { a: 'b' }]);
       expect(jsonCodec.exportToExternal(arrayDoc)).toEqual([1, { a: 'b' }]);
     });
+
+    it('handles malformed JSON strings and bytes gracefully without throwing', () => {
+      const doc = new Y.Doc();
+      expect(() => {
+        jsonCodec.seedFromExternal(doc, '{not valid json');
+      }).not.toThrow();
+      expect(jsonCodec.exportToExternal(doc)).toEqual({});
+
+      const doc2 = new Y.Doc();
+      expect(() => {
+        jsonCodec.seedFromBytes(doc2, new TextEncoder().encode('{broken'));
+      }).not.toThrow();
+      expect(jsonCodec.exportToExternal(doc2)).toEqual({});
+    });
   });
 
   describe('richtextCodec', () => {
@@ -163,6 +177,66 @@ describe('codecs', () => {
           },
         ],
       });
+    });
+
+    it('strips unsafe link schemes like javascript: in exportRichTextToHtml while keeping safe links', () => {
+      const doc = new Y.Doc();
+      const pmDoc: ProseMirrorDoc = {
+        type: 'doc',
+        content: [
+          {
+            type: 'paragraph',
+            content: [
+              {
+                type: 'text',
+                text: 'Click XSS',
+                marks: [{ type: 'link', attrs: { href: 'javascript:alert(1)' } }],
+              },
+            ],
+          },
+          {
+            type: 'paragraph',
+            content: [
+              {
+                type: 'text',
+                text: 'Data XSS',
+                marks: [
+                  { type: 'link', attrs: { href: 'data:text/html,<script>x</script>' } },
+                ],
+              },
+            ],
+          },
+          {
+            type: 'paragraph',
+            content: [
+              {
+                type: 'text',
+                text: 'Safe Link',
+                marks: [{ type: 'link', attrs: { href: 'https://example.com/docs' } }],
+              },
+            ],
+          },
+          {
+            type: 'paragraph',
+            content: [
+              {
+                type: 'text',
+                text: 'Relative',
+                marks: [{ type: 'link', attrs: { href: '/guide#intro' } }],
+              },
+            ],
+          },
+        ],
+      };
+
+      richtextCodec.seedFromExternal(doc, pmDoc);
+      const html = exportRichTextToHtml(doc);
+      expect(html).not.toContain('javascript:');
+      expect(html).not.toContain('data:text/html');
+      expect(html).toContain('<p>Click XSS</p>');
+      expect(html).toContain('<p>Data XSS</p>');
+      expect(html).toContain('<a href="https://example.com/docs">Safe Link</a>');
+      expect(html).toContain('<a href="/guide#intro">Relative</a>');
     });
   });
 });

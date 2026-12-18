@@ -1,16 +1,25 @@
-import { isDocumentFormat, type AllowedTargetRule } from './config.js';
-import { isSafeRoomSegment, type ParsedRoom } from './room-name.js';
+import { createHash } from 'node:crypto';
+import {
+  inferTargetKind,
+  isDocumentFormat,
+  isValidTargetPattern,
+  type AllowedTargetRule,
+} from './config.js';
+import type { ParsedRoom } from './room-name.js';
+import { isPlainRecord } from './utils.js';
 
-export interface AuthorizeAndLoadResult {
-  readonly allowed: boolean;
-  readonly readOnly: boolean;
-  readonly initialValue: unknown;
-  readonly initialBytes?: Uint8Array;
+export interface VerifyAccessOptions {
+  readonly bypassCache?: boolean;
 }
 
 export interface VerifyAccessResult {
   readonly allowed: boolean;
   readonly readOnly: boolean;
+}
+
+export interface LoadInitialTargetResult {
+  readonly initialValue: unknown;
+  readonly initialBytes?: Uint8Array;
 }
 
 export interface SaveTargetPayload {
@@ -27,11 +36,16 @@ export interface SaveTargetResult {
 
 export interface FreebaseClient {
   checkHealth(): Promise<boolean>;
-  authorizeAndLoadTarget(
+  verifyAccess(
     room: ParsedRoom,
     token: string,
-  ): Promise<AuthorizeAndLoadResult>;
-  verifyAccess(room: ParsedRoom, token: string): Promise<VerifyAccessResult>;
+    options?: VerifyAccessOptions,
+  ): Promise<VerifyAccessResult>;
+  loadInitialTarget(
+    room: ParsedRoom,
+    token: string,
+    maxBytes?: number,
+  ): Promise<LoadInitialTargetResult>;
   saveTarget(
     room: ParsedRoom,
     payload: SaveTargetPayload,
@@ -47,6 +61,7 @@ export interface FreebaseHttpClientOptions {
   readonly baseUrl: string;
   readonly fetchFn?: typeof fetch;
   readonly openApiCacheTtlMs?: number;
+  readonly requestTimeoutMs?: number;
 }
 
 interface OpenApiCacheEntry {
@@ -54,37 +69,30 @@ interface OpenApiCacheEntry {
   readonly expiresAt: number;
 }
 
+interface HttpRequestOptions {
+  readonly method?: string;
+  readonly token?: string;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly body?: RequestInit['body'];
+  readonly acceptJson?: boolean;
+}
+
 const DEFAULT_OPENAPI_CACHE_TTL_MS = 15_000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
 const MAX_OPENAPI_CACHE_ENTRIES = 500;
+const DYNAMIC_TARGETS_PAGE_LIMIT = 500;
+const textDecoder = new TextDecoder('utf-8');
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+function hashTokenForCache(token: string): string {
+  return createHash('sha256').update(token).digest('hex');
 }
 
-function isValidTargetPattern(target: string): boolean {
-  const parts = target.split(':');
-  if (parts.length !== 2) {
-    return false;
-  }
-  const [left, right] = parts;
-  if (left === undefined || right === undefined) {
-    return false;
-  }
-  const leftValid = left === '*' || isSafeRoomSegment(left);
-  const rightValid = right === '*' || isSafeRoomSegment(right);
-  return leftValid && rightValid;
-}
-
-function extractRowRecord(body: unknown, column: string): Record<string, unknown> | null {
+function extractRowRecord(body: unknown): Record<string, unknown> | null {
   if (!isPlainRecord(body)) {
     return null;
   }
-  if (column in body) {
-    return body;
-  }
-  const nestedData = body.data;
-  if (isPlainRecord(nestedData)) {
-    return nestedData;
+  if (isPlainRecord(body.data)) {
+    return body.data;
   }
   return body;
 }
@@ -105,6 +113,31 @@ function extractRowsArray(body: unknown): readonly unknown[] {
     }
   }
   return [];
+}
+
+function extractNextCursor(body: unknown): string | null {
+  if (!isPlainRecord(body) || !isPlainRecord(body.meta)) {
+    return null;
+  }
+  const nextCursor = body.meta.next_cursor;
+  return typeof nextCursor === 'string' && nextCursor.length > 0 ? nextCursor : null;
+}
+
+function checkContentLengthWithinLimit(
+  response: Response,
+  maxBytes: number | undefined,
+): void {
+  if (maxBytes === undefined) {
+    return;
+  }
+  const rawLength = response.headers.get('content-length');
+  if (rawLength === null) {
+    return;
+  }
+  const parsed = Number.parseInt(rawLength, 10);
+  if (Number.isFinite(parsed) && parsed > maxBytes) {
+    throw new Error(`Initial target exceeds maximum document size (${maxBytes} bytes)`);
+  }
 }
 
 function resolveSchemaRef(
@@ -157,7 +190,7 @@ function inspectPatchOperationAllowsColumn(
   }
   const keys = Object.keys(properties);
   if (keys.length === 0) {
-    return true;
+    return false;
   }
   return column in properties;
 }
@@ -218,11 +251,6 @@ function canWriteFileFromOpenApi(spec: Record<string, unknown>): boolean {
     return true;
   }
 
-  const fileUploadPath = paths['/system/files/upload'];
-  if (isPlainRecord(fileUploadPath) && isPlainRecord(fileUploadPath.post)) {
-    return true;
-  }
-
   return false;
 }
 
@@ -230,71 +258,137 @@ export class FreebaseHttpClient implements FreebaseClient {
   private readonly baseUrl: string;
   private readonly fetchFn: typeof fetch;
   private readonly openApiCacheTtlMs: number;
+  private readonly requestTimeoutMs: number;
   private readonly openApiCache = new Map<string, OpenApiCacheEntry>();
 
   constructor(options: FreebaseHttpClientOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, '');
     this.fetchFn = options.fetchFn ?? globalThis.fetch;
     this.openApiCacheTtlMs = options.openApiCacheTtlMs ?? DEFAULT_OPENAPI_CACHE_TTL_MS;
+    this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+  }
+
+  private request(path: string, options: HttpRequestOptions = {}): Promise<Response> {
+    const headers: Record<string, string> = {};
+    if (options.acceptJson !== false) {
+      headers.Accept = 'application/json';
+    }
+    if (options.token !== undefined) {
+      headers.Authorization = `Bearer ${options.token}`;
+    }
+    if (options.headers !== undefined) {
+      Object.assign(headers, options.headers);
+    }
+
+    return this.fetchFn(`${this.baseUrl}${path}`, {
+      method: options.method ?? 'GET',
+      headers,
+      ...(options.body !== undefined ? { body: options.body } : {}),
+      signal: AbortSignal.timeout(this.requestTimeoutMs),
+    });
   }
 
   async checkHealth(): Promise<boolean> {
     try {
-      const response = await this.fetchFn(`${this.baseUrl}/system/health`, {
-        method: 'GET',
-        headers: { Accept: 'application/json' },
-      });
+      const response = await this.request('/system/health');
       return response.ok;
     } catch {
       return false;
     }
   }
 
-  async authorizeAndLoadTarget(
+  async verifyAccess(
     room: ParsedRoom,
     token: string,
-  ): Promise<AuthorizeAndLoadResult> {
-    const trimmedToken = token.trim();
-    if (trimmedToken.length === 0) {
-      return { allowed: false, readOnly: true, initialValue: undefined };
-    }
-
-    if (room.type === 'table') {
-      return this.authorizeAndLoadTable(room.table, room.id, room.column, trimmedToken);
-    }
-
-    return this.authorizeAndLoadFile(room.id, trimmedToken);
-  }
-
-  async verifyAccess(room: ParsedRoom, token: string): Promise<VerifyAccessResult> {
+    options: VerifyAccessOptions = {},
+  ): Promise<VerifyAccessResult> {
     const trimmedToken = token.trim();
     if (trimmedToken.length === 0) {
       return { allowed: false, readOnly: true };
     }
 
     try {
-      const targetUrl =
+      const targetPath =
         room.type === 'table'
-          ? `${this.baseUrl}/${encodeURIComponent(room.table)}/${encodeURIComponent(room.id)}`
-          : `${this.baseUrl}/system/files/${encodeURIComponent(room.id)}`;
+          ? `/${encodeURIComponent(room.table)}/${encodeURIComponent(room.id)}`
+          : `/system/files/${encodeURIComponent(room.id)}`;
 
-      const response = await this.fetchFn(targetUrl, {
-        method: 'GET',
-        headers: {
-          Authorization: `Bearer ${trimmedToken}`,
-          Accept: 'application/json',
-        },
-      });
+      const response = await this.request(targetPath, { token: trimmedToken });
 
       if (!response.ok) {
         return { allowed: false, readOnly: true };
       }
 
-      const canWrite = await this.canWriteTarget(room, trimmedToken, true);
+      const canWrite = await this.canWriteTarget(
+        room,
+        trimmedToken,
+        options.bypassCache ?? true,
+      );
       return { allowed: true, readOnly: !canWrite };
     } catch {
       return { allowed: false, readOnly: true };
     }
+  }
+
+  async loadInitialTarget(
+    room: ParsedRoom,
+    token: string,
+    maxBytes?: number,
+  ): Promise<LoadInitialTargetResult> {
+    const trimmedToken = token.trim();
+    if (trimmedToken.length === 0) {
+      throw new Error('Token is required to load initial target');
+    }
+
+    if (room.type === 'table') {
+      const path = `/${encodeURIComponent(room.table)}/${encodeURIComponent(room.id)}`;
+      const response = await this.request(path, { token: trimmedToken });
+      if (!response.ok) {
+        throw new Error(`Failed to load initial table target: HTTP ${response.status}`);
+      }
+
+      checkContentLengthWithinLimit(response, maxBytes);
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      if (maxBytes !== undefined && bytes.byteLength > maxBytes) {
+        throw new Error(
+          `Initial target exceeds maximum document size (${maxBytes} bytes)`,
+        );
+      }
+
+      const body: unknown = JSON.parse(textDecoder.decode(bytes));
+      const row = extractRowRecord(body);
+      return {
+        initialValue: row !== null ? row[room.column] : undefined,
+      };
+    }
+
+    const contentPath = `/system/files/${encodeURIComponent(room.id)}/content`;
+    const response = await this.request(contentPath, {
+      token: trimmedToken,
+      acceptJson: false,
+    });
+
+    if (response.status === 404) {
+      return {
+        initialValue: undefined,
+        initialBytes: new Uint8Array(0),
+      };
+    }
+
+    if (!response.ok) {
+      throw new Error(`Failed to load initial file target: HTTP ${response.status}`);
+    }
+
+    checkContentLengthWithinLimit(response, maxBytes);
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (maxBytes !== undefined && bytes.byteLength > maxBytes) {
+      throw new Error(`Initial target exceeds maximum document size (${maxBytes} bytes)`);
+    }
+
+    return {
+      initialValue: undefined,
+      initialBytes: bytes,
+    };
   }
 
   async saveTarget(
@@ -308,14 +402,11 @@ export class FreebaseHttpClient implements FreebaseClient {
     }
 
     if (room.type === 'table') {
-      const url = `${this.baseUrl}/${encodeURIComponent(room.table)}/${encodeURIComponent(room.id)}`;
-      const response = await this.fetchFn(url, {
+      const path = `/${encodeURIComponent(room.table)}/${encodeURIComponent(room.id)}`;
+      const response = await this.request(path, {
         method: 'PATCH',
-        headers: {
-          Authorization: `Bearer ${trimmedToken}`,
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
+        token: trimmedToken,
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ [room.column]: payload.value }),
       });
       return { ok: response.ok, status: response.status };
@@ -333,153 +424,74 @@ export class FreebaseHttpClient implements FreebaseClient {
       throw new Error('Service token is required to fetch dynamic targets');
     }
 
-    const url = `${this.baseUrl}/${encodeURIComponent(tableName)}`;
-    const response = await this.fetchFn(url, {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${trimmedToken}`,
-        Accept: 'application/json',
-      },
-    });
-
-    if (!response.ok) {
-      throw new Error(
-        `Failed to fetch dynamic targets from "${tableName}": HTTP ${response.status}`,
-      );
-    }
-
-    const body: unknown = await response.json();
-    const rows = extractRowsArray(body);
     const rules: AllowedTargetRule[] = [];
+    const seenCursors = new Set<string>();
+    let cursor: string | null = null;
 
-    for (const rawRow of rows) {
-      if (!isPlainRecord(rawRow)) {
-        continue;
-      }
+    for (;;) {
+      const query =
+        cursor !== null
+          ? `?limit=${DYNAMIC_TARGETS_PAGE_LIMIT}&after=${encodeURIComponent(cursor)}`
+          : `?limit=${DYNAMIC_TARGETS_PAGE_LIMIT}`;
+      const path = `/${encodeURIComponent(tableName)}${query}`;
 
-      const rawTarget = rawRow.target;
-      const rawFormat = rawRow.format;
-      const rawEnabled = rawRow.enabled;
-      const rawMaxUsers = rawRow.max_users ?? rawRow.maxUsers;
-
-      if (
-        typeof rawTarget !== 'string' ||
-        !isValidTargetPattern(rawTarget.trim()) ||
-        typeof rawFormat !== 'string' ||
-        !isDocumentFormat(rawFormat.trim())
-      ) {
-        continue;
-      }
-
-      const enabled = typeof rawEnabled === 'boolean' ? rawEnabled : true;
-      const maxUsers =
-        typeof rawMaxUsers === 'number' &&
-        Number.isSafeInteger(rawMaxUsers) &&
-        rawMaxUsers >= 1
-          ? rawMaxUsers
-          : undefined;
-
-      rules.push({
-        target: rawTarget.trim(),
-        format: rawFormat.trim() as AllowedTargetRule['format'],
-        enabled,
-        ...(maxUsers !== undefined ? { maxUsers } : {}),
-      });
-    }
-
-    return rules;
-  }
-
-  private async authorizeAndLoadTable(
-    table: string,
-    id: string,
-    column: string,
-    token: string,
-  ): Promise<AuthorizeAndLoadResult> {
-    try {
-      const url = `${this.baseUrl}/${encodeURIComponent(table)}/${encodeURIComponent(id)}`;
-      const response = await this.fetchFn(url, {
-        method: 'GET',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          Accept: 'application/json',
-        },
-      });
-
+      const response = await this.request(path, { token: trimmedToken });
       if (!response.ok) {
-        return { allowed: false, readOnly: true, initialValue: undefined };
+        throw new Error(
+          `Failed to fetch dynamic targets from "${tableName}": HTTP ${response.status}`,
+        );
       }
 
       const body: unknown = await response.json();
-      const row = extractRowRecord(body, column);
-      const initialValue = row !== null ? row[column] : undefined;
+      const rows = extractRowsArray(body);
 
-      const canWrite = await this.canWriteTarget(
-        { type: 'table', table, id, column, raw: `table:${table}:${id}:${column}` },
-        token,
-        false,
-      );
+      for (const rawRow of rows) {
+        if (!isPlainRecord(rawRow)) {
+          continue;
+        }
 
-      return {
-        allowed: true,
-        readOnly: !canWrite,
-        initialValue,
-      };
-    } catch {
-      return { allowed: false, readOnly: true, initialValue: undefined };
-    }
-  }
+        const rawTarget = rawRow.target;
+        const rawFormat = rawRow.format;
+        const rawEnabled = rawRow.enabled;
+        const rawMaxUsers = rawRow.max_users ?? rawRow.maxUsers;
 
-  private async authorizeAndLoadFile(
-    id: string,
-    token: string,
-  ): Promise<AuthorizeAndLoadResult> {
-    try {
-      const metaUrl = `${this.baseUrl}/system/files/${encodeURIComponent(id)}`;
-      const metaResponse = await this.fetchFn(metaUrl, {
-        method: 'GET',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          Accept: 'application/json',
-        },
-      });
+        if (
+          typeof rawTarget !== 'string' ||
+          !isValidTargetPattern(rawTarget.trim()) ||
+          typeof rawFormat !== 'string' ||
+          !isDocumentFormat(rawFormat.trim())
+        ) {
+          continue;
+        }
 
-      if (!metaResponse.ok) {
-        return { allowed: false, readOnly: true, initialValue: undefined };
+        const target = rawTarget.trim();
+        const format = rawFormat.trim();
+        const enabled = typeof rawEnabled === 'boolean' ? rawEnabled : true;
+        const maxUsers =
+          typeof rawMaxUsers === 'number' &&
+          Number.isSafeInteger(rawMaxUsers) &&
+          rawMaxUsers >= 1
+            ? rawMaxUsers
+            : undefined;
+
+        rules.push({
+          target,
+          format,
+          enabled,
+          targetKind: inferTargetKind(target),
+          ...(maxUsers !== undefined ? { maxUsers } : {}),
+        });
       }
 
-      const contentUrl = `${this.baseUrl}/system/files/${encodeURIComponent(id)}/content`;
-      const contentResponse = await this.fetchFn(contentUrl, {
-        method: 'GET',
-        headers: {
-          Authorization: `Bearer ${token}`,
-        },
-      });
-
-      let initialBytes: Uint8Array;
-      if (contentResponse.ok) {
-        initialBytes = new Uint8Array(await contentResponse.arrayBuffer());
-      } else if (contentResponse.status === 404) {
-        initialBytes = new Uint8Array(0);
-      } else {
-        return { allowed: false, readOnly: true, initialValue: undefined };
+      const nextCursor = extractNextCursor(body);
+      if (nextCursor === null || seenCursors.has(nextCursor)) {
+        break;
       }
-
-      const canWrite = await this.canWriteTarget(
-        { type: 'file', id, raw: `file:${id}` },
-        token,
-        false,
-      );
-
-      return {
-        allowed: true,
-        readOnly: !canWrite,
-        initialValue: undefined,
-        initialBytes,
-      };
-    } catch {
-      return { allowed: false, readOnly: true, initialValue: undefined };
+      seenCursors.add(nextCursor);
+      cursor = nextCursor;
     }
+
+    return rules;
   }
 
   private async saveFileTarget(
@@ -487,16 +499,15 @@ export class FreebaseHttpClient implements FreebaseClient {
     payload: SaveTargetPayload,
     token: string,
   ): Promise<SaveTargetResult> {
-    const contentUrl = `${this.baseUrl}/system/files/${encodeURIComponent(id)}/content`;
+    const contentPath = `/system/files/${encodeURIComponent(id)}/content`;
     const bodyBytes = new Uint8Array(payload.bytes.byteLength);
     bodyBytes.set(payload.bytes);
 
-    const putResponse = await this.fetchFn(contentUrl, {
+    const putResponse = await this.request(contentPath, {
       method: 'PUT',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': payload.contentType,
-      },
+      token,
+      acceptJson: false,
+      headers: { 'Content-Type': payload.contentType },
       body: bodyBytes,
     });
 
@@ -504,20 +515,14 @@ export class FreebaseHttpClient implements FreebaseClient {
       return { ok: putResponse.ok, status: putResponse.status };
     }
 
-    const metaUrl = `${this.baseUrl}/system/files/${encodeURIComponent(id)}`;
+    const metaPath = `/system/files/${encodeURIComponent(id)}`;
     let existingMetadata: Record<string, unknown> = {};
 
     try {
-      const existingResponse = await this.fetchFn(metaUrl, {
-        method: 'GET',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          Accept: 'application/json',
-        },
-      });
+      const existingResponse = await this.request(metaPath, { token });
       if (existingResponse.ok) {
         const existingBody: unknown = await existingResponse.json();
-        const existingRecord = extractRowRecord(existingBody, 'metadata');
+        const existingRecord = extractRowRecord(existingBody);
         if (existingRecord !== null && isPlainRecord(existingRecord.metadata)) {
           existingMetadata = { ...existingRecord.metadata };
         }
@@ -526,13 +531,10 @@ export class FreebaseHttpClient implements FreebaseClient {
       // Proceed with fresh metadata object if read fails.
     }
 
-    const patchResponse = await this.fetchFn(metaUrl, {
+    const patchResponse = await this.request(metaPath, {
       method: 'PATCH',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-      },
+      token,
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         metadata: {
           ...existingMetadata,
@@ -570,21 +572,17 @@ export class FreebaseHttpClient implements FreebaseClient {
     bypassCache: boolean,
   ): Promise<Record<string, unknown> | null> {
     const now = Date.now();
+    const cacheKey = hashTokenForCache(token);
+
     if (!bypassCache && this.openApiCacheTtlMs > 0) {
-      const cached = this.openApiCache.get(token);
+      const cached = this.openApiCache.get(cacheKey);
       if (cached !== undefined && cached.expiresAt > now) {
         return cached.spec;
       }
     }
 
     try {
-      const response = await this.fetchFn(`${this.baseUrl}/system/openapi.json`, {
-        method: 'GET',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          Accept: 'application/json',
-        },
-      });
+      const response = await this.request('/system/openapi.json', { token });
 
       if (!response.ok) {
         return null;
@@ -597,9 +595,16 @@ export class FreebaseHttpClient implements FreebaseClient {
 
       if (this.openApiCacheTtlMs > 0) {
         if (this.openApiCache.size >= MAX_OPENAPI_CACHE_ENTRIES) {
-          this.openApiCache.clear();
+          for (const [key, entry] of this.openApiCache.entries()) {
+            if (entry.expiresAt <= now) {
+              this.openApiCache.delete(key);
+            }
+          }
+          if (this.openApiCache.size >= MAX_OPENAPI_CACHE_ENTRIES) {
+            this.openApiCache.clear();
+          }
         }
-        this.openApiCache.set(token, {
+        this.openApiCache.set(cacheKey, {
           spec: parsed,
           expiresAt: now + this.openApiCacheTtlMs,
         });

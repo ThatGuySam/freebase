@@ -1,19 +1,11 @@
 import * as Y from 'yjs';
+import { isPlainRecord } from '../utils.js';
 import type { DocumentCodec } from './codec-types.js';
 
 const CONTENT_KEY = 'content';
 const ROOT_VALUE_KEY = '__freebase_json_root__';
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder('utf-8');
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return (
-    typeof value === 'object' &&
-    value !== null &&
-    !Array.isArray(value) &&
-    Object.prototype.toString.call(value) === '[object Object]'
-  );
-}
 
 function toYValue(value: unknown): unknown {
   if (
@@ -84,7 +76,11 @@ function normalizeExternalJson(value: unknown): unknown {
     if (trimmed.length === 0) {
       return {};
     }
-    return JSON.parse(trimmed) as unknown;
+    try {
+      return JSON.parse(trimmed) as unknown;
+    } catch {
+      return {};
+    }
   }
   return value;
 }

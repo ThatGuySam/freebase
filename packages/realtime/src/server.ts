@@ -53,13 +53,12 @@ interface RealtimeConnectionContext {
   readonly room?: ParsedRoom;
   readonly rule?: AllowedTargetRule;
   readonly token?: string;
-  readonly readOnly?: boolean;
-  readonly initialValue?: unknown;
-  readonly initialBytes?: Uint8Array;
+  readOnly?: boolean;
   readonly socketId?: string;
 }
 
 interface ActiveConnectionEntry {
+  readonly key: string;
   readonly socketId: string;
   readonly room: ParsedRoom;
   readonly token: string;
@@ -126,7 +125,14 @@ function rawDataToUint8Array(data: RawData): Uint8Array {
 }
 
 function toFetchRequest(req: IncomingMessage): Request {
-  const host = req.headers.host ?? 'localhost';
+  const rawHost = req.headers.host;
+  const host =
+    typeof rawHost === 'string' && rawHost.trim().length > 0
+      ? rawHost.trim()
+      : 'localhost';
+  if (/[\s@/?#\\]/.test(host)) {
+    throw new Error('Invalid Host header');
+  }
   const url = new URL(req.url ?? '/realtime', `http://${host}`);
   const headers = new Headers();
 
@@ -160,7 +166,12 @@ function isOriginAllowed(
     // Non-browser clients (e.g. Node/AI agents) do not send an Origin header.
     return true;
   }
-  return corsOrigins.includes(originHeader.trim());
+  try {
+    const normalized = new URL(originHeader.trim()).origin;
+    return corsOrigins.includes(normalized);
+  } catch {
+    return false;
+  }
 }
 
 function isRealtimeUpgradePath(rawUrl: string | undefined): boolean {
@@ -244,6 +255,30 @@ export async function createRealtimeServer(
   const activeConnections = new Map<string, ActiveConnectionEntry>();
   const lastWriterTokenByRoom = new Map<string, string>();
   const pendingAuthByRoom = new Map<string, number>();
+  const pendingAuthKeys = new Set<string>();
+
+  const makeConnectionKey = (socketId: string, documentName: string): string =>
+    `${socketId}:${documentName}`;
+
+  const incrementPendingAuth = (key: string, documentName: string): void => {
+    if (pendingAuthKeys.has(key)) {
+      return;
+    }
+    pendingAuthKeys.add(key);
+    pendingAuthByRoom.set(documentName, (pendingAuthByRoom.get(documentName) ?? 0) + 1);
+  };
+
+  const decrementPendingAuth = (key: string, documentName: string): void => {
+    if (!pendingAuthKeys.delete(key)) {
+      return;
+    }
+    const remaining = (pendingAuthByRoom.get(documentName) ?? 1) - 1;
+    if (remaining <= 0) {
+      pendingAuthByRoom.delete(documentName);
+    } else {
+      pendingAuthByRoom.set(documentName, remaining);
+    }
+  };
 
   let redisExtension: Redis | null = null;
   const extensions: Extension[] = [];
@@ -253,6 +288,7 @@ export async function createRealtimeServer(
   }
 
   let isStopping = false;
+  let isRechecking = false;
   let boundPort = config.port;
   let authRecheckTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -297,9 +333,12 @@ export async function createRealtimeServer(
         throw new Error('Room user limit reached');
       }
 
-      pendingAuthByRoom.set(documentName, pendingCount + 1);
+      const connKey = makeConnectionKey(socketId, documentName);
+      incrementPendingAuth(connKey, documentName);
       try {
-        const auth = await freebaseClient.authorizeAndLoadTarget(room, token);
+        const auth = await freebaseClient.verifyAccess(room, token, {
+          bypassCache: false,
+        });
         if (!auth.allowed) {
           logger('warn', 'auth_rejected_unauthorized', { room: documentName });
           throw new Error('Unauthorized');
@@ -315,26 +354,24 @@ export async function createRealtimeServer(
           rule,
           token,
           readOnly: auth.readOnly,
-          initialValue: auth.initialValue,
-          ...(auth.initialBytes !== undefined ? { initialBytes: auth.initialBytes } : {}),
           socketId,
         };
 
         return contextAdditions;
-      } finally {
-        const remaining = (pendingAuthByRoom.get(documentName) ?? 1) - 1;
-        if (remaining <= 0) {
-          pendingAuthByRoom.delete(documentName);
-        } else {
-          pendingAuthByRoom.set(documentName, remaining);
-        }
+      } catch (error: unknown) {
+        decrementPendingAuth(connKey, documentName);
+        throw error;
       }
     },
 
     connected({ connection, context, documentName, socketId }) {
+      const connKey = makeConnectionKey(socketId, documentName);
+      decrementPendingAuth(connKey, documentName);
+
       const readOnly = context.readOnly ?? true;
       if (context.room !== undefined && context.token !== undefined) {
-        activeConnections.set(socketId, {
+        activeConnections.set(connKey, {
+          key: connKey,
           socketId,
           room: context.room,
           token: context.token,
@@ -354,32 +391,52 @@ export async function createRealtimeServer(
     },
 
     async onLoadDocument({ document, documentName, context }) {
-      const room = context.room ?? parseRoomName(documentName);
-      if (room === null) {
-        throw new Error('Invalid room name');
-      }
-      const rule = context.rule ?? dynamicTargets.matchRoom(room);
-      if (rule === null) {
-        throw new Error('Room target is not allowed');
-      }
-      const codec = codecRegistry.get(rule.format);
-      if (codec === undefined) {
-        throw new Error(`Unsupported document format "${rule.format}"`);
-      }
+      try {
+        const room = context.room ?? parseRoomName(documentName);
+        if (room === null) {
+          throw new Error('Invalid room name');
+        }
+        const rule = context.rule ?? dynamicTargets.matchRoom(room);
+        if (rule === null) {
+          throw new Error('Room target is not allowed');
+        }
+        const codec = codecRegistry.get(rule.format);
+        if (codec === undefined) {
+          throw new Error(`Unsupported document format "${rule.format}"`);
+        }
 
-      const persistedState = await storage.loadState(documentName);
-      if (persistedState !== null && persistedState.byteLength > 0) {
-        Y.applyUpdate(document, persistedState);
+        const persistedState = await storage.loadState(documentName);
+        if (persistedState !== null && persistedState.byteLength > 0) {
+          Y.applyUpdate(document, persistedState);
+          return document;
+        }
+
+        if (context.token === undefined) {
+          throw new Error('Missing token for initial document load');
+        }
+
+        const initial = await freebaseClient.loadInitialTarget(
+          room,
+          context.token,
+          config.maxDocumentBytes,
+        );
+
+        if (room.type === 'file') {
+          codec.seedFromBytes(document, initial.initialBytes ?? new Uint8Array(0));
+        } else {
+          codec.seedFromExternal(document, initial.initialValue);
+        }
+
         return document;
+      } catch (error: unknown) {
+        if (context.socketId !== undefined) {
+          decrementPendingAuth(
+            makeConnectionKey(context.socketId, documentName),
+            documentName,
+          );
+        }
+        throw error;
       }
-
-      if (room.type === 'file') {
-        codec.seedFromBytes(document, context.initialBytes ?? new Uint8Array(0));
-      } else {
-        codec.seedFromExternal(document, context.initialValue);
-      }
-
-      return document;
     },
 
     onChange({ documentName, context }) {
@@ -446,7 +503,7 @@ export async function createRealtimeServer(
 
       if (
         !saveResult.ok &&
-        (saveResult.status === 401 || saveResult.status === 403) &&
+        saveResult.status === 401 &&
         config.serviceToken !== undefined &&
         writerToken !== config.serviceToken
       ) {
@@ -471,7 +528,9 @@ export async function createRealtimeServer(
     },
 
     onDisconnect({ socketId, documentName }) {
-      activeConnections.delete(socketId);
+      const connKey = makeConnectionKey(socketId, documentName);
+      decrementPendingAuth(connKey, documentName);
+      activeConnections.delete(connKey);
       logger('info', 'client_disconnected', { room: documentName });
       return Promise.resolve();
     },
@@ -483,49 +542,69 @@ export async function createRealtimeServer(
   });
 
   const runAuthRecheck = async (): Promise<void> => {
-    const entries = Array.from(activeConnections.values());
-    await Promise.all(
-      entries.map(async (entry) => {
-        try {
-          const check = await freebaseClient.verifyAccess(entry.room, entry.token);
-          if (!check.allowed) {
-            activeConnections.delete(entry.socketId);
-            logger('info', 'client_revoked', { room: entry.room.raw });
-            entry.connection.close({ code: 4401, reason: 'Access revoked' });
-            try {
-              entry.connection.webSocket.close(4401, 'Access revoked');
-            } catch {
-              // Ignore if already closing/closed.
+    if (isRechecking) {
+      return;
+    }
+    isRechecking = true;
+    try {
+      const entries = Array.from(activeConnections.values());
+      await Promise.all(
+        entries.map(async (entry) => {
+          try {
+            const check = await freebaseClient.verifyAccess(entry.room, entry.token, {
+              bypassCache: true,
+            });
+            if (!check.allowed) {
+              activeConnections.delete(entry.key);
+              if (lastWriterTokenByRoom.get(entry.room.raw) === entry.token) {
+                lastWriterTokenByRoom.delete(entry.room.raw);
+              }
+              logger('info', 'client_revoked', { room: entry.room.raw });
+              entry.connection.close({ code: 4401, reason: 'Access revoked' });
+              return;
             }
-            return;
-          }
 
-          if (check.readOnly !== entry.readOnly) {
-            entry.readOnly = check.readOnly;
-            entry.connection.readOnly = check.readOnly;
-            entry.connection.sendStateless(
-              JSON.stringify({
-                type: 'freebase:access',
-                readOnly: check.readOnly,
-              }),
-            );
+            if (check.readOnly !== entry.readOnly) {
+              entry.readOnly = check.readOnly;
+              entry.connection.readOnly = check.readOnly;
+              entry.connection.context.readOnly = check.readOnly;
+              if (
+                check.readOnly &&
+                lastWriterTokenByRoom.get(entry.room.raw) === entry.token
+              ) {
+                lastWriterTokenByRoom.delete(entry.room.raw);
+              }
+              entry.connection.sendStateless(
+                JSON.stringify({
+                  type: 'freebase:access',
+                  readOnly: check.readOnly,
+                }),
+              );
+            }
+          } catch (error: unknown) {
+            logger('warn', 'auth_recheck_error', {
+              room: entry.room.raw,
+              message: error instanceof Error ? error.message : String(error),
+            });
           }
-        } catch (error: unknown) {
-          logger('warn', 'auth_recheck_error', {
-            room: entry.room.raw,
-            message: error instanceof Error ? error.message : String(error),
-          });
-        }
-      }),
-    );
+        }),
+      );
+    } finally {
+      isRechecking = false;
+    }
   };
 
   const getRedisReadyStatus = (): 'ok' | 'disabled' | 'error' => {
     if (redisExtension === null) {
       return 'disabled';
     }
-    const pub = (redisExtension as unknown as { pub?: { status?: unknown } }).pub;
-    return pub?.status === 'ready' ? 'ok' : 'error';
+    const redis = redisExtension as unknown as {
+      pub?: { status?: unknown };
+      sub?: { status?: unknown };
+    };
+    return redis.pub?.status === 'ready' && redis.sub?.status === 'ready'
+      ? 'ok'
+      : 'error';
   };
 
   const getStats = (): RealtimeServerStats => ({
@@ -615,10 +694,18 @@ export async function createRealtimeServer(
       return;
     }
 
+    let fetchRequest: Request;
+    try {
+      fetchRequest = toFetchRequest(req);
+    } catch {
+      socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
     wss.handleUpgrade(req, socket, head, (ws) => {
-      activeSockets.add(ws);
-      const fetchRequest = toFetchRequest(req);
       const clientConnection = hocuspocus.handleConnection(ws, fetchRequest);
+      activeSockets.add(ws);
 
       ws.on('pong', () => {
         clientConnection.touch();
@@ -729,6 +816,8 @@ export async function createRealtimeServer(
       }
       activeSockets.clear();
       activeConnections.clear();
+      pendingAuthKeys.clear();
+      pendingAuthByRoom.clear();
 
       await new Promise<void>((resolve) => {
         wss.close(() => {
