@@ -29,6 +29,40 @@ AI Instructions:
 
 --- ## Backlog ## ---
 
+### Realtime Collaborative Rooms
+
+> goal: Let multiple humans and AI agents edit the same Freebase row or file live, as an optional sidecar.
+> spec: `docs/specs/realtime-rooms.md`
+
+- [x] Set up the realtime sidecar package (Hocuspocus + Yjs)
+  - room routing for database columns and files
+  - required config for Freebase URL and allowed targets
+- [x] Hook up Freebase auth and permissions
+  - verify human and AI tokens over Freebase's HTTP API
+  - enforce read-only vs. edit access automatically
+  - kick out suspended or revoked users live
+- [x] Build persistence and auto-save
+  - support text, JSON, and rich text formats
+  - save live merge history to local disk (default) or S3/MinIO
+  - auto-save readable content back to Freebase (user token first, optional service token fallback)
+  - flush all open rooms cleanly on shutdown
+- [x] Add dynamic room config and optional scaling
+  - toggle allowed rooms live via a Freebase table
+  - optional Redis support for running multiple containers
+- [x] Add production guardrails
+  - caps for users per room, total connections, and doc size
+  - origin checks, health endpoints, and clean logs
+- [x] Build the separate client helper package
+  - auto-refresh expiring tokens and reconnect silently
+  - simple helpers for human and AI cursors
+- [x] Dockerize and test end-to-end
+  - standalone Dockerfile plus side-by-side Docker Compose example
+  - integration tests for live merging, permissions, AI edits, and crash recovery
+- [x] Draft end-user docs (`docs/realtime.md`)
+  - setup, env vars, room setup, scaling, AI agents, and client examples
+  - link from README and architecture docs
+    **Definition of Done:** Two browsers and an AI agent can edit the same row or file live with cursors, governed by Freebase permissions, saved cleanly across restarts, and documented in `docs/realtime.md`.
+
 ### Local Dev Tooling (owner: Sam)
 
 > goal: Run the whole backend on your laptop with one command. No Docker. Same tooling runs the real Docker stack in CI.
