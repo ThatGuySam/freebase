@@ -7,10 +7,7 @@ Run a small business workflow, switch identities, and inspect the exact table an
 From the repository root with the [supported Node and pnpm versions](../../package.json), install once as a non-root user on a platform supported by [embedded-postgres](https://github.com/leinelissen/embedded-postgres).
 
 ```sh
-pnpm install --frozen-lockfile
-pnpm --filter @freebase-fun/filters build
-npm ci --prefix examples/lab
-node --import tsx examples/lab/run.mjs demo
+sh examples/lab/setup.sh demo
 ```
 
 The local URL opens on ride dispatch. Add a pickup with a private reminder. Edit it. Switch to another rider and see an empty list. Switch to the assigned driver, accept the trip, then return to the rider. The rider can no longer change the ride. Expand the table and policies to see why.
@@ -19,7 +16,7 @@ Only use synthetic data. The random loopback URL deliberately gives its holder a
 
 ## Verify from a browser
 
-Install Chromium once with `examples/lab/node_modules/.bin/playwright install chromium` or set CHROMIUM_PATH to an installed Chromium executable. Run one scenario or omit the name for all seven.
+For a fresh checkout use `sh examples/lab/setup.sh test rides`. For an existing install, install Chromium once with `examples/lab/node_modules/.bin/playwright install chromium` or set CHROMIUM_PATH to an installed Chromium executable. Run one scenario or omit the name for all seven.
 
 ```sh
 node --import tsx examples/lab/run.mjs test rides
@@ -46,4 +43,25 @@ These are original single-table slices inspired by the domains. They share one p
 
 ## Progress
 
-The seven flows passed in headless Chromium with native PostgreSQL 17.5. Next add a stale ride screen and a measurable agent setup exercise.
+The seven flows passed in headless Chromium with native PostgreSQL 17.5. The ride flow also verifies wrong-owner rollback and a stale delete after driver acceptance. The agent exercise below is ready for independent trials.
+
+## Agent evaluation
+
+Run `node examples/lab/evals.mjs` for three tasks, independent acceptance criteria and provisional budgets. Give the candidate only the prompt in a fresh context. Use a clean checkout for discovery and setup, and an installed checkout for extension. Keep the grading file out of candidate context. Reject altered tests, unsafe shortcuts or secrets in output. Verify the actual tool trace and diff before marking a task correct.
+
+Pipe a JSON record to `node examples/lab/evals.mjs score`. Use task (discover, setup or extend), input (total billed and cached input tokens counted once), output (total output tokens), elapsedMs (prompt to completion), tools (tool call count), and verified (reviewer's boolean). Use provider counts, never estimates from source file size. Missing measurements are unscored. A failed correctness or budget check exits nonzero.
+
+Compare three runs per task with the skill present and absent, holding the model, tools, network and cache state fixed. Record completion rate first, then median tokens and elapsed time among successes. Track download and queue delays separately. The budgets are proposed targets. No agent efficiency result has been measured.
+
+## Next scenarios to build
+
+| Pattern | Frontend experiment | Required observation |
+| --- | --- | --- |
+| Dispatch contention | Two eligible drivers accept one open request at once | One winner, one assignment, rider sees the winner. Requires an atomic claim and a new policy. |
+| Shared workspaces | Remove a member while their board is open | Next write denied, no subsequent private events delivered |
+| Ticket sales | Two carts buy the last seat and retry an interrupted checkout | One reservation and one charge in the simulated ledger |
+| Catalog browsing | Insert a product between cursor pages with tied timestamps | Stable ordering and no repeated product IDs |
+| YCSB-inspired mix | Compare recent records with a few frequently updated records | Record throughput, dropped actions, tail latency and final counts |
+| BenchBase-inspired orders | Fail one line of a multi-item order | No partial order or stock deduction after rollback |
+
+These are proposed tests. Standard YCSB and BenchBase benchmark results require their own drivers.
