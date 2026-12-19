@@ -1,0 +1,66 @@
+import { randomUUID } from 'node:crypto';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import EmbeddedPostgres from 'embedded-postgres';
+import { createFreebaseServer } from '../../packages/server/src/app.ts';
+import { catalog } from './catalog.mjs';
+import { seed } from './seed.mjs';
+
+const [mode = 'demo', name] = process.argv.slice(2);
+const examples = catalog.filter(x => !name || x.table === name);
+if (!examples.length || !['demo','test'].includes(mode)) throw Error('Expected demo|test and an optional example name');
+const host = '127.0.0.1';
+const probe = createServer().listen(0,host);
+await once(probe,'listening');
+const port = probe.address().port;
+probe.close();
+const dir = await mkdtemp(join(tmpdir(),'freebase-lab-'));
+const password = randomUUID();
+const pg = new EmbeddedPostgres({ databaseDir: join(dir,'db'), port, password,
+  postgresFlags:['-h',host,'-k',dir], onLog:()=>{} });
+let server, api, started;
+try {
+  await pg.initialise();
+  await pg.start();
+  started = true;
+  const admin = { email: 'admin@example.test', password: randomUUID() };
+  api = await createFreebaseServer({onLog:()=>{},env:{
+    DATABASE_URL: 'postgres://postgres:'+password+'@'+host+':'+port+'/postgres',
+    ADMIN_EMAIL: admin.email, ADMIN_PASSWORD: admin.password,
+    JWT_SECRET: randomUUID(), CURSOR_SECRET: randomUUID(), STORAGE_LOCAL_DIR: join(dir,'files'),
+    CORS_ORIGINS: 'http://127.0.0.1', BOOTSTRAP_OPEN_ACCESS:'false',
+  }});
+  const html = await readFile(new URL('./index.html',import.meta.url));
+  const prefix = '/lab/'+randomUUID()+'/';
+  let session;
+  server = createServer((req,res)=>{
+    if (req.headers.host !== host+':'+server.address().port) return res.writeHead(400).end();
+    const path = req.url.split('?')[0];
+    if (path === prefix || path === prefix+'session') {
+      res.setHeader('Cache-Control','no-store');
+      res.setHeader('Referrer-Policy','no-referrer');
+      res.setHeader('X-Frame-Options','DENY');
+      res.setHeader('Content-Type',path === prefix ? 'text/html; charset=utf-8' : 'application/json');
+      return res.end(path === prefix ? html : JSON.stringify(session));
+    }
+    api.app(req,res);
+  }).listen(0,host);
+  await once(server,'listening');
+  const url = 'http://'+host+':'+server.address().port;
+  session = await seed(url,admin,examples);
+  if (mode === 'test') {
+    const { verify } = await import('./verify.mjs');
+    await verify(url+prefix,examples);
+  } else {
+    console.log('Disposable lab ready',url+prefix);
+    await Promise.race([once(process,'SIGINT'),once(process,'SIGTERM')]);
+  }
+} finally {
+  server?.close();
+  await api?.stop();
+  if (started) await pg.stop();
+  await rm(dir,{recursive:true,force:true});
+}
