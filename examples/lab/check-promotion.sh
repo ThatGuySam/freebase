@@ -21,3 +21,7 @@ test "$first" != "$second"
 git merge-base --is-ancestor "$first" "$second"
 test "$(git rev-parse "$second^{tree}")" = "$(git write-tree)"
 test "$(git rev-parse HEAD)" = "$(git rev-parse "origin/$GITHUB_REF_NAME")"
+echo fixture >> .github/workflows/examples.yml
+git add -- .github/workflows/examples.yml
+if sh "$script"; then exit 1; fi
+test "$second" = "$(git rev-parse origin/examples/verified)"

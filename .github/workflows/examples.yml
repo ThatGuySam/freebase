@@ -2,7 +2,7 @@ name: Freebase examples
 on:
   pull_request:
   push:
-    branches: [main, examples/frontend-scenarios]
+    branches: [main, 'examples/**', '!examples/verified']
   schedule:
     - cron: '27 8 * * 2'
   workflow_dispatch:
@@ -39,6 +39,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:
+      versions: ${{ steps.prepare.outputs.versions }}
       tree: ${{ steps.prepare.outputs.tree }}
     steps:
       - uses: actions/checkout@v4
@@ -53,6 +54,7 @@ jobs:
           node examples/lab/maintain.mjs update
           node examples/lab/maintain.mjs check
           git add -- examples/lab/{package.json,package-lock.json,examples.json}
+          echo "versions=$(node -p 'JSON.stringify(require("./examples/lab/package.json").dependencies)')" >> "$GITHUB_OUTPUT"
           echo "tree=$(git write-tree)" >> "$GITHUB_OUTPUT"
       - run: sh examples/lab/setup.sh test
       - run: git diff --exit-code
@@ -67,18 +69,19 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
       - name: Reproduce the tested tree without installing candidate packages
         env:
+          TESTED_VERSIONS: ${{ needs.candidate.outputs.versions }}
           TESTED_TREE: ${{ needs.candidate.outputs.tree }}
         run: |
-          node examples/lab/maintain.mjs update
+          node examples/lab/maintain.mjs reproduce
           git add -- examples/lab/{package.json,package-lock.json,examples.json}
           test "$(git write-tree)" = "$TESTED_TREE"
       - name: Advance the dedicated verified branch only

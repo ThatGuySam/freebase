@@ -31,6 +31,14 @@ test('repair restores the index and lock, but refuses to hide a missing example'
     readFileSync(path('examples.json'), 'utf8'),
     readFileSync(join(import.meta.dirname, 'examples.json'), 'utf8'),
   );
+  writeFileSync(path('examples.json'), '[]');
+  const offline = spawnSync(process.execPath, ['maintain.mjs', 'repair'], {
+    cwd: dir,
+    env: { ...process.env, PATH: dir },
+    encoding: 'utf8',
+  });
+  assert.equal(offline.status, 0, offline.stderr);
+  assert.equal(run('check').status, 0);
   writeFileSync(path('catalog.mjs'), 'export const catalog = [];');
   const failed = run('repair');
   assert.equal(failed.status, 1);

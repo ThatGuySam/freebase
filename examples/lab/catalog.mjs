@@ -81,7 +81,7 @@ export const catalog = [
   final,
 }));
 
-export function recipe({ table, initial, final }, workerId) {
+export function recipe({ table, initial, final }, workerIds) {
   const eq = (value) => ({ _equals: value });
   const own = { owner_id: eq('$USER_ID') };
   const assigned = { worker_id: eq('$USER_ID') };
@@ -107,7 +107,7 @@ export function recipe({ table, initial, final }, workerId) {
         table,
         action: 'create',
         columns: ['owner_id', 'worker_id', 'detail', 'private_note'],
-        checkFilter: { ...pending, worker_id: eq(workerId) },
+        checkFilter: { ...pending, worker_id: { _in: workerIds } },
       },
       {
         table,

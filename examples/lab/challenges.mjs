@@ -48,7 +48,7 @@ const contests = [
   table,
   title,
   story,
-  actors: [observer, actor + ' A', 'Observer', actor + ' B'],
+  actors: [observer, actor + ' A', 'Outsider', actor + ' B'],
   action,
   kind: 'race',
   key,
@@ -115,8 +115,17 @@ export function challengeRecipe(item, users) {
       },
     ],
   };
+  const userColumn = (name) => ({
+    name,
+    type: 'uuid',
+    nullable: false,
+    references: { table: 'system_users' },
+  });
+  const me = { _equals: '$USER_ID' };
   const read = { table, action: 'read', columns: '*' };
   if (item.kind === 'race') {
+    // Each contest has one host. Entrants cannot supply or change this field.
+    schema.columns.push({ ...userColumn('host_id'), defaultValue: users.owner.id });
     const slots =
       table === 'stays'
         ? [key, 'Friday', 'Sunday']
@@ -134,19 +143,23 @@ export function challengeRecipe(item, users) {
       customers: [
         {
           ...read,
-          rowFilter: { actor_id: { _in: [users.worker.id, users.substitute.id] } },
+          rowFilter: { host_id: me },
         },
       ],
       staff: [{ ...read, rowFilter: { actor_id: { _equals: '$USER_ID' } } }, create],
     };
   }
   schema.columns.push(
+    userColumn('member_a'),
+    userColumn('member_b'),
     { name: 'body', type: 'text', nullable: false },
     { name: 'visible', type: 'boolean', nullable: false },
     { name: 'position', type: 'integer', nullable: false },
   );
   const own = { actor_id: { _equals: '$USER_ID' } };
-  const visible = { visible: { _equals: true } };
+  const visible = {
+    _and: [{ visible: { _equals: true } }, { _or: [{ member_a: me }, { member_b: me }] }],
+  };
   const update = (columns, rowFilter, checkFilter = rowFilter) => ({
     table,
     action: 'update',
@@ -154,7 +167,24 @@ export function challengeRecipe(item, users) {
     rowFilter,
     checkFilter,
   });
-  const customers = [{ ...read, rowFilter: own }];
+  const customers = [
+    { ...read, rowFilter: own },
+    {
+      table,
+      action: 'create',
+      columns: [
+        'slot',
+        'actor_id',
+        'member_a',
+        'member_b',
+        'body',
+        'visible',
+        'position',
+      ],
+      checkFilter: own,
+    },
+    { table, action: 'delete', columns: '*', rowFilter: own },
+  ];
   const staff = [{ ...read, rowFilter: visible }];
   if (table === 'channel' || table === 'photos')
     customers.push(update(['visible', 'body'], own));

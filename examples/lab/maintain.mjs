@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, writeFileSync, rmSync, existsSync } from 'node:fs';
@@ -8,7 +9,7 @@ import { challenges } from './challenges.mjs';
 
 process.chdir(import.meta.dirname);
 const mode = process.argv[2] ?? 'check';
-assert(['check', 'repair', 'update'].includes(mode));
+assert(['check', 'repair', 'update', 'reproduce'].includes(mode));
 const index = [...challenges, ...catalog].map(({ table, title }) => ({
   id: table,
   title,
@@ -28,7 +29,13 @@ const lock = 'package-lock.json';
 const target = 'examples.json';
 const scratch = mkdtempSync(join(tmpdir(), 'lab-deps-'));
 try {
-  if (mode === 'update') {
+  if (mode === 'update' || mode === 'reproduce') {
+    const tested = mode === 'reproduce' ? JSON.parse(process.env.TESTED_VERSIONS) : null;
+    if (mode === 'reproduce')
+      assert.deepEqual(
+        Object.keys(tested).sort(),
+        Object.keys(manifest.dependencies).sort(),
+      );
     const cutoff = Date.now() - 7 * 86400000;
     for (const [name, pattern] of [
       ['playwright', /^1\.\d+\.\d+$/],
@@ -49,17 +56,32 @@ try {
       const next = [...eligible, current]
         .sort((a, b) => a.localeCompare(b, 'en', { numeric: true }))
         .at(-1);
-      console.log(name, current, '→', next);
-      manifest.dependencies[name] = next;
+      const selected = tested ? tested[name] : next;
+      assert(
+        selected === current ||
+          (eligible.includes(selected) &&
+            selected.localeCompare(current, 'en', { numeric: true }) > 0),
+        'Invalid tested version for ' + name,
+      );
+      console.log(name, current, '→', selected);
+      manifest.dependencies[name] = selected;
     }
   }
+  const packages = existsSync(lock) && read(lock).packages;
+  const matches =
+    isDeepStrictEqual(packages?.['']?.dependencies, manifest.dependencies) &&
+    Object.entries(manifest.dependencies).every(
+      ([name, version]) => packages['node_modules/' + name]?.version === version,
+    );
   if (mode === 'check') {
     assert.equal(
       readFileSync(target, 'utf8'),
       format(index),
       'Regenerate with node examples/lab/maintain.mjs repair',
     );
-    assert.deepEqual(read(lock).packages[''].dependencies, manifest.dependencies);
+    assert(matches, 'Lockfile does not match the pinned versions');
+  } else if (mode === 'repair' && matches) {
+    writeFileSync(target, format(index));
   } else {
     writeFileSync(join(scratch, 'package.json'), format(manifest));
     if (existsSync(lock)) writeFileSync(join(scratch, lock), readFileSync(lock));

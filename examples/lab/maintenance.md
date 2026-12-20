@@ -6,15 +6,17 @@ The lab has two tracks. The repository keeps exact versions for reproducible dev
 
 ## What runs
 
-- Pushes to main and the development branch, and pull requests, exercise the pinned setup on Node 22 and 24. The original [Freebase CI](../../.github/workflows/ci.yml) continues to cover the server against PostgreSQL 14 and 17.
+- Pushes to main and example development branches, and pull requests, exercise the pinned setup on Node 22 and 24. The original [Freebase CI](../../.github/workflows/ci.yml) continues to cover the server against PostgreSQL 14 and 17.
 - Pushes and scheduled runs also build a candidate on Node 24. [The updater](maintain.mjs) reads npm publication times, ignores direct releases younger than seven days, stays on Playwright 1.x stable and the existing embedded-postgres 17 beta line, and keeps exact versions. The age rule is a project choice and applies only to these two direct packages. It does not vet transitive packages.
 - The updater rebuilds the [agent index](examples.json) and reconciles npm’s lockfile in a temporary directory. It rejects missing required examples and duplicate IDs. Every successful candidate must install cleanly and run all browser scenarios. A browser assertion failure stops promotion. No script rewrites assertions or weakens permissions.
-- At 08:27 UTC on Tuesdays, or on manual dispatch from the default branch, a fresh job recomputes the candidate without running downloaded install scripts. It compares the full Git tree against the one selected before testing. Only an exact match can advance the dedicated branch. The writer checks the default head again, requires its own prior commit subject and uses a normal fast-forward push. A failed run leaves the prior branch in place. Review the red Actions job for the failing scenario.
+- At 08:27 UTC on Tuesdays, or on manual dispatch from the default branch, a fresh job revalidates the exact direct versions selected by the candidate and recomputes its lockfile without running downloaded install scripts. It compares the full Git tree against the one selected before testing. Only an exact match can advance the dedicated branch. The writer checks the default head again, requires its own prior commit subject and uses a normal fast-forward push. A failed run leaves the prior branch in place. Review the red Actions job for the failing scenario.
 - Promotion depends on the candidate test. Pinned failures are independently visible so a repaired candidate can recover from broken pins. The rolling copy is verified on Node 24 only. Changes to main, major upgrades, incompatible API migrations and production releases remain maintainer decisions.
 
 ## Activation and local checks
 
 GitHub runs [scheduled workflows from the default branch](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule). A feature branch gets push checks only. The repository must allow Actions and write access for the promotion job. No default branch or repository settings are changed by installation. Use a branch reserved for automation. Keep other work off `examples/verified`.
+
+After merge, dispatch Freebase examples from the default branch. Verify the promote job succeeds and the tree on `examples/verified` matches the tested tree. The writer rejects staged workflow edits. The mirror test cannot certify GitHub token permissions. If GitHub rejects a push, inspect the Actions error and branch rules before enabling scheduled publication.
 
 Run these from the repository root.
 

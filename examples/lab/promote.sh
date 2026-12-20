@@ -2,6 +2,7 @@
 # Run only from the trusted workflow after checking the exact candidate tree.
 set -eu
 branch=examples/verified
+git diff --cached --quiet HEAD -- .github/workflows || { echo "Refusing workflow edits" >&2; exit 1; }
 tree=$(git write-tree)
 base=$(git rev-parse HEAD)
 test "$(git ls-remote origin "refs/heads/$GITHUB_REF_NAME" | cut -f1)" = "$base"

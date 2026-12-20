@@ -1,14 +1,13 @@
 import assert from 'node:assert/strict';
-export async function check(item, pages) {
+export async function check(item, pages, probe, updates) {
   const { owner, worker, substitute, neighbor } = pages;
   const { table } = item;
   const click = (page, name) => page.getByRole('button', { name, exact: true }).click();
   const refresh = async (page) => {
-    const done = page.waitForResponse(
-      (r) => r.url().endsWith('/' + table) && r.request().method() === 'GET',
-    );
+    const section = page.locator('section');
+    const rev = await section.getAttribute('data-revision');
     await click(page, 'Refresh');
-    await (await done).finished();
+    await page.locator('section[data-revision="' + (Number(rev) + 1) + '"]').waitFor();
   };
   const status = (page, code) =>
     page
@@ -21,9 +20,35 @@ export async function check(item, pages) {
     await page.getByLabel('New text').fill(value);
     await click(page, item.action);
   };
-  if (item.kind === 'shared') await empty(neighbor);
+  const outsiderDenied = async () => {
+    const id = await records(owner).first().getAttribute('data-id');
+    await refresh(neighbor);
+    await empty(neighbor);
+    assert.equal((await probe(neighbor, 'GET', undefined, id)).status, 404);
+    const patch = item.kind === 'race' ? { slot: item.key } : { body: 'Not allowed' };
+    for (const [method, data] of [
+      ['PATCH', patch],
+      ['DELETE', undefined],
+    ]) {
+      const result = await probe(neighbor, method, data, id);
+      assert.ok(
+        [403, 404].includes(result.status),
+        method + ' returned ' + result.status,
+      );
+    }
+    return id;
+  };
+  let sharedId;
+  if (item.kind === 'shared') sharedId = await outsiderDenied();
+  else {
+    const actor_id = await worker.evaluate(
+      async () => (await (await fetch('./session')).json()).users.substitute.id,
+    );
+    assert.equal((await probe(worker, 'POST', { slot: item.key, actor_id })).status, 422);
+  }
   if (table === 'photos') {
     await empty(worker);
+    assert.equal((await probe(worker, 'GET', undefined, sharedId)).status, 404);
     await click(owner, 'Publish');
     await status(owner, 200);
     await refresh(worker);
@@ -44,6 +69,7 @@ export async function check(item, pages) {
   }
   if (table === 'channel') {
     await worker.locator('[data-live=ready]').waitFor();
+    await owner.locator('[data-live=ready]').waitFor();
     await text(owner, 'Shared news');
     await worker.locator('[data-last="Shared news"]').waitFor();
     await click(owner, 'Make private');
@@ -53,13 +79,14 @@ export async function check(item, pages) {
     await empty(worker);
     await text(owner, 'Internal only');
     await owner.locator('[data-last="Internal only"]').waitFor();
-    await refresh(owner);
-    assert.equal(
-      await worker.locator('section').getAttribute('data-last'),
-      'Shared news',
-    );
     await refresh(worker);
     await empty(worker);
+    assert.equal((await probe(worker, 'GET', undefined, sharedId)).status, 404);
+    await text(owner, 'Public again');
+    await owner.locator('[data-last="Public again"]').waitFor();
+    await click(owner, 'Restore access');
+    await worker.locator('[data-last="Public again"]').waitFor();
+    assert.deepEqual(updates, ['Shared news', 'Public again']);
     return;
   }
   if (table === 'drafts') {
@@ -84,6 +111,7 @@ export async function check(item, pages) {
     await status(worker, 409);
     await refresh(owner);
     await records(owner).first().waitFor();
+    await outsiderDenied();
     assert.equal(await records(owner).count(), table === 'checkout' ? 3 : 1);
     return;
   }
@@ -116,6 +144,7 @@ export async function check(item, pages) {
   const success = table === 'stays' ? 200 : 201;
   assert.deepEqual([...codes].sort(), [success, 409]);
   await refresh(owner);
+  await outsiderDenied();
   const winner = codes[0] === success ? 1 : 3;
   await records(owner)
     .filter({ hasText: item.key + ' · ' + item.actors[winner] })

@@ -10,6 +10,8 @@ From the repository root with the [supported Node and pnpm versions](../../packa
 sh examples/lab/setup.sh demo
 ```
 
+On subsequent runs use `node --import tsx examples/lab/run.mjs demo`.
+
 Use the example menu to choose Ride dispatch. Add a pickup with a private reminder. Edit it. Switch to another rider and see an empty list. Switch to the assigned driver, accept the trip, then return to the rider. The rider can no longer change the ride. Expand the table and policies to see why.
 
 Only use synthetic data. The random loopback URL deliberately gives its holder all four demo identities. It never includes the bootstrap admin. Keep it local and never publish the session endpoint or copy the identity picker into an app. The runner ignores existing database settings. Stop with Ctrl+C to discard changes.
@@ -37,9 +39,9 @@ Each run starts fresh. The suite uses four browser contexts, a 390px viewport an
 | stock   | WideWorldImporters | Purchaser expects delivery, receiver confirms it |
 | leave   | Employees          | Employee requests time off, manager approves     |
 
-These are original single-table slices inspired by the domains. They share one permission pattern and synthetic examples. They do not import the source databases. Each worker is preassigned. There is no dispatch matching, billing or GPS tracking.
+These are original single-table slices inspired by the domains. They share one permission pattern and synthetic examples. They do not import the source databases. Choose one of two staff accounts when creating a record. There is no dispatch matching, billing or GPS tracking.
 
-[Catalog and rules](catalog.mjs) → [HTTP setup](seed.mjs) → [frontend](index.html) → [browser checks](verify.mjs). The server uses [Freebase policies](../../docs/permissions.md). A row filter chooses existing records. A check filter validates the resulting record. Column grants keep private notes out of staff reads. Direct grants let two users with identical permissions see different data.
+[Catalog and rules](catalog.mjs) → [HTTP setup](seed.mjs) → [frontend](index.html) → [browser checks](verify.mjs). The server uses [Freebase policies](../../docs/permissions.md). A row filter chooses existing records. A check filter validates the resulting record. Column grants keep private notes out of staff reads. Row filters using `$USER_ID` let two users with identical permissions see different data.
 
 ## Agent evaluation
 
@@ -71,4 +73,4 @@ The race tests hold both browser requests before releasing them together. Unique
 
 All sixteen workflows passed together on native Postgres and Chromium. The updater also passed the suite with Playwright 1.66.0 and embedded PostgreSQL 17.12. The repair test restored a damaged inventory and lockfile and rejected removal of a required workflow. A local Git mirror verified branch creation, a no-op and an advance. See [automatic maintenance](maintenance.md) for the release gate and verification steps.
 
-[Hosted CI verification](https://github.com/ThatGuySam/freebase/actions/runs/50561909910) passed both locked Node versions and the update candidate. Promotion was skipped on the development branch. Next verify a scheduled run after the workflow reaches the default branch.
+Review follow-up added host-only oversight of contests, explicit member filters, owner-created shared fixtures and browser denial checks. See [activation](maintenance.md#activation-and-local-checks) for the remaining default-branch check.

@@ -13,7 +13,7 @@ for (const [key, label] of Object.entries(
         owner: item.owner,
         worker: item.worker,
         neighbor: 'Another ' + item.owner.toLowerCase(),
-        substitute: 'Unassigned ' + item.worker.toLowerCase(),
+        substitute: 'Alternate ' + item.worker.toLowerCase(),
       },
 )) {
   $('#actor').add(new Option(label, key));
@@ -45,6 +45,16 @@ $('#story').textContent =
 $('pre').textContent = JSON.stringify(recipes[examples.indexOf(item)], null, 2);
 const buyer = ['owner', 'neighbor'].includes(role);
 form.hidden = !buyer;
+if (!item.kind) {
+  const label = document.createElement('label');
+  label.textContent = 'Assign to';
+  const assignee = document.createElement('select');
+  assignee.name = 'assignee';
+  assignee.add(new Option(item.worker, 'worker'));
+  assignee.add(new Option('Alternate ' + item.worker.toLowerCase(), 'substitute'));
+  label.append(assignee);
+  form.querySelector('button').before(label);
+}
 const status = $('output');
 async function request(method, id = '', body) {
   const path =
@@ -83,7 +93,7 @@ form.onsubmit = (event) => {
   event.preventDefault();
   save('POST', '', {
     owner_id: user.id,
-    worker_id: users.worker.id,
+    worker_id: users[form.elements.assignee.value].id,
     detail: form.elements.detail.value,
     private_note: form.elements.note.value,
   });
@@ -114,7 +124,7 @@ async function list() {
         if (detail) save('PATCH', row.id, { detail });
       });
       action('Delete', () => save('DELETE', row.id));
-    } else if (row.stage === item.initial && role === 'worker') {
+    } else if (row.stage === item.initial && !buyer) {
       action(item.final, () => save('PATCH', row.id, { stage: item.final }));
     }
     section.append(article);

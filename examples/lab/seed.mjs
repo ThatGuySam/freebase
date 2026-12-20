@@ -27,7 +27,9 @@ export async function seed(url, admin, examples = catalog) {
     users[name] = { id, token };
   }
   const recipes = examples.map((item) =>
-    item.kind ? challengeRecipe(item, users) : recipe(item, users.worker.id),
+    item.kind
+      ? challengeRecipe(item, users)
+      : recipe(item, [users.worker.id, users.substitute.id]),
   );
   for (const { schema } of recipes) await setup('schema/tables', schema);
   for (const [name, actors] of [
@@ -61,11 +63,13 @@ export async function seed(url, admin, examples = catalog) {
         {
           slot,
           actor_id: users.owner.id,
+          member_a: users.worker.id,
+          member_b: users.substitute.id,
           position: index + 1,
           visible: item.table !== 'photos',
           body: 'First version',
         },
-        root,
+        users.owner.token,
       );
     }
     if (item.table === 'channel') {

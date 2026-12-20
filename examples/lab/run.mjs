@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
+import { rmSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -21,6 +22,10 @@ await once(probe, 'listening');
 const port = probe.address().port;
 probe.close();
 const dir = await mkdtemp(join(tmpdir(), 'freebase-lab-'));
+// embedded-postgres stops the cluster and exits on SIGINT/SIGTERM, even
+// during startup or tests. Its exit hook can preempt our async finally.
+const clean = () => rmSync(dir, { recursive: true, force: true });
+process.once('exit', clean);
 const password = randomUUID();
 const pg = new EmbeddedPostgres({
   databaseDir: join(dir, 'db'),
@@ -101,7 +106,11 @@ try {
   }
 } finally {
   server?.close();
-  await api?.stop();
-  if (started) await pg.stop();
+  try {
+    await api?.stop();
+  } finally {
+    if (started) await pg.stop();
+  }
   await rm(dir, { recursive: true, force: true });
+  process.off('exit', clean);
 }

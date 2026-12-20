@@ -51,6 +51,7 @@ export async function show({ item, role, users, request }) {
     results.replaceChildren();
     for (const row of rows.sort((a, b) => a.position - b.position)) {
       const record = document.createElement('article');
+      record.dataset.id = row.id;
       record.textContent = row.slot + ' · ' + label(row.actor_id);
       results.append(record);
       if (item.kind === 'race') continue;
@@ -98,6 +99,7 @@ export async function show({ item, role, users, request }) {
       }
     }
     if (!rows.length) results.textContent = 'No visible records';
+    section.dataset.revision = String(Number(section.dataset.revision || 0) + 1);
   }
   await list();
   if (table === 'channel' && role !== 'neighbor') {
@@ -106,7 +108,8 @@ export async function show({ item, role, users, request }) {
       socket.send(JSON.stringify({ type: 'auth', token: users[role].token }));
     socket.onmessage = (event) => {
       const msg = JSON.parse(event.data);
-      if (msg.type === 'error') console.error(msg.error?.code || msg.code);
+      if (msg.type === 'error')
+        throw Error(msg.error?.code || msg.code || 'Subscription failed');
       if (msg.type === 'auth')
         socket.send(JSON.stringify({ type: 'subscribe', table, id: 'live' }));
       if (msg.type === 'subscribed') section.dataset.live = 'ready';
