@@ -65,3 +65,5 @@ Compare three runs per task with the skill present and absent, holding the model
 | BenchBase-inspired orders | Fail one line of a multi-item order | No partial order or stock deduction after rollback |
 
 These are proposed tests. Standard YCSB and BenchBase benchmark results require their own drivers.
+
+Dispatch now tests simultaneous claims from two Chromium contexts. One unique pickup slot decides the winner. Next add the other workflows and automatic maintenance.

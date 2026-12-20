@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { catalog, recipe } from './catalog.mjs';
 
+import {challengeRecipe} from './challenges.mjs';
 export async function seed(url, admin, examples = catalog) {
   async function post(path, body, token) {
     const response = await fetch(url + path, {
@@ -25,7 +26,7 @@ export async function seed(url, admin, examples = catalog) {
     const { access_token: token } = await post('/system/login', credentials);
     users[name] = { id, token };
   }
-  const recipes = examples.map((item) => recipe(item, users.worker.id));
+  const recipes = examples.map((item) => item.kind ? challengeRecipe(item) : recipe(item, users.worker.id));
   for (const { schema } of recipes) await setup('schema/tables', schema);
   for (const [name, actors] of [
     ['customers', ['owner', 'neighbor']],
@@ -38,7 +39,7 @@ export async function seed(url, admin, examples = catalog) {
     for (const actor of actors)
       await setup('user_policies', { user_id: users[actor].id, policy_id: policy.id });
   }
-  for (const item of examples) {
+  for (const item of examples.filter(x=>!x.kind)) {
     await post(
       '/' + item.table,
       {
