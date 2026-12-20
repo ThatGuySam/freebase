@@ -16,7 +16,7 @@ The lab has two tracks. The repository keeps exact versions for reproducible dev
 
 GitHub runs [scheduled workflows from the default branch](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule). A feature branch gets push checks only. The repository must allow Actions and write access for the promotion job. No default branch or repository settings are changed by installation. Use a branch reserved for automation. Keep other work off `examples/verified`.
 
-After merge, dispatch Freebase examples from the default branch. Verify the promote job succeeds and the tree on `examples/verified` matches the tested tree. The writer rejects staged workflow edits. The mirror test cannot certify GitHub token permissions. If GitHub rejects a push, inspect the Actions error and branch rules before enabling scheduled publication.
+After merge, dispatch Freebase examples from the default branch. Verify the promote job succeeds and the tree on `examples/verified` matches the tested tree. The writer rejects staged workflow edits. Both locked CI jobs simulate promotion in a disposable repository. The mirror test cannot certify GitHub token permissions. Check the first Tuesday run and the first promotion after a workflow change on the default branch as well. If GitHub rejects a push, inspect the Actions error and branch rules before enabling scheduled publication.
 
 Run these from the repository root.
 

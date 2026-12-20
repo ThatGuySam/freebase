@@ -39,8 +39,22 @@ export async function check(item, pages, probe, updates) {
     return id;
   };
   let sharedId;
-  if (item.kind === 'shared') sharedId = await outsiderDenied();
-  else {
+  if (item.kind === 'shared') {
+    sharedId = await outsiderDenied();
+    const forged = await neighbor.evaluate(async () => {
+      const { users } = await (await fetch('./session')).json();
+      return {
+        slot: 'Forged',
+        actor_id: users.owner.id,
+        member_a: users.worker.id,
+        member_b: users.substitute.id,
+        body: 'Wrong owner',
+        position: 1,
+        visible: true,
+      };
+    });
+    assert.equal((await probe(neighbor, 'POST', forged)).status, 422);
+  } else {
     const actor_id = await worker.evaluate(
       async () => (await (await fetch('./session')).json()).users.substitute.id,
     );

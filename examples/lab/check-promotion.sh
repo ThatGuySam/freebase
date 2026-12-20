@@ -3,12 +3,18 @@
 set -eu
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
-git clone -q --bare --no-local . "$dir/mirror.git"
-git clone -q "$dir/mirror.git" "$dir/checkout"
+# An isolated named branch works even when CI checks out a shallow detached ref.
 script="$PWD/examples/lab/promote.sh"
+git init -q --bare -b main "$dir/mirror.git"
+git init -q -b main "$dir/checkout"
 cd "$dir/checkout"
-GITHUB_REF_NAME=$(git branch --show-current)
-export GITHUB_REF_NAME
+git remote add origin "$dir/mirror.git"
+mkdir -p .github/workflows
+echo initial > .github/workflows/examples.yml
+git add -- .github/workflows/examples.yml
+git -c user.name=fixture -c user.email=fixture@example.test commit -qm initial
+git push -q origin main
+export GITHUB_REF_NAME=main
 sh "$script"
 first=$(git rev-parse origin/examples/verified)
 sh "$script"

@@ -32,6 +32,7 @@ jobs:
           node-version: ${{ matrix.node }}
       - run: node examples/lab/maintain.mjs check
       - run: node --test examples/lab/maintenance.test.mjs
+      - run: sh examples/lab/check-promotion.sh
       - run: sh examples/lab/setup.sh test
 
   candidate:

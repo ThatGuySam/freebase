@@ -69,8 +69,6 @@ Open the local demo in two tabs and switch roles in each. Refresh to see another
 
 The race tests hold both browser requests before releasing them together. Unique slot constraints arbitrate claims. Bookings and checkout use atomic Freebase batches. The document demo locks after one revision. Sharing uses one row’s visibility flag. The ledger records synthetic events and does not contact a payment provider. Each scenario intentionally covers a narrow behavior.
 
-## Progress
+## Maintenance
 
-All sixteen workflows passed together on native Postgres and Chromium. The updater also passed the suite with Playwright 1.66.0 and embedded PostgreSQL 17.12. The repair test restored a damaged inventory and lockfile and rejected removal of a required workflow. A local Git mirror verified branch creation, a no-op and an advance. See [automatic maintenance](maintenance.md) for the release gate and verification steps.
-
-Review follow-up added host-only oversight of contests, explicit member filters, owner-created shared fixtures and browser denial checks. See [activation](maintenance.md#activation-and-local-checks) for the remaining default-branch check.
+See [automatic maintenance](maintenance.md) for version updates, agent-free repair, CI checks and activation on the default branch.

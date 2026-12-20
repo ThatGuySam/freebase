@@ -1,15 +1,19 @@
 #!/bin/sh
 # Run only from the trusted workflow after checking the exact candidate tree.
 set -eu
+fail() {
+  echo "$1" >&2
+  exit 1
+}
 branch=examples/verified
-git diff --cached --quiet HEAD -- .github/workflows || { echo "Refusing workflow edits" >&2; exit 1; }
+git diff --cached --quiet HEAD -- .github/workflows || fail "Refusing workflow edits"
 tree=$(git write-tree)
 base=$(git rev-parse HEAD)
-test "$(git ls-remote origin "refs/heads/$GITHUB_REF_NAME" | cut -f1)" = "$base"
+test "$(git ls-remote origin "refs/heads/$GITHUB_REF_NAME" | cut -f1)" = "$base" || fail "Default branch moved or could not be read"
 set -- -p "$base"
 if git show-ref --verify --quiet "refs/remotes/origin/$branch"; then
   prior=$(git rev-parse "origin/$branch")
-  test "$(git show -s --format=%s "$prior")" = "chore(examples): refresh verified lab"
+  test "$(git show -s --format=%s "$prior")" = "chore(examples): refresh verified lab" || fail "Unexpected prior commit on $branch"
   if [ "$(git rev-parse "$prior^{tree}")" = "$tree" ]; then
     echo 'Already verified'
     exit 0
