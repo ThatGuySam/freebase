@@ -69,4 +69,6 @@ The race tests hold both browser requests before releasing them together. Unique
 
 ## Progress
 
-All sixteen workflows passed together on native Postgres and Chromium. The updater also passed the suite with Playwright 1.66.0 and embedded PostgreSQL 17.12. The repair test restored a damaged inventory and lockfile and rejected removal of a required workflow. A local Git mirror verified branch creation, a no-op and an advance. Hosted workflow checks are next.
+All sixteen workflows passed together on native Postgres and Chromium. The updater also passed the suite with Playwright 1.66.0 and embedded PostgreSQL 17.12. The repair test restored a damaged inventory and lockfile and rejected removal of a required workflow. A local Git mirror verified branch creation, a no-op and an advance. See [automatic maintenance](maintenance.md) for the release gate and verification steps.
+
+[Hosted CI verification](https://github.com/ThatGuySam/freebase/actions/runs/50561909910) passed both locked Node versions and the update candidate. Promotion was skipped on the development branch. Next verify a scheduled run after the workflow reaches the default branch.

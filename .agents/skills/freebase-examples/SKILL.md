@@ -8,3 +8,5 @@ From the repository root, run `node --import tsx examples/lab/run.mjs test rides
 Read the final JSON and require exit zero. Never log session tokens, point at a shared database, or enable open access. Report tested IDs and runtime.
 
 Find fixtures and permissions in examples/lab/catalog.mjs. Add one unique lowercase tuple for a new handoff. Run its ID and then all examples. For other access models change recipe and add both allowed and denied cases in verify.mjs. Use seed.mjs for bootstrap and app.mjs for UI behavior. Keep administrator access in setup only.
+
+For contention, visibility, realtime and revision examples, use challenges.mjs, challenge-ui.mjs and challenge-check.mjs. Keep the independent required IDs in maintain.mjs. The scheduled updater needs no agent.
