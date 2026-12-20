@@ -22,7 +22,7 @@ const tasks = {
     prompt:
       'Add a maintenance request example named tickets. A tenant submits and the assigned technician resolves. Verify it and existing examples.',
     evidence:
-      'Reviewer checks tenant/technician labels and private note protection. Independently rerun all eight IDs with the original harness.',
+      'Reviewer checks tenant/technician labels and private note protection. Independently rerun all seventeen IDs with the original harness.',
     tokens: 6000,
     seconds: 180,
   },

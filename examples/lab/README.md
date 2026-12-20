@@ -10,13 +10,13 @@ From the repository root with the [supported Node and pnpm versions](../../packa
 sh examples/lab/setup.sh demo
 ```
 
-The local URL opens on ride dispatch. Add a pickup with a private reminder. Edit it. Switch to another rider and see an empty list. Switch to the assigned driver, accept the trip, then return to the rider. The rider can no longer change the ride. Expand the table and policies to see why.
+Use the example menu to choose Ride dispatch. Add a pickup with a private reminder. Edit it. Switch to another rider and see an empty list. Switch to the assigned driver, accept the trip, then return to the rider. The rider can no longer change the ride. Expand the table and policies to see why.
 
 Only use synthetic data. The random loopback URL deliberately gives its holder all four demo identities. It never includes the bootstrap admin. Keep it local and never publish the session endpoint or copy the identity picker into an app. The runner ignores existing database settings. Stop with Ctrl+C to discard changes.
 
 ## Verify from a browser
 
-For a fresh checkout use `sh examples/lab/setup.sh test rides`. For an existing install, install Chromium once with `examples/lab/node_modules/.bin/playwright install chromium` or set CHROMIUM_PATH to an installed Chromium executable. Run one scenario or omit the name for all seven.
+For a fresh checkout use `sh examples/lab/setup.sh test rides`. For an existing install, install Chromium once with `examples/lab/node_modules/.bin/playwright install chromium` or set CHROMIUM_PATH to an installed Chromium executable. Run one scenario or omit the name for all sixteen.
 
 ```sh
 node --import tsx examples/lab/run.mjs test rides
@@ -25,25 +25,21 @@ node --import tsx examples/lab/run.mjs test
 
 Each run starts fresh. The suite uses four browser contexts, a 390px viewport and the actual Freebase HTTP API. It creates, edits, reloads and deletes through the UI. It also checks the underlying API for denied reads and writes, a hidden private note, invalid transitions, and locked final records. Success emits a JSON line per example. Failures exit nonzero.
 
-## What the examples cover
+## Seven starter workflows
 
-| ID | Example | Who hands off to whom |
-| --- | --- | --- |
-| rides | Ride dispatch | Rider requests, assigned driver accepts |
-| orders | Northwind | Buyer places order, shipper sends it |
-| tracks | Chinook | Artist submits track, curator features it |
-| rentals | Sakila | Viewer reserves film, clerk confirms collection |
-| repairs | AdventureWorks | Customer books repair, mechanic finishes it |
-| stock | WideWorldImporters | Purchaser expects delivery, receiver confirms it |
-| leave | Employees | Employee requests time off, manager approves |
+| ID      | Example            | Who hands off to whom                            |
+| ------- | ------------------ | ------------------------------------------------ |
+| rides   | Ride dispatch      | Rider requests, assigned driver accepts          |
+| orders  | Northwind          | Buyer places order, shipper sends it             |
+| tracks  | Chinook            | Artist submits track, curator features it        |
+| rentals | Sakila             | Viewer reserves film, clerk confirms collection  |
+| repairs | AdventureWorks     | Customer books repair, mechanic finishes it      |
+| stock   | WideWorldImporters | Purchaser expects delivery, receiver confirms it |
+| leave   | Employees          | Employee requests time off, manager approves     |
 
 These are original single-table slices inspired by the domains. They share one permission pattern and synthetic examples. They do not import the source databases. Each worker is preassigned. There is no dispatch matching, billing or GPS tracking.
 
 [Catalog and rules](catalog.mjs) → [HTTP setup](seed.mjs) → [frontend](index.html) → [browser checks](verify.mjs). The server uses [Freebase policies](../../docs/permissions.md). A row filter chooses existing records. A check filter validates the resulting record. Column grants keep private notes out of staff reads. Direct grants let two users with identical permissions see different data.
-
-## Progress
-
-The seven flows passed in headless Chromium with native PostgreSQL 17.5. The ride flow also verifies wrong-owner rollback and a stale delete after driver acceptance. The agent exercise below is ready for independent trials.
 
 ## Agent evaluation
 
@@ -53,17 +49,24 @@ Pipe a JSON record to `node examples/lab/evals.mjs score`. Use task (discover, s
 
 Compare three runs per task with the skill present and absent, holding the model, tools, network and cache state fixed. Record completion rate first, then median tokens and elapsed time among successes. Track download and queue delays separately. The budgets are proposed targets. No agent efficiency result has been measured.
 
-## Next scenarios to build
+## Nine advanced workflows
 
-| Pattern | Frontend experiment | Required observation |
-| --- | --- | --- |
-| Dispatch contention | Two eligible drivers accept one open request at once | One winner, one assignment, rider sees the winner. Requires an atomic claim and a new policy. |
-| Shared workspaces | Remove a member while their board is open | Next write denied, no subsequent private events delivered |
-| Ticket sales | Two carts buy the last seat and retry an interrupted checkout | One reservation and one charge in the simulated ledger |
-| Catalog browsing | Insert a product between cursor pages with tied timestamps | Stable ordering and no repeated product IDs |
-| YCSB-inspired mix | Compare recent records with a few frequently updated records | Record throughput, dropped actions, tail latency and final counts |
-| BenchBase-inspired orders | Fail one line of a multi-item order | No partial order or stock deduction after rollback |
+Open the local demo in two tabs and switch roles in each. Refresh to see another tab’s committed changes. The channel also subscribes over WebSockets.
 
-These are proposed tests. Standard YCSB and BenchBase benchmark results require their own drivers.
+| ID       | Try it                                            | Browser assertion                                                        |
+| -------- | ------------------------------------------------- | ------------------------------------------------------------------------ |
+| dispatch | Claim one airport pickup as two drivers           | The rider sees one winning driver                                        |
+| seats    | Let two fans buy balcony A12                      | Exactly one 201 and one 409                                              |
+| stays    | Reserve Friday–Saturday against Sunday–Saturday   | The loser keeps neither night                                            |
+| billing  | Record one invoice event twice                    | One ledger row, duplicate rejected                                       |
+| checkout | Submit a duplicate item, then correct it          | Broken batch rolls back. Corrected header and both lines survive a retry |
+| channel  | Send a live update, then make the channel private | A stale member cannot post and the next private update stays hidden      |
+| board    | Move Design above Research                        | A second contributor sees both positions change                          |
+| photos   | Publish a private photo, then withdraw it         | The follower loses visibility on refresh                                 |
+| drafts   | Save from two copies of revision one              | The second save fails and the author sees the first edit                 |
 
-Dispatch now tests simultaneous claims from two Chromium contexts. One unique pickup slot decides the winner. Next add the other workflows and automatic maintenance.
+The race tests hold both browser requests before releasing them together. Unique slot constraints arbitrate claims. Bookings and checkout use atomic Freebase batches. The document demo locks after one revision. Sharing uses one row’s visibility flag. The ledger records synthetic events and does not contact a payment provider. Each scenario intentionally covers a narrow behavior.
+
+## Progress
+
+All sixteen workflows passed together on native Postgres and Chromium. Next verify automatic dependency refresh and recovery from generated file drift.

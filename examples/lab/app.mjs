@@ -6,12 +6,16 @@ for (const x of examples) $('#example').add(new Option(x.title, x.table));
 const item = examples.find((x) => x.table === params.get('table')) || examples[0];
 const role = Object.hasOwn(users, params.get('role')) ? params.get('role') : 'owner';
 const user = users[role];
-for (const [key, label] of Object.entries(item.actors ? Object.fromEntries(Object.keys(users).map((key,i)=>[key,item.actors[i]])) : {
-  owner: item.owner,
-  worker: item.worker,
-  neighbor: 'Another ' + item.owner.toLowerCase(),
-  substitute: 'Unassigned ' + item.worker.toLowerCase(),
-})) {
+for (const [key, label] of Object.entries(
+  item.actors
+    ? Object.fromEntries(Object.keys(users).map((key, i) => [key, item.actors[i]]))
+    : {
+        owner: item.owner,
+        worker: item.worker,
+        neighbor: 'Another ' + item.owner.toLowerCase(),
+        substitute: 'Unassigned ' + item.worker.toLowerCase(),
+      },
+)) {
   $('#actor').add(new Option(label, key));
 }
 for (const [selector, key, value] of [
@@ -27,24 +31,26 @@ for (const [selector, key, value] of [
 }
 $('#title').textContent = item.title;
 $('#field').textContent = item.field;
-$('#story').textContent = item.story ??
+$('#story').textContent =
+  item.story ??
   'The ' +
-  item.owner.toLowerCase() +
-  ' can edit or delete a ' +
-  item.initial.toLowerCase() +
-  ' record. Only the assigned ' +
-  item.worker.toLowerCase() +
-  ' can move it to “' +
-  item.final +
-  '”. Switch roles to compare views.';
+    item.owner.toLowerCase() +
+    ' can edit or delete a ' +
+    item.initial.toLowerCase() +
+    ' record. Only the assigned ' +
+    item.worker.toLowerCase() +
+    ' can move it to “' +
+    item.final +
+    '”. Switch roles to compare views.';
 $('pre').textContent = JSON.stringify(recipes[examples.indexOf(item)], null, 2);
 const buyer = ['owner', 'neighbor'].includes(role);
 form.hidden = !buyer;
 const status = $('output');
 async function request(method, id = '', body) {
-  const path = '/' + item.table + (id ? '/' + id : '');
+  const path =
+    method === 'BATCH' ? '/system/batch' : '/' + item.table + (id ? '/' + id : '');
   const res = await fetch(path, {
-    method,
+    method: method === 'BATCH' ? 'POST' : method,
     headers: {
       Authorization: 'Bearer ' + user.token,
       'Content-Type': 'application/json',
@@ -114,4 +120,9 @@ async function list() {
     section.append(article);
   }
 }
-if(item.kind){form.hidden=true;$('#story').textContent=item.story; const {show}=await import('./challenge-ui.mjs');await show({item,role,users,request});}else list().catch(report);
+if (item.kind) {
+  form.hidden = true;
+  $('#story').textContent = item.story;
+  const { show } = await import('./challenge-ui.mjs');
+  await show({ item, role, users, request });
+} else list().catch(report);

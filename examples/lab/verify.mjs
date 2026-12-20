@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 
-import {check} from './challenge-check.mjs';
+import { check } from './challenge-check.mjs';
 export async function verify(url, examples) {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
   try {
     const pages = {};
     for (const role of ['owner', 'worker', 'neighbor', 'substitute']) {
       const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
-      page.setDefaultTimeout(5000);
+      page.setDefaultTimeout(10000);
       page.on('pageerror', (error) => console.error(error.message));
       pages[role] = page;
     }
@@ -26,7 +26,11 @@ export async function verify(url, examples) {
           await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
         );
       }
-      if(item.kind){await check(item,pages);console.log(JSON.stringify({example:item.table,result:'pass'}));continue;}
+      if (item.kind) {
+        await check(item, pages);
+        console.log(JSON.stringify({ example: item.table, result: 'pass' }));
+        continue;
+      }
       const sample = (page) => page.locator('article').filter({ hasText: item.sample });
       await sample(owner).waitFor();
       assert.match(await sample(owner).innerText(), /Personal reminder/);

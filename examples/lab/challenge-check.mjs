@@ -1,28 +1,128 @@
 import assert from 'node:assert/strict';
-export async function check(item,pages) {
- const {owner,worker,substitute}=pages;
- const participants=[worker,substitute];
- const pattern='**/'+item.table;
- let release;
- const ready=new Promise(resolve=>{release=resolve});
- let waiting=0;
- const codes=await Promise.all(participants.map(async page=>{
- await page.route(pattern,async route=>{
- if(route.request().method()==='POST'){
- if(++waiting===2)release();
- await ready;
- }
- await route.continue();
- });
- const response=page.waitForResponse(r=>r.url().endsWith('/'+item.table)&&r.request().method()==='POST');
- await page.getByRole('button',{name:item.action}).click();
- const code=(await response).status();
- await page.unroute(pattern);
- return code;
- }));
- assert.deepEqual([...codes].sort(),[201,409]);
- await owner.getByText('Refresh',{exact:true}).click();
- const row=owner.locator('article');
- await row.waitFor();
- assert.equal(await row.innerText(),item.key+' · '+item.actors[codes[0]===201?1:3]);
+export async function check(item, pages) {
+  const { owner, worker, substitute, neighbor } = pages;
+  const { table } = item;
+  const click = (page, name) => page.getByRole('button', { name, exact: true }).click();
+  const refresh = async (page) => {
+    const done = page.waitForResponse(
+      (r) => r.url().endsWith('/' + table) && r.request().method() === 'GET',
+    );
+    await click(page, 'Refresh');
+    await (await done).finished();
+  };
+  const status = (page, code) =>
+    page
+      .locator('output')
+      .filter({ hasText: '→ ' + code + ' ·' })
+      .waitFor();
+  const records = (page) => page.locator('article');
+  const empty = (page) => page.getByText('No visible records').waitFor();
+  const text = async (page, value) => {
+    await page.getByLabel('New text').fill(value);
+    await click(page, item.action);
+  };
+  if (item.kind === 'shared') await empty(neighbor);
+  if (table === 'photos') {
+    await empty(worker);
+    await click(owner, 'Publish');
+    await status(owner, 200);
+    await refresh(worker);
+    await records(worker).waitFor();
+    await click(owner, 'Make private');
+    await owner.getByRole('button', { name: 'Publish' }).waitFor();
+    await refresh(worker);
+    await empty(worker);
+    return;
+  }
+  if (table === 'board') {
+    await click(worker, 'Move up');
+    await status(worker, 200);
+    await refresh(substitute);
+    await records(substitute).first().filter({ hasText: 'Design' }).waitFor();
+    assert.match(await records(substitute).last().innerText(), /Research/);
+    return;
+  }
+  if (table === 'channel') {
+    await worker.locator('[data-live=ready]').waitFor();
+    await text(owner, 'Shared news');
+    await worker.locator('[data-last="Shared news"]').waitFor();
+    await click(owner, 'Make private');
+    await owner.getByRole('button', { name: 'Restore access' }).waitFor();
+    await text(worker, 'Stale post');
+    await status(worker, 404);
+    await empty(worker);
+    await text(owner, 'Internal only');
+    await owner.locator('[data-last="Internal only"]').waitFor();
+    await refresh(owner);
+    assert.equal(
+      await worker.locator('section').getAttribute('data-last'),
+      'Shared news',
+    );
+    await refresh(worker);
+    await empty(worker);
+    return;
+  }
+  if (table === 'drafts') {
+    await text(worker, 'Saved revision');
+    await status(worker, 200);
+    await text(substitute, 'Stale revision');
+    await status(substitute, 404);
+    await refresh(owner);
+    await records(owner).filter({ hasText: 'Saved revision' }).waitFor();
+    return;
+  }
+  if (table === 'billing' || table === 'checkout') {
+    if (table === 'checkout') {
+      await click(worker, 'Try duplicate line');
+      await status(worker, 409);
+      await refresh(owner);
+      await empty(owner);
+    }
+    await click(worker, item.action);
+    await records(worker).first().waitFor();
+    await click(worker, item.action);
+    await status(worker, 409);
+    await refresh(owner);
+    await records(owner).first().waitFor();
+    assert.equal(await records(owner).count(), table === 'checkout' ? 3 : 1);
+    return;
+  }
+  const participants = [worker, substitute];
+  const endpoint = table === 'stays' ? '/system/batch' : '/' + table;
+  const pattern = '**' + endpoint;
+  let release;
+  const ready = new Promise((resolve) => {
+    release = resolve;
+  });
+  let waiting = 0;
+  const codes = await Promise.all(
+    participants.map(async (page) => {
+      await page.route(pattern, async (route) => {
+        if (route.request().method() === 'POST') {
+          if (++waiting === 2) release();
+          await ready;
+        }
+        await route.continue();
+      });
+      const response = page.waitForResponse(
+        (r) => r.url().endsWith(endpoint) && r.request().method() === 'POST',
+      );
+      await click(page, item.action);
+      const code = (await response).status();
+      await page.unroute(pattern);
+      return code;
+    }),
+  );
+  const success = table === 'stays' ? 200 : 201;
+  assert.deepEqual([...codes].sort(), [success, 409]);
+  await refresh(owner);
+  const winner = codes[0] === success ? 1 : 3;
+  await records(owner)
+    .filter({ hasText: item.key + ' · ' + item.actors[winner] })
+    .waitFor();
+  assert.equal(await records(owner).count(), table === 'stays' ? 2 : 1);
+  if (table === 'stays')
+    await records(owner)
+      .filter({ hasText: winner === 1 ? 'Friday' : 'Sunday' })
+      .waitFor();
 }

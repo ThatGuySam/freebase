@@ -9,10 +9,10 @@ import { createFreebaseServer } from '../../packages/server/src/app.ts';
 import { catalog } from './catalog.mjs';
 import { seed } from './seed.mjs';
 
-import {challenges} from './challenges.mjs';
+import { challenges } from './challenges.mjs';
 const begin = performance.now();
 const [mode = 'demo', name] = process.argv.slice(2);
-const examples = [...challenges,...catalog].filter((x) => !name || x.table === name);
+const examples = [...challenges, ...catalog].filter((x) => !name || x.table === name);
 if (!examples.length || !['demo', 'test'].includes(mode))
   throw Error('Expected demo|test and an optional example name');
 const host = '127.0.0.1';
@@ -52,7 +52,10 @@ try {
   const html = await readFile(new URL('./index.html', import.meta.url));
   const prefix = '/lab/' + randomUUID() + '/';
   const assets = new Map([
-    [prefix+'challenge-ui.mjs',['text/javascript',await readFile(new URL('./challenge-ui.mjs',import.meta.url))]],
+    [
+      prefix + 'challenge-ui.mjs',
+      ['text/javascript', await readFile(new URL('./challenge-ui.mjs', import.meta.url))],
+    ],
     [prefix, ['text/html; charset=utf-8', html]],
     [
       prefix + 'style.css',
@@ -77,8 +80,10 @@ try {
     }
     api.app(req, res);
   }).listen(0, host);
+  api.attachWebSockets(server);
   await once(server, 'listening');
   const url = 'http://' + host + ':' + server.address().port;
+  api.config.corsOrigins.push(url);
   const session = await seed(url, admin, examples);
   assets.set(prefix + 'session', ['application/json', JSON.stringify(session)]);
   if (mode === 'test') {

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { catalog, recipe } from './catalog.mjs';
 
-import {challengeRecipe} from './challenges.mjs';
+import { challengeRecipe } from './challenges.mjs';
 export async function seed(url, admin, examples = catalog) {
   async function post(path, body, token) {
     const response = await fetch(url + path, {
@@ -26,7 +26,9 @@ export async function seed(url, admin, examples = catalog) {
     const { access_token: token } = await post('/system/login', credentials);
     users[name] = { id, token };
   }
-  const recipes = examples.map((item) => item.kind ? challengeRecipe(item) : recipe(item, users.worker.id));
+  const recipes = examples.map((item) =>
+    item.kind ? challengeRecipe(item, users) : recipe(item, users.worker.id),
+  );
   for (const { schema } of recipes) await setup('schema/tables', schema);
   for (const [name, actors] of [
     ['customers', ['owner', 'neighbor']],
@@ -39,7 +41,7 @@ export async function seed(url, admin, examples = catalog) {
     for (const actor of actors)
       await setup('user_policies', { user_id: users[actor].id, policy_id: policy.id });
   }
-  for (const item of examples.filter(x=>!x.kind)) {
+  for (const item of examples.filter((x) => !x.kind)) {
     await post(
       '/' + item.table,
       {
@@ -50,6 +52,33 @@ export async function seed(url, admin, examples = catalog) {
       },
       users.owner.token,
     );
+  }
+  for (const item of examples.filter((x) => x.kind === 'shared')) {
+    const slots = item.table === 'board' ? ['Research', item.key] : [item.key];
+    for (const [index, slot] of slots.entries()) {
+      await post(
+        '/' + item.table,
+        {
+          slot,
+          actor_id: users.owner.id,
+          position: index + 1,
+          visible: item.table !== 'photos',
+          body: 'First version',
+        },
+        root,
+      );
+    }
+    if (item.table === 'channel') {
+      const filter = encodeURIComponent(
+        JSON.stringify({ name: { _equals: item.table } }),
+      );
+      const response = await fetch(url + '/system/tables?filter=' + filter, {
+        method: 'PATCH',
+        headers: { Authorization: 'Bearer ' + root, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ websockets_enabled: true }),
+      });
+      if (!response.ok) throw Error('Channel setup failed');
+    }
   }
   return { users, examples, recipes };
 }
