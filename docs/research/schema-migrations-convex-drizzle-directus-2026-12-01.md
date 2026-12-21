@@ -2,152 +2,565 @@
 
 > Research done with AI (OpenAI Codex agent, Sol), directed and reviewed by Sam Carlton. Verify before relying on it.
 >
-> Written 2026-12-01 against commit `0d8a798`, when this project was still called BaaS / Backend-in-a-Box (now Freebase). Since then the repo gained `seed:mvp`, `seed:wipe` and a dev-to-prod spec, so read "BaaS" as Freebase and check the "current state" notes against today's code.
+> Written December 1, 2026, against commit `0d8a798`. Freebase was still called BaaS / Backend-in-a-Box. Since then, the repo has gained `seed:mvp`, `seed:wipe` and a dev-to-prod spec. Read “BaaS” as Freebase and check the descriptions of what BaaS already does against today’s code.
 
 **December 1, 2026 · Backend-in-a-Box**
 
 ## The short answer
 
-**Recommendation.** Keep Postgres as the live source of truth. Promote reviewed, ordered changes from dev to prod. Let the Admin UI and MCP help draft changes, and use snapshots to see what differs. Give BaaS’s own system tables an upgrade history and export app configuration through a separate, explicit bundle.
+Keep Postgres as the source of truth for the running app. Review changes in Git and apply them in the same order from dev to prod.
 
-For example, to rename `posts.published_at` to `first_published_at`, add the new field first. Update writers, copy old values in batches, and switch readers. Drop the old field after the older clients stop using it.
+- Let the Admin UI and MCP draft changes.
+- Use snapshots to see what differs between environments.
+- Give BaaS system tables their own upgrade history.
+- Export portable app configuration in a separate bundle.
 
-| Tool            | Where you make the change          | What reaches production                   | What BaaS should borrow                       |
-| --------------- | ---------------------------------- | ----------------------------------------- | --------------------------------------------- |
-| **Convex**      | TypeScript validators and indexes  | A code deploy, plus explicit data jobs    | Widen first, backfill, then tighten           |
-| **Drizzle Kit** | TypeScript or the Postgres catalog | Reviewed SQL files and an applied history | Promote the same ordered change               |
-| **Directus**    | Data Studio, API, or SQL           | A Git snapshot and a target-specific diff | Preview changes and sync scoped configuration |
+Say we want to rename `posts.published_at` to `first_published_at` while the app is live.
+
+- Add `first_published_at`.
+- Update writers to keep both fields current.
+- Copy existing values in batches.
+- Check the values and switch readers.
+- Drop `published_at` once older clients stop using it.
+
+| Tool            | Where you make the change          | What reaches production                               | What BaaS should borrow                               |
+| --------------- | ---------------------------------- | ----------------------------------------------------- | ----------------------------------------------------- |
+| **Convex**      | TypeScript validators and indexes  | A code deploy and explicit data jobs                  | Accept both shapes, backfill, then tighten validation |
+| **Drizzle Kit** | TypeScript or the Postgres catalog | Reviewed SQL files and a record of applied migrations | Apply the same changes in the same order              |
+| **Directus**    | Data Studio, API or SQL            | A snapshot in Git and a diff for each target          | Preview changes and sync selected configuration       |
 
 ## What BaaS already has
 
-- **Live discovery.** BaaS inspects a selected Postgres schema, builds REST and OpenAPI from it, and exposes an admin refresh for external DDL. Its Admin UI and ERD are roadmap items. [Architecture](../architecture.md), [schema API](../tables-and-links.md), [TODO](../../TODO.md#post-v1-roadmap)
-- **Two authoring paths.** Admin HTTP and MCP use the same schema manager. SQL also works. A BaaS table rename updates BaaS policy, trigger, relation, and per-table metadata. External SQL plus refresh rebuilds the registry and OpenAPI, so a promotion workflow needs an explicit plan for affected metadata. [Schema manager](../../packages/server/src/schema-manager/schema-manager.ts), [server startup and refresh](../../packages/server/src/app.ts)
-- **Three backlog needs.** Customer schema promotion, Git-tracked `system_` configuration, and release upgrades for BaaS-owned tables are distinct jobs. Server startup currently bootstraps system tables when enabled. [Dev-to-prod TODO](../../TODO.md#post-v1-roadmap), [system bootstrap](../../packages/server/src/system-access/system-tables.ts)
+**BaaS reads the live database.** It inspects a selected Postgres schema and builds REST and OpenAPI from it. Admins can refresh both after changing the schema through SQL. At the time of this review, the Admin UI and ERD were still on the roadmap. [Architecture](../architecture.md), [schema API](../tables-and-links.md), [TODO](../../TODO.md#post-v1-roadmap)
+
+**How you make a change matters.** Admin HTTP and MCP share a schema manager. When BaaS renames a table, it updates policies, triggers, relations and per-table metadata.
+
+You can also run SQL directly. Refreshing afterward rebuilds the registry and OpenAPI. We still need a plan for updating any metadata that refers to the old name. [Schema manager](../../packages/server/src/schema-manager/schema-manager.ts), [server startup and refresh](../../packages/server/src/app.ts)
+
+**The backlog covers three separate jobs.**
+
+- Promote customer schema changes from dev to prod.
+- Track selected `system_` configuration in Git.
+- Upgrade BaaS-owned tables with each release.
+
+At the time of review, the server created system tables at startup when enabled. [Dev-to-prod TODO](../../TODO.md#post-v1-roadmap), [system bootstrap](../../packages/server/src/system-access/system-tables.ts)
 
 ## Convex · Declare the shape and deploy it with the code
 
-**Confirmed.** Convex can infer a document shape during prototyping. The normal typed workflow declares tables, field validators, and indexes in `convex/schema.ts`. The dashboard can show the inferred and deployed shapes. `npx convex dev` pushes to a local or personal development deployment. `npx convex deploy` pushes functions, validators, and indexes to the selected target. Review TypeScript and backfill code in Git. `deploy --dry-run` prints the generated configuration. Rehearse validation against representative documents on a separate deployment. [Schemas](https://docs.convex.dev/database/schemas), [schema dashboard](https://docs.convex.dev/dashboard/deployments/schema), [deploy CLI](https://docs.convex.dev/cli/reference/deploy)
+Convex can infer what documents look like while you prototype. In a typed project, you normally declare tables, field validators and indexes in `convex/schema.ts`. The dashboard shows both the inferred and deployed shapes.
 
-- **Existing data.** Deploying a changed validator ordinarily checks the existing documents. One invalid document can fail the push, and the error reports the first mismatch. Future writes to declared tables are then validated. A staged validator can run the scan in the background while the active validator remains in force. Promote the staged validator only after it passes. A staged index similarly builds in the background and must finish before code can query it. [Schema validation](https://docs.convex.dev/database/schemas), [staged indexes](https://docs.convex.dev/database/reading-data/indexes/)
-- **Backfill.** Widen the validator and ship code that accepts both shapes. Update writers, then run an explicit mutation or use the first-party `@convex-dev/migrations` component. It processes batches asynchronously, tracks progress per deployment, and supports dry runs, cancellation and resumption. Inspect completion and data invariants before tightening. Treat the dry run as a sample, especially if the code also changes other tables. [Migrations component](https://github.com/convex/migrations), [online mutation guide](https://stack.convex.dev/migrating-data-with-mutations), [dry-run reporting request](https://github.com/convex/migrations/issues/16)
-- **Dev, CI, and drift.** Use personal deployments and branch previews. CI can deploy a branch with the matching deploy key and seed it with a preview function. Git merge resolves the TypeScript, but a preview with fresh data cannot prove compatibility with older prod documents. Team branches can also disagree on migration order or writer compatibility even when their code merges cleanly. Track the deployed revision, environment values, data shape and backfill status separately. [Multiple deployments](https://docs.convex.dev/production/multiple-deployments), [deployment keys](https://docs.convex.dev/cli/deploy-key-types), [Convoy’s deploy workflow](https://docs.convoy.build/docs/operations/migrations)
-- **Undo and snapshots.** A compatible Git revert can redeploy functions and validators. If a backfill already committed changes, write a repair or inverse migration and check what current writers expect. A Convex ZIP export or backup is primarily a snapshot of documents with optional file storage. Restore or import is a data operation, and code and environment configuration have their own lifecycle. [Migration and rollback guide](https://stack.convex.dev/the-secret-to-migrations), [backup and restore](https://docs.convex.dev/database/backup-restore), [import CLI](https://docs.convex.dev/cli/reference/import)
+- `npx convex dev` pushes to local or personal dev.
+- `npx convex deploy` ships functions, validators and indexes.
+- `deploy --dry-run` prints the generated configuration.
 
-**Reported experience.** A February 2026 user requested first-class renames because a terminology change required repeating add, copy and remove across the app. Another reported a local schema evaluation timeout on CLI 1.45.0. A migrations-component issue documents that a first-batch failure can surface in the caller without appearing in persisted status. One self-hosted deployment report described transient query rejections after deploy on its Postgres-backed setup. These reports identify things to test and observe. Their frequency is unknown. [Rename request](https://github.com/convex/convex-backend/issues/342), [local timeout](https://github.com/convex/convex-backend/issues/578), [first-batch status](https://github.com/convex/migrations/issues/5), [self-hosted deploy report](https://github.com/convex/convex-backend/issues/466)
+Review the TypeScript and backfill code in Git. Test validation against representative documents on a separate deployment. [Schemas](https://docs.convex.dev/database/schemas), [schema dashboard](https://docs.convex.dev/dashboard/deployments/schema), [deploy CLI](https://docs.convex.dev/cli/reference/deploy)
 
-**BaaS inference.** Copy the staged rollout and explicit backfill model. Convex’s self-hosted Postgres option is storage behind the Convex engine. It does not turn `schema.ts` into a migration layer over a customer’s relational schema. Convex’s coordinated code and validator transition depends on owning both layers. BaaS has independent REST, MCP and SQL clients that can overlap across versions. [Self-hosting architecture](https://stack.convex.dev/self-hosted-develop-and-deploy), [online migration guide](https://stack.convex.dev/intro-to-migrations)
+### What happens to existing data
+
+Convex normally checks existing documents when you deploy a changed validator. One invalid document can stop the deploy. The error shows the first mismatch. Once deployed, the validator checks future writes to declared tables.
+
+You can stage a validator to scan documents in the background. The active validator stays in effect until the new one passes and you promote it.
+
+You can also build an index in the background. Code has to wait for the build to finish before querying it. [Schema validation](https://docs.convex.dev/database/schemas), [staged indexes](https://docs.convex.dev/database/reading-data/indexes/)
+
+### How to change the data
+
+- Allow both document shapes in the validator.
+- Deploy code that understands both.
+- Update writers.
+- Backfill existing documents.
+- Check completion and verify the data.
+- Tighten the validator.
+
+For the backfill, write a mutation or use Convex’s `@convex-dev/migrations` component. It runs batches asynchronously and tracks progress per deployment. You can preview, cancel and resume a migration.
+
+Treat a dry run as a sample, especially when the migration also changes other tables. [Migrations component](https://github.com/convex/migrations), [online mutation guide](https://stack.convex.dev/migrating-data-with-mutations), [dry-run reporting request](https://github.com/convex/migrations/issues/16)
+
+### What to check in dev and CI
+
+Developers can use personal deployments and branch previews. CI can deploy a branch with its matching deploy key and seed it with a preview function.
+
+A preview with fresh data tells you little about older production documents. Two branches can also merge cleanly while requiring different migration orders or incompatible writers.
+
+Track these separately for each deployment.
+
+- Deployed revision
+- Environment values
+- Document shape
+- Backfill progress
+
+[Multiple deployments](https://docs.convex.dev/production/multiple-deployments), [deployment keys](https://docs.convex.dev/cli/deploy-key-types), [Convoy’s deploy workflow](https://docs.convoy.build/docs/operations/migrations)
+
+### What you can undo
+
+A Git revert can restore functions and validators if they still work with the data. Once a backfill commits, check what current writers expect and write a repair or inverse migration.
+
+A Convex ZIP export or backup captures documents and optionally file storage. Importing or restoring it changes data. Manage code and environment configuration separately. [Migration and rollback guide](https://stack.convex.dev/the-secret-to-migrations), [backup and restore](https://docs.convex.dev/database/backup-restore), [import CLI](https://docs.convex.dev/cli/reference/import)
+
+### What users reported
+
+In February 2026, a user asked for built-in renames. A terminology change meant repeating the same add, copy and remove steps across the app. [Rename request](https://github.com/convex/convex-backend/issues/342)
+
+Other reports give us specific cases to test.
+
+- Local schema evaluation timed out on CLI 1.45.0. [Local timeout](https://github.com/convex/convex-backend/issues/578)
+- A first-batch failure reached the caller but went unrecorded. [First-batch status](https://github.com/convex/migrations/issues/5)
+- A self-hosted Postgres deployment briefly rejected queries after deploy. [Self-hosted deploy report](https://github.com/convex/convex-backend/issues/466)
+
+We don’t know how often these problems occur.
+
+### What BaaS should borrow
+
+Stage changes and make backfills explicit.
+
+Convex controls both the code and the validators. Even when self-hosted on Postgres, Convex uses Postgres as storage behind its own engine. `schema.ts` doesn’t manage migrations for a customer’s existing relational schema.
+
+BaaS has independent REST, MCP and SQL clients. We need to support old and new versions using the database at the same time. [Self-hosting architecture](https://stack.convex.dev/self-hosted-develop-and-deploy), [online migration guide](https://stack.convex.dev/intro-to-migrations)
 
 ## Drizzle Kit · Generate SQL, commit it, then apply it
 
-**Confirmed.** In code-first mode, export `pgTable` and other schema declarations from TypeScript. `generate` compares the declarations with prior migration snapshots and asks about ambiguous renames. Commit and review the generated SQL with the corresponding snapshot metadata. `migrate` runs pending SQL and records it in the configured database journal, `__drizzle_migrations` by default. The SQL can also be reviewed and run with another migration system. [Schema declarations](https://orm.drizzle.team/docs/sql-schema-declaration), [generate](https://orm.drizzle.team/docs/drizzle-kit-generate), [migrate](https://orm.drizzle.team/docs/drizzle-kit-migrate), [workflow options](https://orm.drizzle.team/docs/migrations)
+With Drizzle’s code-first workflow, you export `pgTable` and other schema declarations from TypeScript. `generate` compares them with previous migration snapshots and asks you to clarify ambiguous renames.
 
-| Route                  | What it compares or produces                                                                      | Where it fits                                                                                      |
-| ---------------------- | ------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| `generate` → `migrate` | Declared model versus migration snapshot history → reviewable SQL and snapshots → applied journal | Rehearsal and promotion of the same SQL. Verify the live target separately.                        |
-| `push`                 | Declared model versus the target’s live catalog → statements applied directly                     | Quick local iteration. The vendor FAQ recommends local use.                                        |
-| `pull`                 | Existing catalog → Drizzle TypeScript                                                             | DB-first teams or initial adoption. Check what was represented before using it to generate writes. |
-| `export`               | TypeScript → SQL DDL representation                                                               | Inspect or feed to a separate planner. The output describes model state.                           |
+Review and commit the SQL alongside its snapshot metadata. `migrate` runs pending SQL and records it in a database journal, named `__drizzle_migrations` by default. You can also review the SQL and run it through another migration tool. [Schema declarations](https://orm.drizzle.team/docs/sql-schema-declaration), [generate](https://orm.drizzle.team/docs/drizzle-kit-generate), [migrate](https://orm.drizzle.team/docs/drizzle-kit-migrate), [workflow options](https://orm.drizzle.team/docs/migrations)
+
+| Route                  | What it compares or produces                                                                                | Where it fits                                                                          |
+| ---------------------- | ----------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| `generate` → `migrate` | Compares declarations with migration snapshots, produces SQL and snapshots, then records applied migrations | Rehearse and promote the same SQL. Check the live target separately.                   |
+| `push`                 | Compares declarations with the live catalog and applies changes directly                                    | Quick local changes. The vendor FAQ recommends local use.                              |
+| `pull`                 | Reads the existing catalog into Drizzle TypeScript                                                          | Start from an existing database. Check what Drizzle captured before generating writes. |
+| `export`               | Turns TypeScript declarations into SQL DDL describing the model                                             | Inspect the model or pass it to another planner.                                       |
 
 [Generate](https://orm.drizzle.team/docs/drizzle-kit-generate), [push](https://orm.drizzle.team/docs/drizzle-kit-push), [pull](https://orm.drizzle.team/docs/drizzle-kit-pull), [export](https://orm.drizzle.team/docs/drizzle-kit-export), [FAQ](https://orm.drizzle.team/docs/faq)
 
-- **Stable versus RC.** npm tagged Kit **0.31.11** and ORM **0.45.4** as latest, with **1.0.0-rc.6** as RC on the research date. The current docs describe RC features as well. The v1 history moves away from the shared journal file to per-migration folders and a snapshot graph. Its `check` detects some order-dependent DDL across branch forks. A PR Action can surface those findings, and missing migrations are identified by full folder name rather than a timestamp high-water mark. `up` converts local metadata. Rehearse the separate database-journal upgrade as it can also apply pending migrations. [Kit tags](https://registry.npmjs.org/-/package/drizzle-kit/dist-tags), [ORM tags](https://registry.npmjs.org/-/package/drizzle-orm/dist-tags), [v1 changes](https://orm.drizzle.team/docs/v0-v1-changes), [upgrade guide](https://orm.drizzle.team/docs/upgrade-v1), [PR Action](https://github.com/drizzle-team/drizzle-orm/discussions/5876)
-- **Existing Postgres.** Start with read-only introspection on the intended scope. The RC documents `pull --init`, which writes migration history to mark the initial schema applied. Treat that as a write and verify the baseline first. Configure explicit schema and table filters. The v1 scope for `pull` and `push` defaults to all schemas, whereas 0.x defaulted to `public`. Verify extensions, views, triggers, functions, grants, RLS, indexes and any external objects against the actual catalog. A type declaration models only the features represented in that tool and version. [Pull and baseline](https://orm.drizzle.team/docs/drizzle-kit-pull), [config](https://orm.drizzle.team/docs/drizzle-config-file), [v1 defaults](https://orm.drizzle.team/docs/v0-v1-changes), [views](https://orm.drizzle.team/docs/views), [RLS](https://orm.drizzle.team/docs/rls)
-- **CI and drift.** Use a pinned Kit/ORM pair and run `check` on the merged PR result. Regenerate conflicting unapplied changes against current main, then replay a clean build and an upgrade. Keep applied files immutable. Check that custom edits to generated SQL still produce the state represented by the declarations and snapshots. `check` examines local history and `migrate` consumes the recorded state. Compare the expected deployed catalog to the actual catalog to find out-of-band DDL, and verify applied checksums independently if the chosen version provides insufficient enforcement. [Check](https://orm.drizzle.team/docs/drizzle-kit-check), [v1 upgrade](https://orm.drizzle.team/docs/upgrade-v1), [hash enforcement report](https://github.com/drizzle-team/drizzle-orm/issues/6706)
-- **Data and rollback.** Use `generate --custom` for reviewed SQL that the generator cannot express, including bounded data changes. Use a separate restartable job for large backfills. An aborted transaction can roll back its changes. The documented Kit workflow applies forward migrations, and automatic down migration remains a feature request. Plan a compensating SQL change, or recover from backup after data loss. Use an execution path that supports statements such as `CREATE INDEX CONCURRENTLY` outside a transaction. The stable PostgreSQL ORM runner wraps pending migrations in one transaction. The RC removes `.concurrently()` from the schema declaration. Review custom migration constraints and the actual runner before assuming an index can build online. [Custom migrations](https://orm.drizzle.team/docs/drizzle-kit-generate), [rollback request](https://github.com/drizzle-team/drizzle-orm/issues/2352), [stable runner source](https://github.com/drizzle-team/drizzle-orm/blob/0.45.4/drizzle-orm/src/pg-core/dialect.ts), [v1 changes](https://orm.drizzle.team/docs/v0-v1-changes), [Postgres CREATE INDEX](https://www.postgresql.org/docs/14/sql-createindex.html)
+### Which version you use matters
 
-**Reported experience.** Earlier users reported parallel journal collisions and older pending migrations skipped after a later timestamp was applied. The v1 flow addresses these problems, while RC users have reported slow commutativity checks and schema conversion generating surprise index rebuilds. A recent stable Kit 0.31.11 report shows a composite foreign key emitted before its required unique constraint. A 2024 HN report adds early rollback friction. Each is evidence for replay and review of a pinned version. It gives no rate of failure. [Parallel migrations](https://github.com/drizzle-team/drizzle-orm/issues/2488), [high-water mark](https://github.com/drizzle-team/drizzle-orm/issues/5316), [RC performance](https://github.com/drizzle-team/drizzle-orm/issues/5777), [RC conversion](https://github.com/drizzle-team/drizzle-orm/issues/6589), [stable FK ordering](https://github.com/drizzle-team/drizzle-orm/issues/6676), [HN account](https://news.ycombinator.com/item?id=41204356)
+On December 1, 2026, npm tagged Kit **0.31.11** and ORM **0.45.4** as latest. The release candidate was **1.0.0-rc.6**. The docs already covered some release candidate features.
 
-**Production example.** Matt Pocock’s Course Video Manager recorded a preview build that could apply unmerged migrations to production. The project moved migration execution out of preview builds. Its current runbook describes a production-only job that takes a backup, acquires a Postgres advisory lock and rechecks the pending list before applying. Its previous deployment can keep serving through additive changes. [Incident and decision record](https://github.com/mattpocock/course-video-manager/blob/main/docs/adr/0026-migrations-applied-by-hand.md), [production runbook](https://github.com/mattpocock/course-video-manager/blob/main/apps/remote/README.md)
+In v1, each migration gets a folder. A graph connects snapshots across branches, replacing the shared journal file.
 
-**BaaS inference.** Copy the reviewable SQL and migration-history pattern. Support Drizzle as an external authoring option for teams that already use it. Requiring Drizzle declarations for every attached database would duplicate BaaS’s existing Postgres discovery and constrain older or externally owned objects to what Kit can model. [Drizzle workflow options](https://orm.drizzle.team/docs/migrations), [BaaS tables and links](../tables-and-links.md)
+- `check` catches some changes that depend on branch order.
+- A PR Action can flag those conflicts.
+- Full folder names identify missing migrations.
+- An older timestamp alone no longer rules one out.
+
+`up` converts local metadata. Rehearse the separate database journal upgrade because it can also run pending migrations. [Kit tags](https://registry.npmjs.org/-/package/drizzle-kit/dist-tags), [ORM tags](https://registry.npmjs.org/-/package/drizzle-orm/dist-tags), [v1 changes](https://orm.drizzle.team/docs/v0-v1-changes), [upgrade guide](https://orm.drizzle.team/docs/upgrade-v1), [PR Action](https://github.com/drizzle-team/drizzle-orm/discussions/5876)
+
+### How to start with existing Postgres
+
+Inspect the database read-only first. Set explicit schema and table filters. In 0.x, `pull` and `push` defaulted to `public`. In v1, they default to all schemas.
+
+The release candidate documents `pull --init`. It writes migration history to mark the initial schema as applied. Verify that baseline before running it.
+
+Compare the generated declarations with the actual catalog. Coverage depends on the tool and version.
+
+- Extensions, views, triggers and functions
+- Grants and row-level security
+- Indexes and externally managed objects
+
+[Pull and baseline](https://orm.drizzle.team/docs/drizzle-kit-pull), [config](https://orm.drizzle.team/docs/drizzle-config-file), [v1 defaults](https://orm.drizzle.team/docs/v0-v1-changes), [views](https://orm.drizzle.team/docs/views), [RLS](https://orm.drizzle.team/docs/rls)
+
+### What to check in CI
+
+Pin the Kit and ORM versions together. Run `check` against the merged PR result.
+
+- Regenerate conflicting, unapplied changes against current main.
+- Replay a fresh install and an upgrade.
+- Leave applied files unchanged.
+- Verify hand-edited SQL matches the declarations and snapshots.
+
+`check` examines local history. `migrate` relies on the database journal. To catch SQL changes made outside that workflow, compare the live catalog with the expected deployed schema.
+
+Verify applied checksums independently if the pinned version doesn’t enforce them adequately. [Check](https://orm.drizzle.team/docs/drizzle-kit-check), [v1 upgrade](https://orm.drizzle.team/docs/upgrade-v1), [hash enforcement report](https://github.com/drizzle-team/drizzle-orm/issues/6706)
+
+### How to handle data changes and rollback
+
+Use `generate --custom` for SQL the generator can’t express, including small, bounded data changes. Run large backfills as separate jobs that can resume after interruption.
+
+An aborted transaction can roll back its changes. Kit’s documented workflow applies migrations forward. Automatic down migrations were still a feature request at the time of review.
+
+Plan a compensating SQL change. If data is lost, recover it from backup. [Custom migrations](https://orm.drizzle.team/docs/drizzle-kit-generate), [rollback request](https://github.com/drizzle-team/drizzle-orm/issues/2352)
+
+Check the runner before promising an online index build. `CREATE INDEX CONCURRENTLY` has to run outside a transaction.
+
+- The stable Postgres ORM runner wraps pending migrations in one transaction.
+- The release candidate removes `.concurrently()` from schema declarations.
+
+Review the restrictions on custom migrations and choose a runner that can execute the statement outside a transaction. [Stable runner source](https://github.com/drizzle-team/drizzle-orm/blob/0.45.4/drizzle-orm/src/pg-core/dialect.ts), [v1 changes](https://orm.drizzle.team/docs/v0-v1-changes), [Postgres CREATE INDEX](https://www.postgresql.org/docs/14/sql-createindex.html)
+
+### What users reported
+
+Earlier users ran into journal conflicts when branches added migrations in parallel. Some older pending migrations were skipped after a newer timestamp had been applied. The v1 workflow addresses both problems. [Parallel migrations](https://github.com/drizzle-team/drizzle-orm/issues/2488), [high-water mark](https://github.com/drizzle-team/drizzle-orm/issues/5316)
+
+Release candidate users reported slow checks for whether migrations could run in either order. One schema conversion also generated unexpected index rebuilds. [RC performance](https://github.com/drizzle-team/drizzle-orm/issues/5777), [RC conversion](https://github.com/drizzle-team/drizzle-orm/issues/6589)
+
+A stable Kit 0.31.11 report showed a composite foreign key generated before the unique constraint it needed. A 2024 Hacker News account described early rollback difficulties. [Stable FK ordering](https://github.com/drizzle-team/drizzle-orm/issues/6676), [HN account](https://news.ycombinator.com/item?id=41204356)
+
+These reports give us reasons to review and replay migrations on a pinned version. They don’t tell us how often failures occur.
+
+### How one project protects production
+
+Matt Pocock’s Course Video Manager documented a preview build that could apply unmerged migrations to production. The project moved migrations out of preview builds.
+
+At the time of review, its production-only job followed these steps.
+
+- Take a backup.
+- Acquire a Postgres advisory lock.
+- Recheck pending migrations.
+- Apply the changes.
+
+The previous deployment can keep serving through additive changes. [Incident and decision record](https://github.com/mattpocock/course-video-manager/blob/main/docs/adr/0026-migrations-applied-by-hand.md), [production runbook](https://github.com/mattpocock/course-video-manager/blob/main/apps/remote/README.md)
+
+### What BaaS should borrow
+
+Keep reviewed SQL and a history of applied migrations. Teams already using Drizzle should be able to keep it as their external authoring tool.
+
+Requiring Drizzle declarations for every attached database would duplicate BaaS’s Postgres discovery. It would also limit support for older and externally managed objects to what Kit can represent. [Drizzle workflow options](https://orm.drizzle.team/docs/migrations), [BaaS tables and links](../tables-and-links.md)
 
 ## Directus · Model visually and promote snapshots
 
-**Confirmed.** Directus works UI-first in Data Studio and DB-first when attached to SQL tables. Collections and fields combine physical tables and columns with Directus metadata. Some fields, such as reverse relationship aliases, have no physical column. Studio and the API can change the live database. [Data model](https://directus.com/docs/getting-started/data-model), [collections](https://directus.com/docs/guides/data-model/collections), [fields](https://directus.com/docs/guides/data-model/fields), [relationships](https://directus.com/docs/guides/data-model/relationships)
+You can start in Directus Data Studio or attach Directus to existing SQL tables. Studio and the API can both change the live database.
 
-- **Classic schema CLI/API.** `npx directus schema snapshot ./snapshot.yaml` exports the data model as YAML or JSON. `npx directus schema apply --dry-run ./snapshot.yaml` previews the changes against the target. `schema apply` computes and applies a target-relative diff. Over HTTP, export from source with `GET /schema/snapshot`, post it to the target’s `/schema/diff`, review, then send the returned diff and hash to the target’s `/schema/apply`. Git holds the snapshot. Each target computes its own steps. [v12.7 CLI flags](https://raw.githubusercontent.com/directus/directus/v12.7.0/api/src/cli/index.ts), [CLI apply source](https://github.com/directus/directus/blob/v12.7.0/api/src/cli/commands/schema/apply.ts), [Schema API](https://directus.com/docs/api/schema), [promotion walkthrough](https://directus.com/docs/tutorials/migration/promoting-changes-between-environments-in-directus)
-- **Scope and drift.** The current API defaults to `mirror` for diff. `merge` suppresses removals but can still update existing fields. A partial snapshot limits the diff scope, while the apply hash covers the full target schema. Stale hashes cause apply to fail by default. Version/vendor compatibility at diff and stale-hash checking at apply are distinct gates with distinct `force` effects. A matching hash says the target still matches the state used to plan. It cannot tell whether the original target was expected or whether its rows can tolerate a change. [Schema API](https://directus.com/docs/api/schema)
-- **Environment Sync.** Directus announced the separate `d6s` CLI workflow with v12.3. The guide requires matching Directus versions, including patch, and the same DB vendor, with both instances at least 12.2.0. Run `d6s sync pull --from dev`, review deterministic JSON per collection or resource, then `sync diff --to staging` and `sync push --to staging`. Repeat for prod using the same committed files. Default `merge` suppresses deletions. `mirror` needs separate delete consent. Configuration includes supported roles, policies, flows, settings and other system records. Ordinary project content is outside this workflow. [Release announcement](https://directus.com/resources/12.3-release-notes), [overview](https://directus.com/docs/guides/environment-sync), [workflow and identity](https://directus.com/docs/guides/environment-sync/how-it-works)
-- **Teams and CI.** Scope pulls so unrelated work stays out of the PR. Check the merged desired state and run a target diff. CI uses environment credentials and JSON output, stops on ambiguous record identity, and can gate deletions independently. Record mappings belong to a source/target pair. The tool’s schema plan is hash-checked, while the configuration preview is advisory. Schema runs first and configuration has its own transaction. If phase two fails, inspect the target and rerun the pending work. Secret stripping is field-aware and free-form flow values can still carry secrets. [Common workflows](https://directus.com/docs/guides/environment-sync/common-workflows), [CI](https://directus.com/docs/guides/environment-sync/ci-and-automation), [secrets and limitations](https://directus.com/docs/guides/environment-sync/secrets-and-limitations)
-- **Backfill and undo.** Write hand-authored Knex `up`/`down` migrations for DB operations and bounded backfills. `bootstrap` or `database migrate:latest` runs internal and custom migrations, so the release must explicitly order any hydration that needs collections created by a later snapshot apply. A compatible old snapshot or Git revert plus another push can restore model/config shape under the tool’s deletion rules. `database migrate:down` runs the relevant reversal for that migration path. A down script restores only what it was written to preserve. Recover deleted content from a data backup. Long-running transformations still need batching, compatibility and verification. [Custom migrations](https://directus.com/docs/configuration/migrations), [v12.7 server migration command](https://github.com/directus/directus/blob/v12.7.0/api/src/cli/commands/database/migrate.ts), [Environment Sync rollback](https://directus.com/docs/guides/environment-sync/common-workflows), [Cloud backups](https://directus.com/docs/cloud/projects/backups)
+Collections and fields combine database tables and columns with Directus metadata. Some fields, like reverse relationship aliases, have no physical column. [Data model](https://directus.com/docs/getting-started/data-model), [collections](https://directus.com/docs/guides/data-model/collections), [fields](https://directus.com/docs/guides/data-model/fields), [relationships](https://directus.com/docs/guides/data-model/relationships)
 
-**Reported experience.** A practitioner on HN used Directus for CRUD alongside an external Postgres migration owner. Directus users have reported snapshot trouble with pre-existing indexes, sequence defaults, and mixed SQL/Studio ownership in v11. A 2026 Environment Sync report describes a flow rewire hitting a uniqueness constraint during import. An RFC participant described needing to exclude customer-owned configuration in a central rollout. These are distinct failure modes. Older v11 reports warrant compatibility tests and do not establish that v12 reproduces them. [HN practitioner](https://news.ycombinator.com/item?id=32107330), [existing indexes](https://github.com/directus/directus/issues/24453), [sequence default](https://github.com/directus/directus/issues/23564), [mixed ownership](https://github.com/directus/directus/issues/25760), [flow rewire](https://github.com/directus/directus/issues/28520), [RFC feedback](https://community.directus.com/t/directus-environment-sync-rfc/2362)
+### How the classic schema workflow works
 
-**BaaS inference.** Directus gives BaaS its closest interaction model. Copy scoped snapshots, target previews and configuration identity mapping. For customer Postgres, pair those with an ordered change artifact so a rename, copy and drop remain deliberate steps. A schema diff can describe how shapes differ, while the intended transformation still needs a human or an explicit authoring operation. Treat generated DDL and existing object coverage as things to verify before touching production. [Schema API](https://directus.com/docs/api/schema), [Environment Sync limits](https://directus.com/docs/guides/environment-sync/secrets-and-limitations)
+Git holds a snapshot of the desired model. Each target calculates the steps it needs to get there.
+
+| CLI command                                           | What it does                             |
+| ----------------------------------------------------- | ---------------------------------------- |
+| `npx directus schema snapshot ./snapshot.yaml`        | Exports the model as YAML or JSON        |
+| `npx directus schema apply --dry-run ./snapshot.yaml` | Previews changes against the target      |
+| `schema apply`                                        | Calculates and applies the target’s diff |
+
+The HTTP API follows the same workflow.
+
+- Export the source with `GET /schema/snapshot`.
+- Post the snapshot to the target’s `/schema/diff`.
+- Review the proposed changes.
+- Send the returned diff and hash to `/schema/apply`.
+
+[v12.7 CLI flags](https://raw.githubusercontent.com/directus/directus/v12.7.0/api/src/cli/index.ts), [CLI apply source](https://github.com/directus/directus/blob/v12.7.0/api/src/cli/commands/schema/apply.ts), [Schema API](https://directus.com/docs/api/schema), [promotion walkthrough](https://directus.com/docs/tutorials/migration/promoting-changes-between-environments-in-directus)
+
+### What the preview protects
+
+The classic API defaults to `mirror` when calculating a diff. `merge` skips removals but can still update existing fields.
+
+A partial snapshot limits what Directus compares. The apply hash covers the target’s entire schema. By default, Directus rejects a stale hash.
+
+There are two separate checks. `force` affects each differently.
+
+- Diff checks Directus version and database vendor compatibility.
+- Apply checks whether the target changed since planning.
+
+A matching hash tells you the target still matches the plan’s starting point. You still need to verify that starting point and check whether existing rows can handle the change. [Schema API](https://directus.com/docs/api/schema)
+
+### How Environment Sync moves configuration
+
+Directus announced the separate `d6s` CLI workflow with v12.3. The guide requires both instances to run at least 12.2.0, use the same database vendor and match Directus versions down to the patch.
+
+- Pull changes with `d6s sync pull --from dev`.
+- Review the repeatable JSON output per collection or resource.
+- Preview with `sync diff --to staging`.
+- Apply with `sync push --to staging`.
+- Promote the same committed files to prod.
+
+Environment Sync defaults to `merge`, which skips deletions. `mirror` requires separate consent to delete.
+
+It covers supported roles, policies, flows, settings and other system records. Ordinary project content stays out of the workflow. [Release announcement](https://directus.com/resources/12.3-release-notes), [overview](https://directus.com/docs/guides/environment-sync), [workflow and identity](https://directus.com/docs/guides/environment-sync/how-it-works)
+
+### What to check in CI
+
+Limit each pull to the changes that belong in the PR. Check the merged model and configuration, then run a diff against the target.
+
+- Use environment credentials and JSON output.
+- Stop when record identity is ambiguous.
+- Approve deletions separately.
+- Keep record mappings specific to each source and target.
+
+Directus verifies the schema plan’s hash. The configuration preview is advisory. Schema changes run first, then configuration runs in its own transaction. If configuration fails, inspect the target and rerun the pending work.
+
+Directus strips secrets from known fields. Free-form flow values can still contain secrets. [Common workflows](https://directus.com/docs/guides/environment-sync/common-workflows), [CI](https://directus.com/docs/guides/environment-sync/ci-and-automation), [secrets and limitations](https://directus.com/docs/guides/environment-sync/secrets-and-limitations)
+
+### How to backfill and undo changes
+
+Write Knex `up` and `down` migrations for database operations and bounded backfills. Both `bootstrap` and `database migrate:latest` run internal and custom migrations.
+
+Order the release carefully. If a backfill needs collections that a later snapshot creates, apply that snapshot before populating them.
+
+A compatible older snapshot or a Git revert followed by another push can restore the model and configuration, subject to deletion rules. `database migrate:down` runs the reversal for the relevant migration.
+
+A down script can only restore what it was written to preserve. Recover deleted content from a data backup. Long-running transformations still need batching, compatibility checks and verification. [Custom migrations](https://directus.com/docs/configuration/migrations), [v12.7 server migration command](https://github.com/directus/directus/blob/v12.7.0/api/src/cli/commands/database/migrate.ts), [Environment Sync rollback](https://directus.com/docs/guides/environment-sync/common-workflows), [Cloud backups](https://directus.com/docs/cloud/projects/backups)
+
+### What users reported
+
+One Hacker News practitioner used Directus for CRUD while another tool managed Postgres migrations. [HN practitioner](https://news.ycombinator.com/item?id=32107330)
+
+Directus v11 users reported snapshot problems involving existing indexes, sequence defaults and changes split between SQL and Studio. Those cases deserve compatibility tests. The reports don’t establish that v12 has the same problems. [Existing indexes](https://github.com/directus/directus/issues/24453), [sequence default](https://github.com/directus/directus/issues/23564), [mixed ownership](https://github.com/directus/directus/issues/25760)
+
+A 2026 Environment Sync report described an import hitting a uniqueness constraint while reconnecting a flow. An RFC participant needed to exclude customer-owned configuration from a central rollout. [Flow rewire](https://github.com/directus/directus/issues/28520), [RFC feedback](https://community.directus.com/t/directus-environment-sync-rfc/2362)
+
+### What BaaS should borrow
+
+Directus comes closest to how we want developers to work in BaaS.
+
+- Export only the objects the team wants to manage.
+- Preview changes against each target.
+- Map configuration records across environments.
+
+For customer Postgres databases, also record the intended changes in order. A diff can show that one column disappeared and another appeared. Someone still needs to say whether to rename the column, copy its values or drop it.
+
+Verify generated SQL and coverage of existing objects before touching production. [Schema API](https://directus.com/docs/api/schema), [Environment Sync limits](https://directus.com/docs/guides/environment-sync/secrets-and-limitations)
 
 ## What Postgres makes possible
 
-**Confirmed.** Postgres can make many schema changes transactionally. Locks still matter. Most `ALTER TABLE` forms take an `ACCESS EXCLUSIVE` lock unless documented otherwise. Even a fast catalog change can queue behind a long transaction and block later traffic. On Postgres 14+, adding a column with a nonvolatile default can avoid rewriting the table. Volatile defaults and many type changes can rewrite it. In BaaS, live registry refresh and DDL availability are two different operations. The schema manager already uses transaction-scoped advisory locking and a local lock timeout. Its ordinary index builds can still block writers. [ALTER TABLE](https://www.postgresql.org/docs/14/sql-altertable.html), [Postgres locks](https://www.postgresql.org/docs/14/explicit-locking.html), [GoCardless incident](https://gocardless.com/blog/zero-downtime-postgres-migrations-the-hard-parts), [BaaS schema manager](../../packages/server/src/schema-manager/schema-manager.ts)
+Postgres can run many schema changes in a transaction. The biggest availability risk can be waiting for the lock.
 
-| Change                                | A lower-impact Postgres pattern                                                                                                                                                                                                  |
-| ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Add a field used by live clients      | Add a nullable or compatible field. Keep old and new readers and writers working through the rollout. Estimate lock acquisition separately from execution.                                                                       |
-| Rename or change a type               | Add the new field, synchronize writers, backfill in resumable batches, validate, switch readers, then drop the old field in a later release. A native rename preserves database values but changes the name clients use.         |
-| Add a large index                     | Use `CREATE INDEX CONCURRENTLY` outside a transaction block. Check for an invalid index after interruption. Recover according to observed catalog state before retrying.                                                         |
-| Add a foreign key or check constraint | Once new writes comply, add it `NOT VALID`, fix old violations, then `VALIDATE CONSTRAINT`. Validation uses a lighter lock. Adding the constraint itself still takes locks and enforces it on new writes.                        |
-| Make a field required or unique       | Check for nulls or duplicates first. On supported cases, validate a `CHECK (column IS NOT NULL)` before `SET NOT NULL` to avoid its full scan. Build a qualifying unique index concurrently before attaching it as a constraint. |
-| Retire objects                        | Inventory dependencies and active clients, ensure reliable recovery, and schedule the drop separately. Review cascading operations explicitly.                                                                                   |
+Most forms of `ALTER TABLE` take an `ACCESS EXCLUSIVE` lock unless the docs say otherwise. Even a quick catalog update can queue behind a long transaction and block later requests.
+
+On Postgres 14+, adding a column with a nonvolatile default can avoid rewriting the table. Volatile defaults and many type changes can still cause a rewrite.
+
+BaaS already uses transaction-scoped advisory locks and a local lock timeout in the schema manager. Ordinary index builds can still block writers. We also need to account for the time between committing a schema change and refreshing the live registry. [ALTER TABLE](https://www.postgresql.org/docs/14/sql-altertable.html), [Postgres locks](https://www.postgresql.org/docs/14/explicit-locking.html), [GoCardless incident](https://gocardless.com/blog/zero-downtime-postgres-migrations-the-hard-parts), [BaaS schema manager](../../packages/server/src/schema-manager/schema-manager.ts)
+
+| Change                                | How to reduce the impact in Postgres                                                                                                                                                                                            |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Add a field used by live clients      | Add a nullable or otherwise compatible field. Keep old and new readers and writers working. Estimate lock wait separately from execution time.                                                                                  |
+| Rename a field or change its type     | Add the new field, keep writers in sync, backfill in resumable batches, validate and switch readers. Drop the old field in a later release. A native rename preserves values but changes the name clients use.                  |
+| Add a large index                     | Run `CREATE INDEX CONCURRENTLY` outside a transaction block. After an interruption, check for an invalid index. Inspect the catalog and repair any partial work before retrying.                                                |
+| Add a foreign key or check constraint | Once new writes comply, add the constraint as `NOT VALID`. Fix existing violations and run `VALIDATE CONSTRAINT`. Validation takes a lighter lock. Adding the constraint still takes locks and enforces it on new writes.       |
+| Make a field required or unique       | Check for nulls or duplicates. Where supported, validate `CHECK (column IS NOT NULL)` before `SET NOT NULL` to avoid a full scan. For uniqueness, build a qualifying unique index concurrently, then attach it as a constraint. |
+| Retire objects                        | Check dependencies and active clients. Verify recovery works. Schedule the drop separately and review anything it would delete through cascading operations.                                                                    |
 
 [Postgres ALTER TABLE](https://www.postgresql.org/docs/14/sql-altertable.html), [CREATE INDEX](https://www.postgresql.org/docs/14/sql-createindex.html), [dependency tracking](https://www.postgresql.org/docs/14/ddl-depend.html), [GitLab downtime practices](https://docs.gitlab.com/development/database/avoiding_downtime_in_migrations/), [Stripe’s live migration](https://stripe.com/blog/online-migrations)
 
-**Backfill and recovery.** Keep long updates out of the DDL transaction. Checkpoint by stable key or range, commit small batches, make writes safe to retry, and throttle against lock waits, write latency and replication lag. Check the end condition against current writes. SQL backfills bypass BaaS server-side write hooks, so decide explicitly whether a backfill should send WebSocket events, enqueue triggers, or affect application audit state. An early app rollback can use the original fields while they remain current. A committed migration generally needs a forward repair. Recover lost data from a tested backup or point-in-time restore, with reconciliation for writes after the recovery point. [GitLab batched migrations](https://docs.gitlab.com/development/database/batched_background_migrations/), [Stripe](https://stripe.com/blog/online-migrations), [Postgres rollback](https://www.postgresql.org/docs/14/sql-rollback.html), [point-in-time recovery](https://www.postgresql.org/docs/14/continuous-archiving.html), [BaaS request architecture](../architecture.md#how-a-request-flows)
+### How to run a large backfill
+
+Keep long updates outside the schema change transaction.
+
+- Save progress by stable key or range.
+- Commit small batches.
+- Make each write safe to retry.
+- Watch lock waits, write latency and replication lag.
+- Slow down when the database falls behind.
+- Verify the result against writes still coming in.
+
+SQL backfills bypass BaaS server-side write hooks. Decide whether the backfill should send WebSocket events, enqueue triggers or update the app’s audit history. [GitLab batched migrations](https://docs.gitlab.com/development/database/batched_background_migrations/), [Stripe](https://stripe.com/blog/online-migrations), [BaaS request architecture](../architecture.md#how-a-request-flows)
+
+### How to recover
+
+You can roll the app back early if the original fields are still current. Once a migration commits, you’ll generally need a new migration to repair it.
+
+Recover lost data from a tested backup or point-in-time restore. Reconcile writes made after the recovery point. [Postgres rollback](https://www.postgresql.org/docs/14/sql-rollback.html), [point-in-time recovery](https://www.postgresql.org/docs/14/continuous-archiving.html)
 
 ## Alternatives worth borrowing from
 
-| Alternative             | What it adds to this decision                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Prisma Migrate**      | A clear `migrate dev` / `migrate deploy` split, shadow database replay, and explicit baselining and hotfix reconciliation. Production deploy applies pending files and does not detect live schema drift. Borrow the workflow without requiring Prisma models. [Dev/prod](https://www.prisma.io/docs/orm/v7/prisma-migrate/workflows/development-and-production), [baseline](https://www.prisma.io/docs/orm/v7/prisma-migrate/workflows/baselining), [hotfixes](https://www.prisma.io/docs/orm/v7/prisma-migrate/workflows/patching-and-hotfixing) |
-| **Atlas**               | It can generate versioned SQL from declarative or database state, checksum the directory, and apply with advisory locking and explicit per-file transaction modes. Its documented migration lint and built-in deploy drift check require Atlas Pro. Evaluate it if BaaS needs a richer planner or execution tool. [Approaches](https://atlasgo.io/concepts/declarative-vs-versioned), [apply](https://atlasgo.io/versioned/apply), [lint](https://atlasgo.io/versioned/lint), [drift](https://atlasgo.io/versioned/drift-detection)                |
-| **Supabase migrations** | A Postgres-first precedent for SQL history, local reset and replay, and promoting the same migration files. Dashboard edits can be captured in dev. Remote edits need reconciliation with migration history. [Migrations](https://supabase.com/docs/guides/deployment/database-migrations), [environments](https://supabase.com/docs/guides/deployment/managing-environments), [branching](https://supabase.com/docs/guides/deployment/branching)                                                                                                  |
-| **Sqitch**              | Deploy, revert and verify scripts plus named dependencies. A useful model when verification or a hand-authored inverse matters enough to require separate files. [Postgres tutorial](https://sqitch.org/docs/manual/sqitchtutorial/)                                                                                                                                                                                                                                                                                                               |
-| **Graphile Migrate**    | A lightweight Postgres-first authoring loop with a mutable development migration, immutable committed SQL, a shadow database and roll-forward production workflow. A candidate for teams that want SQL as the authoring language. [Graphile Migrate](https://github.com/graphile/migrate)                                                                                                                                                                                                                                                          |
+| Alternative             | What it adds to this decision                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Prisma Migrate**      | Separate `migrate dev` and `migrate deploy` workflows, replay in a shadow database, and explicit steps for baselines and hotfixes. Production deploy applies pending files without checking for live schema drift. We can borrow the workflow without requiring Prisma models. [Dev/prod](https://www.prisma.io/docs/orm/v7/prisma-migrate/workflows/development-and-production), [baseline](https://www.prisma.io/docs/orm/v7/prisma-migrate/workflows/baselining), [hotfixes](https://www.prisma.io/docs/orm/v7/prisma-migrate/workflows/patching-and-hotfixing) |
+| **Atlas**               | Generates versioned SQL from declarations or a database, checksums the migration directory and applies changes with advisory locking. Each file can specify how it uses transactions. The documented migration lint and built-in deploy drift check require Atlas Pro. Evaluate Atlas if BaaS needs more help planning or running changes. [Approaches](https://atlasgo.io/concepts/declarative-vs-versioned), [apply](https://atlasgo.io/versioned/apply), [lint](https://atlasgo.io/versioned/lint), [drift](https://atlasgo.io/versioned/drift-detection)       |
+| **Supabase migrations** | Shows how to keep SQL history, reset and replay locally, and promote the same Postgres migration files. Developers can capture dashboard edits in dev. Remote edits need to be reconciled with migration history. [Migrations](https://supabase.com/docs/guides/deployment/database-migrations), [environments](https://supabase.com/docs/guides/deployment/managing-environments), [branching](https://supabase.com/docs/guides/deployment/branching)                                                                                                             |
+| **Sqitch**              | Separate deploy, revert and verify scripts with named dependencies. Useful when a change needs its own verification or a hand-written reversal. [Postgres tutorial](https://sqitch.org/docs/manual/sqitchtutorial/)                                                                                                                                                                                                                                                                                                                                                |
+| **Graphile Migrate**    | Developers edit a working migration, then commit SQL that stays unchanged. It uses a shadow database and rolls production forward. Worth considering for teams that want to write migrations in SQL. [Graphile Migrate](https://github.com/graphile/migrate)                                                                                                                                                                                                                                                                                                       |
 
 ## Recommendation for BaaS
 
-**Judgment.** Keep Postgres catalog discovery for runtime. Make reviewed, ordered migrations the production record for objects a team chooses to manage. Keep direct SQL and the existing Schema Management API as valid authoring paths. Add explicit preconditions and rollout state before introducing a production apply surface.
+Keep reading the Postgres catalog at runtime. For objects a team chooses to manage, use reviewed, ordered migrations as the production record.
 
-### 1. Give each change an owner
+Developers should be able to keep using SQL or the existing Schema Management API. Before BaaS can apply changes in production, it needs to know what must already be true and how far each rollout has progressed.
 
-| Scope                        | Recommended owner and artifact                                                                                                                                                                                                                                                                                                                      |
-| ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Customer schema**          | Default to **externally managed** when attaching to an existing database. Let its established runner apply SQL, then refresh BaaS. Optionally adopt an explicit allowlist of BaaS-managed objects after read-only inspection, dependency review and baseline verification. Commit ordered SQL or typed BaaS operations with explicit rename intent. |
-| **BaaS-owned system schema** | Ship a versioned, checksummed system migration set with BaaS releases. Run upgrades once in a dedicated release job with a DDL role. At startup, check the supported system schema version. Use the same release migrations to initialize a fresh installation.                                                                                     |
-| **Portable configuration**   | Provide a separate versioned JSON export/import for selected settings, roles, policies, table switches, polymorphic metadata and triggers as their formats are specified. Refer to dependencies by stable logical keys and map environment-specific values explicitly.                                                                              |
+### Give each change an owner
 
-For an existing installation, baseline the **observed** catalog and record what is owned, externally managed, or unsupported. An accepted baseline records an existing state without re-running its create statements. BaaS defaults to system bootstrap today when system tables are enabled, so verify the reserved schema and privileges before attachment. Treat custom columns and links on `system_users`, `system_files`, and `system_roles` as customer-owned extensions. Versioned release DDL should preserve them. [BaaS configuration](../../packages/server/src/config/server-config.ts), [system bootstrap](../../packages/server/src/system-access/system-tables.ts), [custom system fields](../tables-and-links.md), [Prisma baseline reference](https://www.prisma.io/docs/orm/v7/prisma-migrate/workflows/baselining)
+| Scope                        | Who manages it and what ships                                                                                                                                                                                                                                                                                                      |
+| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Customer schema**          | Default to **externally managed** for existing databases. Let the team’s migration runner apply SQL, then refresh BaaS. Teams can opt specific objects into BaaS management after read-only inspection, dependency review and baseline verification. Commit ordered SQL or typed BaaS operations that identify renames explicitly. |
+| **BaaS-owned system schema** | Ship versioned migrations with checksums in each BaaS release. Run upgrades once in a dedicated release job with a role that can change the schema. Check the supported system schema version at startup. Use the same migrations for fresh installs.                                                                              |
+| **Portable configuration**   | Export and import versioned JSON separately. Include selected settings, roles, policies, table switches, polymorphic metadata and triggers as we define their formats. Give dependencies stable logical keys and map environment-specific values explicitly.                                                                       |
 
-### 2. Start with a CLI and an auditable SQL workflow
+For an existing installation, record what’s actually in the catalog. Mark which objects BaaS owns, which have an external owner and which BaaS can’t support.
 
-1. **Author on an isolated dev database.** Use SQL, an existing migration tool, or BaaS admin HTTP/MCP. Export a canonical, scoped snapshot for review and drift checks. Capture BaaS edits as typed operations with explicit renames and dependencies. For objects outside BaaS’s supported operation set, keep SQL review and ownership in the external workflow. A Postgres schema-only dump is useful alongside the BaaS schema view for catalog details the API does not expose. [BaaS schema API](../tables-and-links.md), [pg_dump](https://www.postgresql.org/docs/14/app-pgdump.html)
-2. **Review the actual transition.** Record migration ID, checksum, scope, prerequisite state, operations or SQL, expected post-state and any backfill or recovery steps. Show destructive operations, dependencies and any likely locks or rewrites. Compare expected applied history **and** the actual catalog against the expected prior state. If there is unexplained drift, stop. Reconcile a hotfix with a reviewed migration or an explicitly verified baseline repair. A single hash can keep a plan fresh within its fingerprinted scope. It cannot establish that the baseline was correct. [Directus schema hash](https://directus.com/docs/api/schema), [Prisma hotfix reconciliation](https://www.prisma.io/docs/orm/v7/prisma-migrate/workflows/patching-and-hotfixing), [Atlas drift](https://atlasgo.io/versioned/drift-detection)
-3. **Replay after merging.** On each PR, apply the merged result to disposable Postgres **14 and 17**, matching the current BaaS CI matrix. Test fresh replay and an upgrade from a populated supported baseline. Exercise retries, interrupted phases, off-plan drift, conflicts between branches and previous/current server compatibility. Verify row invariants, REST/MCP/OpenAPI behavior and policy/trigger references. Use a representative-size staging rehearsal for timing and locks. Rebase or regenerate unapplied overlapping changes. Add a new repair migration once an artifact has run in a shared or production target. [BaaS CI](../../.github/workflows/ci.yml), [Drizzle branch conflict design](https://github.com/drizzle-team/drizzle-orm/discussions/5005), [GitLab migration guide](https://docs.gitlab.com/development/migration_style_guide/)
-4. **Promote once per target.** A protected deployment job applies the same reviewed artifact and verifies its checksum. Use a separate migration credential with object ownership scoped to the job and a runtime role without DDL in managed production. Serialize writers that participate in the protocol. Use the same transaction lock as the Schema Management API for BaaS-owned transactional changes. For nontransactional steps, use an appropriate direct connection and an exclusive deployment mechanism that spans the phases, and gate other managed writers during the window. An advisory lock protects against cooperating writers only. Re-read the target in the apply phase, use bounded lock waits, journal transactional changes with their commit, and keep explicit states and catalog verification for nontransactional steps. [BaaS advisory lock](../../packages/server/src/schema-manager/schema-manager.ts), [Postgres advisory locks](https://www.postgresql.org/docs/14/explicit-locking.html), [PgBouncer connection modes](https://github.com/pgbouncer/pgbouncer/blob/master/doc/usage.md)
-5. **Reconcile BaaS behavior and refresh.** For a BaaS-managed rename or drop, reuse the metadata logic or require an explicit translation for affected policies, relationships, routes, table switches and triggers. External SQL bypasses those schema-manager operations. Apply config only when its dependencies exist, then refresh and verify every serving instance’s registry and OpenAPI. Current refresh serialization is process-local. If DDL commits and refresh fails, retry the refresh and verify the catalog before considering any DDL retry. [Schema manager](../../packages/server/src/schema-manager/schema-manager.ts), [refresh implementation](../../packages/server/src/app.ts), [tables and links](../tables-and-links.md)
+Accepting a baseline records the existing state without rerunning its create statements. At the time of review, BaaS bootstrapped system tables by default when enabled. Check the reserved schema and privileges before attaching.
 
-### 3. Make the first release small
+Customers can add columns and links to `system_users`, `system_files` and `system_roles`. Treat those extensions as customer-owned and preserve them through BaaS upgrades. [BaaS configuration](../../packages/server/src/config/server-config.ts), [system bootstrap](../../packages/server/src/system-access/system-tables.ts), [custom system fields](../tables-and-links.md), [Prisma baseline reference](https://www.prisma.io/docs/orm/v7/prisma-migrate/workflows/baselining)
 
-- **Build first.** Document the external SQL → BaaS metadata check → refresh path. Spec a read-only CLI snapshot/diff with an explicit scope, a config export/import preview, and one separately invoked `system_*` upgrade path. Test fresh install, legacy bootstrap baselining, a concurrent upgrade attempt, and retry after failure. Keep older servers compatible during the expand phase of system-table upgrades. Evaluate the installed Kysely 0.27.6 migrator for these bounded transactional releases. It provides an ordered name/timestamp history and an advisory lock. BaaS would still need content checksum validation and coordination with its schema-manager lock. [BaaS lockfile](../../pnpm-lock.yaml), [Kysely migrator](https://github.com/kysely-org/kysely/blob/0.27.6/src/migration/migrator.ts), [Postgres adapter](https://github.com/kysely-org/kysely/blob/0.27.6/src/dialect/postgres/postgres-adapter.ts)
-- **Config import defaults.** Use a positive list of portable fields. Represent project policy and automation references symbolically, preview effective grants, and reject unresolved or ambiguous mappings. Keep secrets, sessions, token hashes, credentials, live jobs, email envelopes, user assignments and content outside the default bundle. Require explicit approval for deletions. Treat config export as both schema-versioned and environment-aware. [BaaS permissions](../permissions.md), [BaaS triggers](../triggers.md), [Directus record identity and phases](https://directus.com/docs/guides/environment-sync/how-it-works), [Directus secrets and limitations](https://directus.com/docs/guides/environment-sync/secrets-and-limitations)
-- **Add managed promotion after that.** Start with a narrow set of existing builder operations, a reviewed artifact and drift checks. Keep Admin UI/MCP as clients of the same draft and preview API. Add capabilities for higher-risk changes only after the deployment runner can represent their lock, backfill and recovery requirements. Keep large backfills separate. Re-evaluate Atlas or another SQL planner if real integrations demand wider object coverage, and consider multi-version schemas if coordinated expand/contract still cannot meet measured availability targets. [Atlas generation](https://atlasgo.io/versioned/diff), [pgroll](https://github.com/xataio/pgroll)
+### Start with a CLI and a reviewable SQL workflow
 
-**Pilot to settle the open questions.** Rehearse a rename on a populated Postgres 14 and 17 copy with both old and new callers active, a BaaS policy and trigger referring to the field, a paused backfill, an out-of-band DDL change, and a failed post-commit refresh. Confirm no missing or duplicate values, unchanged access during the overlap, drift rejection, a restart from the checkpoint, and recovery of each serving process. Measure lock wait and request errors on representative data before publishing any availability claim. If the scoped snapshot cannot round-trip customer catalog objects without ambiguity, keep those objects under the external SQL owner.
+#### Make changes in an isolated dev database
 
-**Decision for the backlog.** Adopt **Drizzle-style reviewed SQL and immutable history, Directus-style scoped export and preview, and Convex-style expand/backfill/contract**. Implement the system upgrade path and read-only inspection first. Ship the authenticated configuration bundle and managed apply workflow as separately reviewable specs under [Dev-to-prod workflow](../../TODO.md#post-v1-roadmap).
+Use SQL, the team’s existing migration tool, or BaaS admin HTTP/MCP.
+
+- Export a consistent snapshot of the selected objects.
+- Use it for review and drift checks.
+- Record BaaS edits as typed operations.
+- Capture renames and dependencies explicitly.
+
+Keep unsupported objects under the external team’s SQL review and migration workflow. A Postgres schema-only dump can show catalog details missing from the BaaS API. [BaaS schema API](../tables-and-links.md), [pg_dump](https://www.postgresql.org/docs/14/app-pgdump.html)
+
+#### Review what will change
+
+Each migration should record enough for someone else to understand, run and verify it.
+
+- Migration ID, checksum and scope
+- Required starting state
+- SQL or typed operations
+- Expected result
+- Backfill and recovery steps
+- Destructive changes and affected dependencies
+- Likely locks and table rewrites
+
+Compare both the applied history and the live catalog with the expected starting state. Stop if anything differs without explanation.
+
+Reconcile a hotfix through a reviewed migration or an explicitly verified baseline repair. A hash can tell you whether the objects it covers have changed since planning. It can’t establish that the original baseline was correct. [Directus schema hash](https://directus.com/docs/api/schema), [Prisma hotfix reconciliation](https://www.prisma.io/docs/orm/v7/prisma-migrate/workflows/patching-and-hotfixing), [Atlas drift](https://atlasgo.io/versioned/drift-detection)
+
+#### Replay the merged changes
+
+For every PR, test the merged result on disposable Postgres **14 and 17** databases. Those were the versions in BaaS CI at the time of review.
+
+- Replay a fresh install.
+- Upgrade a populated, supported baseline.
+- Interrupt phases and retry them.
+- Introduce unplanned schema changes and branch conflicts.
+- Test the previous and current server versions together.
+- Verify row values and relationships.
+- Check REST, MCP and OpenAPI behavior.
+- Check policy and trigger references.
+
+Use a staging database of representative size to measure timing and locks.
+
+Rebase or regenerate overlapping changes that haven’t run yet. Once a migration runs in a shared environment or production, make repairs in a new migration. [BaaS CI](../../.github/workflows/ci.yml), [Drizzle branch conflict design](https://github.com/drizzle-team/drizzle-orm/discussions/5005), [GitLab migration guide](https://docs.gitlab.com/development/migration_style_guide/)
+
+#### Apply each migration once per target
+
+A protected deployment job should verify the checksum and apply the same reviewed migration to each target.
+
+Give the job separate credentials and ownership limited to the objects it manages. In managed production, keep schema changes out of the runtime role.
+
+Coordinate all tools that can change the managed schema. An advisory lock only protects against writers that agree to use it.
+
+For BaaS-owned changes that fit in a transaction, use the same transaction lock as the Schema Management API. Commit the migration history entry with the change.
+
+For steps that run outside a transaction, use a suitable direct connection. Give one deployment exclusive control across all phases and block other managed schema writers during that window.
+
+- Read the target again when applying.
+- Limit how long the job waits for locks.
+- Record progress for steps outside a transaction.
+- Verify those steps against the catalog.
+
+[BaaS advisory lock](../../packages/server/src/schema-manager/schema-manager.ts), [Postgres advisory locks](https://www.postgresql.org/docs/14/explicit-locking.html), [PgBouncer connection modes](https://github.com/pgbouncer/pgbouncer/blob/master/doc/usage.md)
+
+#### Update BaaS metadata and refresh every instance
+
+For a BaaS-managed rename or drop, reuse the schema manager’s metadata logic or require an explicit mapping for affected references.
+
+- Policies and relationships
+- Routes and table switches
+- Triggers
+
+External SQL bypasses those schema manager updates. Check the references before applying configuration, and wait until its dependencies exist.
+
+Refresh and verify the registry and OpenAPI on every serving instance. At the time of review, BaaS coordinated refreshes only within a single process.
+
+If the schema change commits and refresh fails, retry the refresh. Check the catalog before considering another attempt at the schema change. [Schema manager](../../packages/server/src/schema-manager/schema-manager.ts), [refresh implementation](../../packages/server/src/app.ts), [tables and links](../tables-and-links.md)
+
+### Keep the first release small
+
+#### Build read-only inspection and system upgrades first
+
+Document how to run external SQL, check BaaS metadata and refresh the server.
+
+Write specs for three capabilities.
+
+- A read-only CLI snapshot and diff with explicit scope
+- A preview of configuration exports and imports
+- A separately invoked upgrade path for `system_*` tables
+
+Test fresh installs, baselining older bootstrapped installations, concurrent upgrade attempts and retries after failure. Keep older servers working while upgrades add new system fields.
+
+Evaluate the installed Kysely 0.27.6 migrator for small releases that fit in a transaction. It records ordered migration names and timestamps and takes an advisory lock. BaaS would still need to verify content checksums and coordinate with the schema manager’s lock. [BaaS lockfile](../../pnpm-lock.yaml), [Kysely migrator](https://github.com/kysely-org/kysely/blob/0.27.6/src/migration/migrator.ts), [Postgres adapter](https://github.com/kysely-org/kysely/blob/0.27.6/src/dialect/postgres/postgres-adapter.ts)
+
+#### Make configuration imports predictable
+
+Include only fields explicitly approved for export. Version the bundle’s schema and account for differences between environments.
+
+- Use symbolic references for project policies and automations.
+- Preview the access each import would grant.
+- Reject missing or ambiguous mappings.
+- Require explicit approval for deletions.
+
+Leave these out of the default bundle.
+
+- Secrets, credentials, sessions and token hashes
+- Live jobs and email envelopes
+- User assignments and content
+
+[BaaS permissions](../permissions.md), [BaaS triggers](../triggers.md), [Directus record identity and phases](https://directus.com/docs/guides/environment-sync/how-it-works), [Directus secrets and limitations](https://directus.com/docs/guides/environment-sync/secrets-and-limitations)
+
+#### Add managed promotion next
+
+Start with a few operations the existing schema builder supports. Require a reviewed migration and drift checks. Have the Admin UI and MCP use the same API to draft and preview changes.
+
+Add higher-risk operations once the deployment runner can describe and handle their locks, backfills and recovery steps. Keep large backfills separate.
+
+Revisit Atlas or another SQL planner if real integrations need broader Postgres coverage. Consider supporting multiple schema versions if staged rollouts still miss measured availability targets. [Atlas generation](https://atlasgo.io/versioned/diff), [pgroll](https://github.com/xataio/pgroll)
+
+### Pilot a rename before promising availability
+
+Rehearse a rename on populated copies of Postgres 14 and 17. Keep old and new clients active throughout the rollout.
+
+- Reference the field from a BaaS policy and trigger.
+- Pause the backfill.
+- Change the schema outside the migration workflow.
+- Fail a refresh after the schema change commits.
+
+Verify the outcomes that matter to customers.
+
+- No missing or duplicate values
+- Unchanged access while both versions are active
+- Rejection of unexpected schema changes
+- Backfill resumption from the saved checkpoint
+- Recovery of every serving process
+
+Measure lock waits and request errors on representative data before making availability claims.
+
+If a scoped snapshot can’t export and recreate a customer’s catalog objects unambiguously, leave those objects with the external SQL owner.
+
+### Backlog decision
+
+Borrow the parts each tool handles well.
+
+- **Drizzle** — Review SQL and preserve applied migration history.
+- **Directus** — Export selected objects and preview each target.
+- **Convex** — Expand, backfill, then tighten the schema.
+
+Build system upgrades and read-only inspection first. Give the authenticated configuration bundle and managed deployment workflow separate specs under [Dev-to-prod workflow](../../TODO.md#post-v1-roadmap).
 
 ## Research receipt
 
-- **Run** `mq2-q0797-a1` · **Date** 2026-12-01 · **Category** product and production architecture comparison.
-- **Sam’s Research skill SHA-256** `be17dc0f4ed5b18a0ccefa91e31eee76b866b496e2ffe4740aeac0a22ffa3eb9`.
-- **Evidence limits.** Product behavior comes from docs, versioned code, package tags, and firsthand reports. Issue reports are examples, with no denominator. This was a source review with local code inspection. Product migrations, upgrade rehearsals, and the proposed BaaS flow were not executed.
-- **Access.** Read docs and code via HTTP, issue bodies via `gh api`, and HN comments via Algolia. Reddit, Stack Exchange, and Wayback were excluded because those routes are blocked on this machine. Dead docs routes and the replacements used are recorded below.
+| Item                         | Details                                                            |
+| ---------------------------- | ------------------------------------------------------------------ |
+| Run                          | `mq2-q0797-a1`                                                     |
+| Date                         | 2026-12-01                                                         |
+| Category                     | Product and production architecture comparison                     |
+| Sam’s Research skill SHA-256 | `be17dc0f4ed5b18a0ccefa91e31eee76b866b496e2ffe4740aeac0a22ffa3eb9` |
+
+**Evidence limits.** This review used product docs, versioned code, package tags, firsthand reports and local code inspection. Issue reports describe individual cases. We don’t know how common they are.
+
+The review didn’t run product migrations, rehearse upgrades or execute the proposed BaaS workflow.
+
+**Access.** The review used HTTP for docs and code, `gh api` for issue bodies and Algolia for Hacker News comments. Reddit, Stack Exchange and Wayback were excluded because this machine blocks those routes.
 
 ### For Sam to open
 
-The following routes returned HTTP 404 during collection. The memo uses the linked replacements.
+The links below returned HTTP 404 during collection. The review used the linked replacements.
 
-- The [Drizzle commutative-migrations docs route](https://orm.drizzle.team/docs/commutative-migrations) returned 404. The [maintainer discussion](https://github.com/drizzle-team/drizzle-orm/discussions/5005) and [v1 changes](https://orm.drizzle.team/docs/v0-v1-changes) cover the behavior.
-- The [Directus self-hosted CLI route](https://directus.com/docs/self-hosted/cli), [CLI commands route](https://directus.com/docs/self-hosted/cli-commands) and [import API route](https://directus.com/docs/api/import) returned 404. The [v12.7 server CLI code](https://raw.githubusercontent.com/directus/directus/v12.7.0/api/src/cli/index.ts) and [Environment Sync docs](https://directus.com/docs/guides/environment-sync/how-it-works) supplied the relevant details. The GitHub HTML view of the CLI entry point returned 503. Its raw source loaded.
-- The [old GitLab database migration style-guide route](https://docs.gitlab.com/development/database/migration_style_guide/) returned 404. The [current guide](https://docs.gitlab.com/development/migration_style_guide/) loaded.
+- The [Drizzle commutative-migrations docs route](https://orm.drizzle.team/docs/commutative-migrations) was unavailable.
+  - The [maintainer discussion](https://github.com/drizzle-team/drizzle-orm/discussions/5005) and [v1 changes](https://orm.drizzle.team/docs/v0-v1-changes) cover the behavior.
+- Three Directus routes were unavailable.
+  - [Self-hosted CLI](https://directus.com/docs/self-hosted/cli)
+  - [CLI commands](https://directus.com/docs/self-hosted/cli-commands)
+  - [Import API](https://directus.com/docs/api/import)
+  - The [v12.7 server CLI code](https://raw.githubusercontent.com/directus/directus/v12.7.0/api/src/cli/index.ts) and [Environment Sync docs](https://directus.com/docs/guides/environment-sync/how-it-works) supplied the details.
+  - GitHub’s HTML view of the CLI entry point returned 503. The raw source loaded.
+- The [old GitLab database migration style guide](https://docs.gitlab.com/development/database/migration_style_guide/) was unavailable.
+  - The [current guide](https://docs.gitlab.com/development/migration_style_guide/) loaded.
 
 ## Sources
 
