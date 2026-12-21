@@ -2,182 +2,571 @@
 
 2026-12-01
 
-> Research done with AI (OpenAI Codex agent, Sol), directed and reviewed by Sam Carlton. Verify before relying on it.
+> Sam Carlton directed and reviewed this research, done with AI (OpenAI Codex agent, Sol). Verify it before relying on it.
 >
-> Written 2026-12-01 against commit `0d8a798`, when this project was still called BaaS / Backend-in-a-Box (now Freebase). Since then the repo gained `seed:mvp`, `seed:wipe` and a dev-to-prod spec, so read "BaaS" as Freebase and check the "current state" notes against today's code.
+> We wrote this on 2026-12-01 against commit `0d8a798`. The project was still called BaaS / Backend-in-a-Box, now Freebase. Since then, the repo has gained `seed:mvp`, `seed:wipe` and a dev-to-prod spec. Read “BaaS” as Freebase and check the starting point below against today's code.
 
-The local loop works when a developer can start the backend, load familiar data, sign in as the right person, and reproduce a failure on another machine. Backend tools make parts of that loop easy, then lose time to runtime setup, hidden state, or differences between local and hosted environments.
+Developers need to start the backend, load familiar data, sign in as the right person and reproduce a bug on another machine. The biggest obstacles are getting everything running, figuring out what state the tools saved and catching differences between local and production behavior.
 
-**Recommendation.** Prototype a Docker-free daily loop with PGlite. Keep real Postgres in GitHub CI. Give both modes the same fixtures and auth checks. Make demo rows safe to remove and test users easy to sign in as through the normal auth path.
+**Try PGlite for everyday development without Docker. Keep real Postgres in GitHub CI.** Run the same sample data and auth checks on both. Let developers remove demo rows safely and sign in as test users through the app's normal login flow.
 
-| Daily job                  | Where developers get stuck                                                                                             | BaaS direction                                                                      |
-| -------------------------- | ---------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
-| Start, edit and inspect    | Native binaries can need downloads and ports. Docker stacks add image pulls and service health checks. [C01][] [S01][] | One command, with a visible data path and logs.                                     |
-| Test the change            | Emulators and embedded databases can miss production behavior. [F02][] [E06][]                                         | Use PGlite for iteration and real Postgres to check the release.                    |
-| Recreate data and identity | Reset can erase scratch data. A simulated identity can skip sign-in logic. [S17][] [IU27841][]                         | Load a known fixture, remove only its rows, and sign in through the real auth flow. |
+| Daily job                  | Where developers get stuck                                                                                             | What BaaS should do                                             |
+| -------------------------- | ---------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| Start, edit and inspect    | Native binaries need downloads and available ports. Docker adds image pulls and service health checks. [C01][] [S01][] | Start with one command. Show where data and logs live.          |
+| Test a change              | Emulators and embedded databases can miss production behavior. [F02][] [E06][]                                         | Use PGlite while editing. Check releases against real Postgres. |
+| Recreate data and identity | A reset can erase scratch data. A simulated identity can skip login logic. [S17][] [IU27841][]                         | Load known data, remove only its rows and sign in normally.     |
 
 ## Starting point in BaaS
 
-- The checkout runs one Node server against Postgres 14+. The quickstart uses Postgres 16 in Compose and the dev script watches server code. The server loads environment configuration and initializes its own `system_*` tables on boot. The DB client uses `pg.Pool` and Kysely with transaction-local statement timeouts. [README](../../README.md) · [Quickstart](../quickstart.md) · [CLI](../../packages/server/src/cli.ts) · [Database client](../../packages/server/src/db/database-client.ts)
-- GitHub Actions already provides Postgres 14 and 17 service containers and builds the BaaS image in the 17 job. The integration runner can use `TEST_DATABASE_URL`. The runner currently resets the entire `public` schema on that URL. It needs a disposable CI target. Docker mode should build on this path. [CI workflow](../../.github/workflows/ci.yml) · [Test runner](../../testing/postgres/src/index.ts)
-- The same server gates REST, MCP and WebSockets with live role and policy data. The API explorer and schema reload already exist. The browser admin UI, tracked config export and upgrades to managed system tables are roadmap items. [Architecture](../architecture.md) · [Auth](../auth.md) · [TODO](../../TODO.md)
+At the commit reviewed, BaaS ran one Node server against Postgres 14+. The quickstart used Postgres 16 in Compose. The dev script watched server code for changes.
+
+On startup, the server loaded environment settings and initialized its own `system_*` tables. The database client used `pg.Pool` and Kysely, with statement timeouts scoped to each transaction. [README](../../README.md) · [Quickstart](../quickstart.md) · [CLI](../../packages/server/src/cli.ts) · [Database client](../../packages/server/src/db/database-client.ts)
+
+GitHub Actions already ran Postgres 14 and 17 in service containers. The Postgres 17 job also built the BaaS image. Build Docker mode on that setup.
+
+**Give the integration runner a disposable database.** It accepts `TEST_DATABASE_URL` and resets the entire `public` schema at that URL. [CI workflow](../../.github/workflows/ci.yml) · [Test runner](../../testing/postgres/src/index.ts)
+
+The server checked live roles and policies for REST, MCP and WebSockets. BaaS already had an API explorer and schema reload. The browser admin UI, version-controlled config exports and upgrades to managed system tables were still on the roadmap. [Architecture](../architecture.md) · [Auth](../auth.md) · [TODO](../../TODO.md)
 
 ## Convex
 
-**First run and offline use.** `npx convex dev` can provision an anonymous local deployment without signing in. The CLI downloads the native backend on a cold setup, runs it as a child process, and watches files to type-check, regenerate bindings and push changes. Closing the parent takes down the backend and clears its logs. New deployments use project-local `.convex` state as of CLI 1.32, with existing deployments grandfathered. The earlier single-command write-up describes a home-directory path. Treat that as release history. [C01][] [C02][] [C03][] [C04][] [C05][] [C21][]
+### Getting started and working offline
 
-- **Version and download failures.** The changelog records GitHub download rate-limit fixes and deterministic Windows code-generation ordering fixes. Reports cover undocumented Node requirements on an older CLI, Windows ARM64 artifacts, and a pinned backend that still tried to fetch the latest release during first-run provisioning. The maintainer closed a previous offline failure after fixing reuse of an already-selected cached binary, with cold and new-project cases called out separately. Reports about telemetry and activity pings show why a warm-start test should run with networking disabled. An account-free setup can still need internet on the first run. [IC153][] [IC638][] [IC672][] [IC635][] [IJ73][] [C24][] [IJ131][] [C05][]
-- **Process and workspace collisions.** The most-reacted backend issue in the title search asked for predictable local ports. Other reports concern automatic `.env.local` writes, one-shot commands lingering after readiness, and the local bind address. The CLI removed misleading `--local` and `--cloud` flags in 1.40 in favor of explicit deployment selection. In 1.41, anonymous deployments got separate dashboard servers to prevent the dashboard from selecting the wrong backend. [IC288][] [IJ93][] [IJ195][] [IC200][] [C05][]
-- **Startup time and resource use.** One Linux report on CLI 1.43 and a September 2026 binary observed a first schema push with many indexes and a search index take 30–90 seconds intermittently, against 3–10 seconds when that case ran normally. Another report observed abandoned executor directories roughly 75–100 MB each and a commenter saw orphaned processes on macOS. Other reports describe schema-evaluation and runtime timeouts. These are versioned observations with different triggers. They do not establish a typical boot time or memory footprint. [IC586][] [IC580][] [IC578][] [IC611][] [IC608][]
+`npx convex dev` can start an anonymous local deployment without signing in. On a fresh install, the CLI downloads the native backend and runs it as a child process. It watches files, checks types, regenerates bindings and pushes changes.
 
-**Parity, tests and auth.** The local binary exercises the real backend more closely than `convex-test`, including backend limits. The mock can control time and inject an identity with `withIdentity`. That helps test permission logic, while an actual login is needed to test token verification, redirects and session state. Local Node actions use the installed Node, have host filesystem access, and lack cloud ingress for provider callbacks unless you provide a reachable endpoint. CI can run the project test script or provision its own deployment. The local runner has scheduling and determinism tradeoffs. [C01][] [C06][] [C07][] [C12][] [C22][] [C23][]
+Closing the parent process stops the backend and clears its logs. Since CLI 1.32, new deployments keep state in the project's `.convex` directory. Existing deployments keep their old location. The earlier single-command guide describes the old home-directory setup. [C01][] [C02][] [C03][] [C04][] [C05][] [C21][]
 
-**Data, logs and upgrades.** The import guide uses CSV, JSONL or ZIP. Replacing a table with empty JSONL clears it. Importing a ZIP fixture can bring IDs and relationships across when its formats support them. Data transformations still require application-level migrations even though schema changes are declared in TypeScript. Function logs can be tailed and correlated by request ID, with short dashboard history. Local dashboard access has browser-specific localhost limits. CLI 1.45 replaced the old snapshot export/import upgrade step with an in-place upgrade, addressing time and prompts tied to local data size. [C04][] [C05][] [C08][] [C09][] [C16][] [C17][] [C01][]
+**The first run can still need internet access.** The changelog records fixes for GitHub download rate limits and inconsistent code-generation order on Windows.
 
-**Hosted and self-hosted costs.** Cloud previews and usage have plan limits, and the local guide calls out linked cloud AI Gateway usage as billable even when the function runs locally. Self-hosting keeps the Convex programming model but adds responsibility for storage, admin keys, backups and coordinated backend/dashboard upgrades. One dashboard HTTP 500 report and reports about SQLite runtime behavior illustrate separate maintenance surfaces. Convex's own migration demo rewrites queries, mutations, actions, subscriptions and transaction boundaries when leaving the runtime for Postgres. It is a vendor demonstration of effort. One HN developer said the extent of an app rewrite kept them from adopting Convex in the first place. [C01][] [C14][] [C15][] [C18][] [C19][] [IC553][] [IC495][] [M04][] [HN41260776][]
+Developers also reported problems with several setups.
+
+- An older CLI had undocumented Node requirements.
+- Windows ARM64 builds caused trouble.
+- A pinned backend still tried fetching the latest release.
+
+A maintainer fixed an offline failure by reusing the cached binary the CLI had already selected. They called out fresh installs and new projects separately. Reports of telemetry and activity pings are another reason to test cached startup with networking disabled. [IC153][] [IC638][] [IC672][] [IC635][] [IJ73][] [C24][] [IJ131][] [C05][]
+
+### Running multiple projects
+
+Predictable local ports drew the most reactions in the backend issue title search. Other reports covered automatic `.env.local` edits, one-shot commands that kept running after startup and the address the backend listened on.
+
+CLI 1.40 removed the confusing `--local` and `--cloud` flags. Developers now select a deployment explicitly. In 1.41, anonymous deployments got separate dashboard servers so the dashboard wouldn't connect to the wrong backend. [IC288][] [IJ93][] [IJ195][] [IC200][] [C05][]
+
+### Startup time and resource use
+
+One Linux developer used CLI 1.43 and a September 2026 backend binary. Their first schema push included many indexes and a search index. It usually took 3–10 seconds but sometimes took 30–90 seconds.
+
+Another developer found abandoned executor directories of roughly 75–100 MB each. A commenter saw orphaned processes on macOS. Separate reports described timeouts during schema evaluation and execution.
+
+The versions and triggers varied. These reports don't establish typical startup time or memory use. [IC586][] [IC580][] [IC578][] [IC611][] [IC608][]
+
+### Testing permissions and login
+
+The local binary runs more of the real backend than `convex-test`, including backend limits. The mock lets tests control time and supply an identity through `withIdentity`.
+
+That works well for permission checks. Testing token verification, redirects and session state still takes a real login.
+
+Local Node actions use the installed Node version and can access the host filesystem. Provider callbacks need a reachable endpoint because the local backend lacks the cloud service's inbound routing.
+
+CI can run the project's test script or provision a deployment. The local runner has tradeoffs around scheduling and how consistently tests reproduce the same results. [C01][] [C06][] [C07][] [C12][] [C22][] [C23][]
+
+### Data, logs and upgrades
+
+Convex imports CSV, JSONL and ZIP files. Replacing a table with empty JSONL clears it. A ZIP fixture can preserve IDs and relationships when the formats inside support them.
+
+Developers declare schema changes in TypeScript. They still write application migrations to transform existing data.
+
+You can follow function logs and match them by request ID. The dashboard keeps a short history, and browsers differ in how they handle access to the local dashboard.
+
+Before CLI 1.45, upgrades exported and reimported a snapshot. Larger local datasets meant more waiting and prompts. Version 1.45 added in-place upgrades. [C04][] [C05][] [C08][] [C09][] [C16][] [C17][] [C01][]
+
+### Hosting costs and moving away
+
+Cloud plans limit previews and usage. The local guide warns that calls to a linked cloud AI Gateway are billable even when the function runs locally.
+
+Self-hosters keep the Convex programming model and take responsibility for several things.
+
+- Storage and backups
+- Admin keys
+- Coordinated backend and dashboard upgrades
+
+A dashboard HTTP 500 report and separate SQLite runtime reports illustrate the different parts operators may need to troubleshoot. [C01][] [C14][] [C15][] [C18][] [C19][] [IC553][] [IC495][]
+
+Convex's own migration demo shows what moving to Postgres can involve. It rewrites queries, mutations, actions, subscriptions and transaction boundaries. That's a vendor walkthrough. One developer on Hacker News (HN) said the size of the app rewrite kept them from adopting Convex in the first place. [M04][] [HN41260776][]
 
 ## Supabase
 
-**The CLI installs quickly. The stack has a longer path to readiness.** The npm route needs Node 20+, and the default `supabase start` workflow needs a Docker-compatible runtime. First run pulls the service images and tooling. The CLI reference recommends at least **7 GB RAM** for all services and lets developers exclude unused services. Local Studio and email capture come with the stack. Edge Functions use the hot-reload setting for local changes and have a V8 inspector path. Calling back into the host from a container can require different hostnames. Cached services can support local work offline, but check each operation separately, including typegen, image pulls, OAuth and optional services. [S01][] [S08][] [S24][] [IS265][] [IS3546][] [S32][]
+### Getting the stack ready
 
-**Docker-free Supabase has a different startup contract.** The experimental `stack` workflow began in CLI 2.119.0 and remains opt-in in v3. On supported Linux and Apple silicon macOS, native mode downloads verified archives and runs services as separate host processes. Windows and Intel Macs still need a container runtime. Postgres starts first and other services can start on demand. Native mode still needs a first-run download and shares the host's process table and file locks. It keeps state separately from standard Docker development. Current docs recommend containers when running several local projects. Early reports cover a Functions restart that failed and gateway keep-alive behavior seen in local dev and CI. [S33][] [S34][] [S35][] [S36][] [IS7009][] [IS6975][]
+Installing the CLI through npm requires Node 20+. The default `supabase start` workflow also needs a Docker-compatible runtime. The first run pulls service images and tooling.
 
-| Reported failure                                                    | Scope and follow-through                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| ------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Storage migration prevented startup** (41 reactions, 21 comments) | Linking a project could leave Storage migration state that the local image did not understand. A reporter confirmed the fix in CLI 2.62.10. A separate linked Postgres image regression was fixed in image versions 15.8.1.095 and 17.4.1.038, per a maintainer. [IS4466][] [RLS01][] [IS3632][]                                                                                                                                                                                                |
-| **Docker or service health failure hid the cause**                  | Podman support took two years from request to closure, and its health-check fixes went through a targeted PR. Other threads report Vector health failures and CI packages going missing during an upgrade. One connection bug behaved differently with `--debug`. [IS265][] [PRS2359][] [IS2588][] [IS5257][] [IS4142][]                                                                                                                                                                        |
-| **CI depended on platform schemas and CLI version**                 | An upgrade exposed `pgsodium` assumptions. A typegen regression in 2.106.0 demanded a cloud token even for local or URL-based generation. The maintainer linked a patch and suggested pinning to 2.105.0 in the interim. Current docs describe local and GitHub Actions typegen paths. [IS3358][] [IS5551][] [PRS5553][] [S07][] [S09][]                                                                                                                                                        |
-| **Studio behaved differently across modes**                         | Local log views returned 500/502 in reported versions. Local/self-hosted SQL snippets took from October 2023 to January 2026 for a documented solution (49 reactions, 74 comments). An auth-hook impersonation report shows that reading user metadata in Studio cannot test claims made during sign-in. A user-deletion regression was confirmed fixed in CLI 2.15.8, followed by a later report of the symptom. [IU18891][] [IU33549][] [IU17941][] [S29][] [IU27841][] [IU32901][] [RLS03][] |
+The CLI reference recommends at least **7 GB of RAM** for all services. Developers can leave out services they don't use.
 
-**Local auth is useful when you set it up like the hosted flow.** Mailpit catches local sign-in and reset messages, and test phone numbers can use fixed codes. Email confirmation defaults differ between local and hosted setups. The workflow guide distinguishes seeded records from login-capable users and recommends the Auth admin API or Studio for the latter. Run at least one real sign-in with the intended claims, callback URL and role. [S30][] [S31][] [S08][] [IU27841][]
+The stack includes local Studio and email capture. Edge Functions support hot reload and a V8 inspector. A container calling back to the host may need a different hostname.
 
-**Schema drift is expensive to debug.** Teams can capture schema changes from Studio or generate migrations from declared schema files. These two workflows have different inputs. Editing the remote dashboard can bypass the migration history. A long-running `db diff` thread documented the legacy engine omitting a view's `security_invoker` option (28 reactions, January 2023 to January 2026). One commenter said this drove them away. A maintainer pointed to pg-delta and a user verified that case. Current guides make pg-delta the default and describe a separate command for declarative sync. Other reports documented missing grants and repeated JOIN-view diffs in older CLI versions. Review migration SQL and test a clean replay before assuming that a successful generation preserved behavior. [S02][] [S04][] [S19][] [IS792][] [IS4027][] [IS4068][] [RLS02][] [S25][]
+Cached services can work offline. Check each operation separately, especially type generation, image pulls, OAuth and optional services. [S01][] [S08][] [S24][] [IS265][] [IS3546][] [S32][]
 
-**A reset is a rebuild.** Supabase applies migrations, then runs seed files in configured order. A local reset can lose scratch rows. Refreshing a preview by recreating it can lose ad hoc test edits, too. Older reports cover seeds firing triggers and generating duplicate keys, CLI SQL seeding with `COPY`, and an extra `supabase/` prefix in the branch executor. The request for a schema-specific reset matters for BaaS because deleting demo rows should not require destroying the developer's working database. [S03][] [S17][] [S06][] [IS184][] [IS2636][] [IS1420][] [IS4793][] [IS2626][]
+### Running without Docker
 
-**Target selection and branches.** Old reports describe opaque linked targets, a destructive confirmation defaulting to yes, and difficulty avoiding accidental writes to production. CLI v3 defaults database commands that can run locally to the local stack, requires explicit remote targeting for them, and defaults hosted write confirmations to No. Hosted-only commands can still pick the linked project. Hosted branches are data-less by default, with exceptions when explicitly populated. They can drift after another branch merges. New branch permissions can differ if grants were never recorded in a migration. Preview teardown on PR close differs from persistent environments. Dedicated project compute accrues while running and branch compute is a separate line item. The pricing page says free projects pause after a week of inactivity. A solo developer on HN reported 402s across their app after exceeding the free egress allowance. A highly reacted GitHub request asked for a lower paid tier. [IS4637][] [IS3910][] [IS1875][] [S18][] [S35][] [S05][] [S06][] [S26][] [IS3551][] [S21][] [S22][] [S23][] [S14][] [IU4792][] [HN47846253][]
+The experimental `stack` workflow arrived in CLI 2.119.0 and remains opt-in in v3. On supported Linux systems and Apple silicon Macs, native mode downloads verified archives and runs each service as a host process. Windows and Intel Macs still need a container runtime.
 
-**Self-hosting and leaving.** Self-hosted Studio manages one project, with many settings in environment variables. Operators own upgrades, secrets, backup and restore. Logs and analytics take extra configuration in the published Compose setup. Reports include self-hosting documentation gaps and storage setup trouble. Supabase's restore docs spell out managed-schema customizations and encryption key handling. For actual exits, fuyu.gg reports that moving Postgres was easier than replacing Supabase Auth and rewriting app calls. Tabhive describes using a direct SQL connection before moving to PlanetScale and Better Auth. Jesse Peplinski reports migrating in slices to Convex and finding OAuth and waitlist regressions only in browser smoke tests. Yves moved Supabase hosting while switching from Firebase Auth and had to arrange SMTP and change email templates. The common dependency is the behavior around the rows. [S11][] [S12][] [S16][] [S20][] [IU12963][] [IU16857][] [M01][] [M02][] [M03][] [M05][]
+Postgres starts first. Other services can start on demand. Native mode still needs an initial download, and its processes share the host's file locks and process table. It keeps its data separate from the standard Docker setup.
+
+The docs recommend containers for developers running several local projects. Early reports describe a failed Functions restart and gateway keep-alive problems in local development and CI. [S33][] [S34][] [S35][] [S36][] [IS7009][] [IS6975][]
+
+| Reported failure                                                  | What happened and what changed                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Storage migration blocked startup** (41 reactions, 21 comments) | Linking a project could leave Storage migration state the local image couldn't read. A reporter confirmed the fix in CLI 2.62.10. A maintainer said image versions 15.8.1.095 and 17.4.1.038 fixed a separate, related Postgres image regression. [IS4466][] [RLS01][] [IS3632][]                                                                                                                                                                                                     |
+| **Docker or service health errors hid the cause**                 | The Podman support request took two years to close. A dedicated PR addressed health checks. Other reports covered Vector health failures and missing CI packages during an upgrade. One connection bug behaved differently with `--debug`. [IS265][] [PRS2359][] [IS2588][] [IS5257][] [IS4142][]                                                                                                                                                                                     |
+| **CI depended on platform schemas and CLI versions**              | An upgrade exposed assumptions about `pgsodium`. In 2.106.0, type generation demanded a cloud token even for local databases or explicit URLs. A maintainer linked a patch and suggested pinning 2.105.0 until it shipped. Current docs cover local and GitHub Actions type generation. [IS3358][] [IS5551][] [PRS5553][] [S07][] [S09][]                                                                                                                                             |
+| **Studio behaved differently across environments**                | Local log views returned 500/502 in reported versions. A documented solution for local and self-hosted SQL snippets took from October 2023 to January 2026 (49 reactions, 74 comments). An auth-hook impersonation report showed why inspecting user metadata in Studio misses claims issued at login. A reporter confirmed a user-deletion fix in CLI 2.15.8. Someone later reported the same symptom. [IU18891][] [IU33549][] [IU17941][] [S29][] [IU27841][] [IU32901][] [RLS03][] |
+
+### Testing login
+
+Mailpit catches local login and password reset emails. Test phone numbers can use fixed codes. Email confirmation defaults differ between local and hosted environments.
+
+The workflow guide distinguishes seeded records from users who can sign in. It recommends creating those users through the Auth admin API or Studio.
+
+Run at least one real login with the expected claims, callback URL and role. [S30][] [S31][] [S08][] [IU27841][]
+
+### Keeping schema changes reproducible
+
+Teams can capture edits made in Studio or generate migrations from declared schema files. The two workflows start from different inputs. Direct edits in the remote dashboard can bypass migration history entirely.
+
+A `db diff` thread ran from January 2023 to January 2026 and drew 28 reactions. The old engine omitted a view's `security_invoker` option. One commenter said the problem drove them away.
+
+A maintainer suggested pg-delta, and a user verified it handled that case. Current guides use pg-delta by default and document a separate command for syncing declared schemas. Older CLI reports also covered missing grants and repeated diffs for views with joins.
+
+Review the generated SQL. Replay it against a clean database and check that permissions and queries still behave as expected. [S02][] [S04][] [S19][] [IS792][] [IS4027][] [IS4068][] [RLS02][] [S25][]
+
+### Resetting data
+
+Supabase rebuilds the database, applies migrations and runs seed files in the configured order. A local reset can wipe out scratch rows. Recreating a preview can also erase changes made while testing.
+
+Older reports covered several problems with seeds.
+
+- Triggers fired and generated duplicate keys.
+- CLI SQL seeding ran into trouble with `COPY`.
+- The branch executor added an extra `supabase/` prefix.
+
+The request for a schema-specific reset points to a useful BaaS feature. Developers should be able to remove demo rows and keep their working database. [S03][] [S17][] [S06][] [IS184][] [IS2636][] [IS1420][] [IS4793][] [IS2626][]
+
+### Choosing a target and managing branches
+
+Older reports describe unclear project links, a destructive prompt that defaulted to yes and accidental production write risks.
+
+CLI v3 defaults database commands to the local stack when they support local use. Those commands require an explicit remote target. Hosted write confirmations default to No. Hosted-only commands can still select the linked project. [IS4637][] [IS3910][] [IS1875][] [S18][] [S35][]
+
+Hosted branches start without data unless someone explicitly populates them. They can fall behind after another branch merges. Permissions can also differ on a new branch if nobody recorded the grants in a migration.
+
+Closing a PR can tear down its preview. Persistent environments have a different lifetime. [S05][] [S06][] [S26][] [IS3551][]
+
+Dedicated project compute accrues charges while running. Branch compute appears separately on the bill. The pricing page says free projects pause after a week of inactivity.
+
+A solo developer on HN reported HTTP 402 errors across their app after exceeding the free egress allowance. A GitHub request for a cheaper paid tier drew considerable interest. [S21][] [S22][] [S23][] [S14][] [IU4792][] [HN47846253][]
+
+### Self-hosting and moving away
+
+Self-hosted Studio manages one project. Many settings live in environment variables. Operators handle upgrades, secrets, backups and restores. The published Compose setup needs extra configuration for logs and analytics.
+
+Users reported gaps in the self-hosting docs and trouble setting up storage. Supabase's restore guides cover customizations to managed schemas and handling encryption keys. [S11][] [S12][] [S16][] [S20][] [IU12963][] [IU16857][]
+
+Several developers described what took work beyond moving the rows.
+
+- fuyu.gg found Postgres easier to move than Auth.
+  - They also had to rewrite app calls. [M01][]
+- Tabhive started with a direct SQL connection.
+  - They later moved to PlanetScale and Better Auth. [M02][]
+- Jesse Peplinski moved to Convex in stages.
+  - Browser smoke tests caught OAuth and waitlist regressions. [M03][]
+- Yves moved Supabase hosting while leaving Firebase Auth.
+  - That required SMTP setup and new email templates. [M05][]
 
 ## Directus
 
-**Startup, persistence and watch mode.** The documented Docker quickstart starts Studio and the API together. Use mounted database, uploads and extensions for persistence and pin the image. An initial admin can be provisioned through environment variables for automation. Reports cover a container starting before Postgres was ready, missing SQLite bindings after 11.5.0, and a PM2 restart loop in 11.10.1 that the 11.10.2 release addresses. Extension iteration spans a bundle watcher and Directus's own reload path. Windows bind mounts may need polling. The docs also flag an incompatibility between auto-reload and an external extension storage location. [D01][] [D07][] [D16][] [D17][] [ID20542][] [ID24727][] [ID25673][] [D12][] [ID18721][] [ID20169][] [ID20380][]
+### Startup, persistence and watch mode
 
-**Schema, config and content change on separate tracks.** The schema API snapshots collections, fields and relations, with version/vendor compatibility and a target hash to detect stale diffs. Custom hydration migrations depend on schema order. The newer Environment Sync workflow writes schema and config to Git, shows a plan, and tracks ID mappings across instances. App content still has its own transfer path. A snapshot bug made already-created tables look new to Directus. Users combining app SQL migrations with Directus reported being pinned to 11.9.3 more than a year later. Another thread documented stale metadata after snapshot apply that surfaced as a permission error. [D04][] [D13][] [D14][] [D15][] [ID25760][] [ID17117][] [ID20428][] [ID6359][]
+The Docker quickstart starts Studio and the API together. Pin the image and mount the database, uploads and extensions so they survive restarts. Environment variables can provision the first admin for automated setups.
 
-**Upgrades can invalidate local assumptions.** Directus 12 introduced active license enforcement with immediate enforcement on new instances and a 30-day grace period on upgrades. Its release notes name SSO and custom access rules among the affected features. A 12.1.1 report hit a collection cap from the CLI despite an active license in Studio, which mattered for CI. Separately, an HN commenter who had run Directus in healthcare said an earlier license change drove them away. Another practitioner described switching to Django after auth integration friction. These are firsthand reasons for moving, with limited detail on cutover effort. [D11][] [ID27833][] [HN43150116][] [HN32067627][]
+Developers reported several startup failures.
+
+- A container started before Postgres was ready.
+- SQLite bindings went missing after 11.5.0.
+- PM2 kept restarting Directus in 11.10.1.
+  - The 11.10.2 release addresses that loop.
+
+Editing extensions involves both a bundle watcher and Directus's reload mechanism. Windows bind mounts may need polling. The docs also flag an incompatibility between auto-reload and external extension storage. [D01][] [D07][] [D16][] [D17][] [ID20542][] [ID24727][] [ID25673][] [D12][] [ID18721][] [ID20169][] [ID20380][]
+
+### Moving schema, config and content
+
+The schema API snapshots collections, fields and relations. It checks version and database compatibility and uses a hash of the target to detect stale diffs. Custom migrations that populate data depend on the order of schema changes.
+
+The newer Environment Sync workflow saves schema and config in Git, previews the changes and tracks how IDs map across instances. App content still moves separately.
+
+A snapshot bug made existing tables look new to Directus. More than a year later, users combining their own SQL migrations with Directus reported being stuck on 11.9.3. Another thread traced a permission error to stale metadata after applying a snapshot. [D04][] [D13][] [D14][] [D15][] [ID25760][] [ID17117][] [ID20428][] [ID6359][]
+
+### Upgrades and licensing
+
+Directus 12 began enforcing licenses immediately on new instances. Upgrades got a 30-day grace period. The release notes list SSO and custom access rules among the affected features.
+
+One developer on 12.1.1 hit a collection cap in the CLI even though Studio showed an active license. That affected CI.
+
+An HN commenter who'd run Directus in healthcare said an earlier license change drove them away. Another practitioner switched to Django after struggling with auth integration. Both gave firsthand reasons for leaving, with little detail on the work involved. [D11][] [ID27833][] [HN43150116][] [HN32067627][]
 
 ## Other tools
 
 ### Firebase Emulator Suite
 
-A subset of services uses Java, downloaded emulators need caching, and ports and shutdown can fail. CLI v15 requires Java 21 even though the general setup guide still lists 11+. Firestore's emulator does not enforce compound indexes or every production limit. With a real project ID, calls to services you forgot to emulate may reach the hosted project. The auth emulator can seed users and simulate flows, but it emits unsigned tokens and omits production rate limits. [F01][] [F02][] [F03][] [F06][] [F07][] [IF2027][] [IF2379][] [IF3578][]
+Some emulators use Java. CLI v15 requires Java 21 even though the general setup guide still lists 11+. Developers need to cache downloaded emulators and can run into port and shutdown failures.
 
-**BaaS implication.** Use a disposable target by default and document exactly what passes locally. Follow Firebase's `emulators:exec` pattern for a bounded CI lifecycle.
+Firestore's emulator skips compound index enforcement and some production limits. With a real project ID, calls to services you forgot to emulate can reach the hosted project.
 
-**What shipped and what still diverges.** User requests for an auth emulator (193 reactions) and export on exit eventually shipped. The older Firestore index request remained open after more than six years (146 reactions), as did the scheduled-functions request (141 reactions). The Storage emulator's signed-URL request is another open gap. Auth supports a UI, programmatic user creation and local provider flows, while data snapshots can import/export between runs. The Functions emulator has local logs and a shell, and the rules test SDK can inject identities and clear data. A competing emulator's author reported large local data runs hitting the JVM's memory limit. That is firsthand pain but the competing product's speedups are self-reported, without a comparison on BaaS workloads. [IF1677][] [IF2224][] [IF2027][] [IF2034][] [IF3400][] [F01][] [F03][] [F04][] [F05][] [F07][] [F08][] [HN50378643][]
+The auth emulator can seed users and simulate login flows. It issues unsigned tokens and skips production rate limits. [F01][] [F02][] [F03][] [F06][] [F07][] [IF2027][] [IF2379][] [IF3578][]
 
-**Leaving Firebase.** Traba reports that increasingly relational queries and per-operation costs drove a gradual Firestore-to-Postgres migration. A second developer describes rewriting Firestore and Functions while retaining Firebase Auth because continuity for users still mattered. These are firsthand migration accounts. Their effort and cost vary with data model and deployment. [M08][] [M09][]
+**For BaaS, default to a disposable target.** Document exactly what local tests cover. Follow Firebase's `emulators:exec` pattern so CI starts the services, runs tests and shuts everything down.
+
+#### What shipped and what's still missing
+
+Firebase shipped an auth emulator after a request drew 193 reactions. It also added export on exit.
+
+Several requests remained open at the time of this review.
+
+- Firestore indexes, over six years old (146 reactions)
+- Scheduled functions (141 reactions)
+- Signed URLs in the Storage emulator
+
+The auth emulator offers a UI, programmatic user creation and local provider flows. Developers can import and export data snapshots between runs. The Functions emulator has local logs and a shell. The rules test SDK can supply identities and clear data.
+
+The author of a competing emulator reported hitting the JVM memory limit on large local datasets. That's firsthand experience. The author's reported speedups haven't been compared on BaaS workloads. [IF1677][] [IF2224][] [IF2027][] [IF2034][] [IF3400][] [F01][] [F03][] [F04][] [F05][] [F07][] [F08][] [HN50378643][]
+
+#### Leaving Firebase
+
+Traba says increasingly relational queries and per-operation costs prompted a gradual move from Firestore to Postgres.
+
+Another developer rewrote the parts using Firestore and Functions but kept Firebase Auth so existing users could keep signing in. Both accounts describe firsthand migrations. Effort and cost depend on the data model and deployment. [M08][] [M09][]
 
 ### PocketBase
 
-Extract a native binary and run `serve`. SQLite data lives under `pb_data`, migrations and hooks live separately, and the admin dashboard ships with the server. A two-year CSV/JSON import request drew 91 reactions and closed as out of scope. A backup request exposed the distinction between copying `pb_data` and reconstructing app code. Pre-1.0 upgrades can require application and auth changes, as the 0.23 migration shows. An HN user said they switched to TrailBase over nullable-column behavior. [P01][] [P02][] [P03][] [P04][] [P05][] [P06][] [IP48][] [IP7460][] [HN46075320][]
+Extract the native binary and run `serve`. SQLite data lives in `pb_data`. Migrations and hooks live separately. The server includes an admin dashboard.
 
-**BaaS implication.** Keep a one-command experience, with a visible data directory, repeatable imports and explicit upgrade steps.
+A CSV/JSON import request drew 91 reactions over two years and closed as out of scope. A backup request highlighted what copying `pb_data` leaves out. Developers still need a way to reconstruct the app code.
+
+Before 1.0, upgrades can require changes to application and auth code. The 0.23 migration illustrates both. One HN user said nullable-column behavior prompted a switch to TrailBase. [P01][] [P02][] [P03][] [P04][] [P05][] [P06][] [IP48][] [IP7460][] [HN46075320][]
+
+**For BaaS, keep startup to one command.** Show the data directory, make imports repeatable and spell out upgrade steps.
 
 ### Appwrite
 
-Full self-hosted setup needs Docker Compose. The installer recommends at least two CPU cores, 4 GB RAM and 2 GB swap and can use a browser wizard. The 2024 CLI added local function watch/run after a request for relief from redeploying every edit. It still uses Docker and setup/log-in. Its guide says local function runs skip permissions, events, cron and timeouts. `--user-id` generates user headers for an existing user on that path. The reproducible-projects thread led to pull/push config support. Upgrade hops and migrations depend on the starting version. [A01][] [A02][] [A04][] [A06][] [A10][] [A11][] [A12][] [A14][] [IA5425][] [IA3449][] [IA547][]
+Full self-hosting requires Docker Compose. The installer recommends at least two CPU cores, 4 GB of RAM and 2 GB of swap. It offers a browser setup wizard.
 
-**BaaS implication.** Keep headless boot simple and make a signed-in end-to-end smoke test exercise the real server behavior.
+Developers wanted to test edits without redeploying each time. In 2024, the CLI added local function watching and execution. That workflow still needs Docker, setup and login.
+
+The guide says local function runs skip permissions, events, cron and timeouts. On that path, `--user-id` generates headers for an existing user.
+
+A request for reproducible projects led to config pull and push support. The required upgrade steps and migrations depend on the starting version. [A01][] [A02][] [A04][] [A06][] [A10][] [A11][] [A12][] [A14][] [IA5425][] [IA3449][] [IA547][]
+
+**For BaaS, make startup easy to automate.** Run a signed-in smoke test against the real server from start to finish.
 
 ### Neon
 
-Neon Local is a Docker proxy to a cloud database. A branch can inherit real data, so choose a schema-only or safe parent for preview. PR-per-branch CI can saturate concurrent compute limits. Scale-to-zero adds a wake-up step and logical replication can keep compute active. Branch and restore-history limits affect cost. The free plan docs say exhausting some quotas also blocks connections for export. [N01][] [N02][] [N03][] [N04][] [N05][] [N08][]
+Neon Local runs a Docker proxy to a cloud database. A branch can inherit real data. For previews, use a schema-only branch or choose a parent with safe data.
 
-**BaaS implication.** Cloud branches make a useful supplemental check. Daily dev and basic export need a path that works with no cloud credentials or quotas.
+Creating a branch for every PR can exhaust concurrent compute capacity. Scale-to-zero adds a wake-up step. Logical replication can keep compute running.
+
+Branch and restore-history limits affect cost. The free plan docs say some exhausted quotas also block connections needed to export data. [N01][] [N02][] [N03][] [N04][] [N05][] [N08][]
+
+**For BaaS, offer cloud branches as an extra check.** Everyday development and basic exports should work without cloud credentials or available quota.
 
 ### Nhost
 
-`nhost up` brings up Postgres, Hasura, Auth, storage, functions, and mail capture in Docker. The CLI can allocate volumes by Git branch, while first startup and `--apply-seeds` affect when seeds run. A fresh local init historically produced inconsistent metadata. In late 2026, separate reports described success exit codes after migration/seed failures, generated seeds with psql directives the apply path could not read, and a metadata export hang. The cloud-connected workflow documents that changes made directly in its remote console escape local tracking. [H01][] [H06][] [H07][] [H08][] [H09][] [IH5182][] [IH5336][] [IH5382][]
+`nhost up` starts Postgres, Hasura, Auth, storage, functions and mail capture in Docker. The CLI can give each Git branch its own volumes. When seeds run depends on whether it's the first startup and whether you pass `--apply-seeds`.
 
-**BaaS implication.** Test failed setup exits, round-trip generated seeds through the actual loader, and show which config was applied.
+An older report described inconsistent metadata after a fresh local setup. Separate reports in late 2026 covered three more problems.
+
+- Failed migrations or seeds returned successful exit codes.
+- Generated seeds included psql directives the loader couldn't read.
+- Metadata export hung.
+
+The cloud workflow docs warn that direct remote console edits escape local tracking. [H01][] [H06][] [H07][] [H08][] [H09][] [IH5182][] [IH5336][] [IH5382][]
+
+**For BaaS, verify that failed setup returns an error.** Load generated seeds through the actual loader and show which config took effect.
 
 ### Hasura GraphQL Engine v2
 
-Schema SQL, Hasura metadata and seed files are distinct. Migrations and metadata can auto-apply through a container entrypoint. A long-running request to add seeds raised a real restart/retry problem because seeds are stateless. The v3 CLI-migrations image has a setting to reject inconsistent metadata. One Console bug made inconsistent metadata difficult to diagnose. [G01][] [G05][] [G06][] [G07][] [G08][] [IG2431][] [IG7914][] [IG7328][]
+Schema SQL, Hasura metadata and seed files live separately. A container entrypoint can apply migrations and metadata automatically.
 
-**BaaS implication.** Report the failing phase and replay both schema and policy/config from a fresh checkout before claiming parity.
+A long-running request for automatic seeding raised a restart problem. Seeds don't track whether they've already run, so a retry can apply them again.
+
+The v3 CLI-migrations image has a setting to reject inconsistent metadata. One Console bug made those inconsistencies hard to diagnose. [G01][] [G05][] [G06][] [G07][] [G08][] [IG2431][] [IG7914][] [IG7328][]
+
+**For BaaS, show which step failed.** Replay schema, policies and config from a fresh checkout before claiming local and production behavior match.
 
 ### Xata
 
-Copy-on-write branches and anonymization address the wait and privacy cost of copying useful data. Xata's open-source deployment uses infrastructure beyond a local Postgres process. Its issue tracker has reports on same-project branch creation contention and fixed locale defaults. In the launch HN thread, a former user described difficulty estimating Lite pricing and moving their app to Prisma's Postgres hosting. Xata announced that it joined ClickHouse. Current hosted and legacy product terms should be checked separately. [X01][] [X02][] [X04][] [IX17][] [IX8][] [HN44016289][]
+Copy-on-write branches reduce the wait for a useful dataset. Anonymization helps keep private data out of development. Xata's open-source deployment needs more infrastructure than a local Postgres process.
 
-**BaaS implication.** Keep the starter fixture self-contained and plan exports around Postgres and app behavior, even when a vendor offers fast branching.
+Developers reported contention when creating branches in the same project and problems with fixed locale defaults.
+
+In the launch discussion on HN, a former user said Lite pricing was hard to estimate and described moving their app to Prisma's Postgres hosting. Xata announced it joined ClickHouse. Check current hosting terms separately from legacy product terms. [X01][] [X02][] [X04][] [IX17][] [IX8][] [HN44016289][]
+
+**For BaaS, keep the starter data self-contained.** Plan exports around Postgres and the behavior the app needs, even when a provider offers fast branching.
 
 ### Prisma
 
-`prisma dev` embeds PGlite and offers a TCP URL, but its documented stale lock state can block restart after a crash. Migrate dev replays history in a shadow database to detect drift, which needs extra privileges or a separate URL. Prisma 7 requires explicit seed and generation steps where developers might expect the old implicit behavior. Build caches can keep a stale generated client. The Prisma repo documents missing PGlite assets in bundles and a specific hang with the Cloudflare Worker socket path. [R01][] [R02][] [R03][] [R04][] [R05][] [R06][] [R08][] [R09][]
+`prisma dev` embeds PGlite and provides a TCP URL. The docs describe how a stale lock can block startup after a crash.
 
-**BaaS implication.** Expose the processes and paths under the shortcut. CI should prove the schema and the generated artifact match.
+Migrate dev replays migration history in a shadow database to detect drift. That requires extra privileges or a separate database URL.
+
+Prisma 7 requires explicit seeding and generation steps that older workflows ran automatically. Build caches can leave developers with a stale generated client.
+
+The Prisma repo also documents missing PGlite assets in bundles and a hang specific to the Cloudflare Worker socket path. [R01][] [R02][] [R03][] [R04][] [R05][] [R06][] [R08][] [R09][]
+
+**For BaaS, show what the dev command starts and where it stores data.** Have CI check that generated files match the migrated schema.
 
 ## PGlite and the Postgres boundary
 
-**Confirmed.** PGlite runs Postgres compiled to WebAssembly in Node, and supports memory or filesystem storage. Its socket package speaks the Postgres wire protocol so existing tools can connect. It multiplexes clients onto one underlying connection and documents a default limit of one client and no SSL. A report with `pg-pool` describes interleaved query batches and queue stalls, and another raises buffer copying for large messages. The changelog records fixes for port-zero forwarding, release of broken connection slots and some JDBC startup behaviors. Extension availability depends on the WASM build. PostGIS drew sustained interest, and other extension requests remain open. A historical major-upgrade report illustrates why a PGlite data-directory snapshot has a version boundary. [E01][] [E02][] [E03][] [E05][] [E06][] [E07][] [E08][] [E10][] [IE1046][] [IE1192][] [IE1181][] [IE708][] [IE11][] [IE381][] [IE289][]
+### What PGlite supports
 
-**Inference for BaaS.** Try a pinned socket build first because BaaS already uses `pg.Pool` and Kysely. Verify driver error mapping, bigint and time parsing, statement timeout and rollback, schema introspection, DDL and refresh, and background jobs contending with requests. BaaS queues use `FOR UPDATE SKIP LOCKED` and WebSockets fan out after commits. A serial embedded lane can show query and application correctness while missing inter-session behavior. Check application-owned writes and their events, plus the behavior of SQL imports that run outside those hooks. If protocol tests fail with the real BaaS workload, evaluate a small in-process adapter against the same test contract. Keep external Postgres available for unsupported extensions, connection behavior and load. [Database client](../../packages/server/src/db/database-client.ts) · [Architecture](../architecture.md) · [E06][] [IE1046][] [HN41224689][] [HN46146133][]
+PGlite runs Postgres compiled to WebAssembly in Node. It can keep data in memory or on disk. Its socket package speaks the Postgres wire protocol, so existing tools can connect.
 
-**Startup evidence is uneven.** Supabase and Appwrite publish capacity guidance for their documented installs. Convex and Firebase reports describe particular regressions or workloads. PocketBase's single artifact and PGlite's embedded engine remove orchestration steps, but the sources do not establish an end-to-end winner on startup, edit-to-ready time or memory. Measure clean install, cold boot, cached boot with networking disabled, warm restart, first authenticated query, edit-to-ready, idle and peak RSS, disk after repeated stops, and two worktrees running together. Use identical data and publish the hardware and versions. [S24][] [A02][] [IC586][] [IC580][] [HN50378643][] [P01][] [E01][]
+The socket package shares one underlying connection across clients. The docs list a default limit of one client and no SSL support.
+
+One `pg-pool` report described overlapping query batches and a stalled queue. Another raised concerns about copying buffers for large messages. The changelog records fixes for forwarding port zero, freeing broken connection slots and handling some JDBC startup behavior.
+
+Available extensions depend on the WebAssembly build. PostGIS drew sustained interest, and other extension requests remain open. An older major-upgrade report shows why a snapshot of a PGlite data directory needs a compatible engine version. [E01][] [E02][] [E03][] [E05][] [E06][] [E07][] [E08][] [E10][] [IE1046][] [IE1192][] [IE1181][] [IE708][] [IE11][] [IE381][] [IE289][]
+
+### What to try in BaaS
+
+Start with a pinned version of the socket package. BaaS already uses `pg.Pool` and Kysely, so we can test the existing database client first.
+
+Check the behavior BaaS depends on.
+
+- Map driver errors correctly.
+- Parse large integers and timestamps.
+- Enforce statement timeouts and roll back failed transactions.
+- Read the schema and refresh it after DDL.
+- Run background jobs alongside incoming requests.
+- Check application writes and the events they trigger.
+- Check SQL imports that bypass application hooks.
+
+BaaS queues use `FOR UPDATE SKIP LOCKED`. WebSockets send updates after commits. An embedded setup that runs queries one at a time can pass application tests while missing bugs that need two database sessions.
+
+If the socket protocol fails under the real BaaS workload, try a small in-process adapter against the same tests. Keep external Postgres available for unsupported extensions, connection behavior and load testing. [Database client](../../packages/server/src/db/database-client.ts) · [Architecture](../architecture.md) · [E06][] [IE1046][] [HN41224689][] [HN46146133][]
+
+### What to measure
+
+Supabase and Appwrite publish capacity guidance for their documented installs. Convex and Firebase reports describe specific regressions or workloads.
+
+PocketBase's single binary and PGlite's embedded engine remove setup steps. The available evidence doesn't tell us which starts fastest, responds quickest to edits or uses the least memory. [S24][] [A02][] [IC586][] [IC580][] [HN50378643][] [P01][] [E01][]
+
+Use identical data and publish the hardware and software versions. Measure each step separately.
+
+- Clean install
+- Cold startup
+- Cached startup with networking disabled
+- Warm restart
+- Time to first authenticated query
+- Time from an edit to a ready server
+- Idle and peak resident memory (RSS)
+- Disk use after repeated stops
+- Two worktrees running side by side
 
 ## Evidence and access
 
-- **Confirmed in sources** covers documented behavior, versioned code and release notes. **Reported** means a maintainer or practitioner observed something. A closed issue can reflect a stale bot or a workaround. The rank and proposals are inferences for this repo.
-- **Search method.** GitHub searches ranked reactions within repo-and-topic queries, then checked issue bodies, comments, dates and linked fixes via `gh`. HN threads and comments were opened via Algolia search and item endpoints. Official docs and primary practitioner write-ups were fetched directly. Reaction counts are snapshots of the selected issues. They cannot compare prevalence across projects. The local repo and public reports were read. No comparative runtime benchmark was run.
-- **Unresolved checks.** Run on the supported OSes with a pinned PGlite build. Validate login in the future local Admin UI. Test actual Google and GitHub callbacks separately. Check exact compatibility and load cost for a pinned Pagila revision. The strongest concrete example of a Convex runtime exit in this search was the vendor walkthrough.
-- **For Sam to open.** Reddit, Stack Exchange and Wayback were excluded under this machine's access constraints. The [Directus HN licensing discussion][HN43150116] points to a historical [Directus pricing snapshot](https://web.archive.org/web/20220619075129/https://directus.io/pricing/self-hosted) that stayed unread here, so the historical price claim is unverified. The old [Directus CLI route](https://directus.io/docs/guides/cli) returned 404. The linked current migration and sync guides provided replacement evidence. The [new PocketBase repository homepage](https://ganigeorgiev.com/pocketbase) returned no readable text over the headless route. PocketBase documentation and the maintainer's GitHub notice remained readable. [IP7872][]
-- **Research receipt.** Run `mq2-q0799-a1` · technical product and developer workflow comparison · 2026-12-01 · Sam's Research skill SHA-256 `be17dc0f4ed5b18a0ccefa91e31eee76b866b496e2ffe4740aeac0a22ffa3eb9`.
+### How to read the findings
+
+**Confirmed** means the behavior appears in documentation, versioned code or release notes. **Reported** means a maintainer or practitioner observed it. A closed issue may reflect a workaround or an automated stale-issue closure.
+
+The ranking and recommendations are judgments about this repo.
+
+### How we searched
+
+We ranked GitHub issues by reactions within each repository and topic search. We then used `gh` to check issue descriptions, comments, dates and linked fixes.
+
+We opened HN threads and comments through Algolia search and item endpoints. We fetched official docs and firsthand developer write-ups directly.
+
+Reaction counts are snapshots of selected issues. They can't tell us how common a problem is across projects. We read the local repo and public reports. We didn't run a comparative runtime benchmark.
+
+### What still needs checking
+
+- Run a pinned PGlite build on each supported OS.
+- Test login in the future local Admin UI.
+- Test real Google and GitHub callbacks separately.
+- Check a pinned Pagila revision for compatibility and load time.
+
+The strongest concrete example we found of leaving the Convex runtime was the vendor's walkthrough.
+
+### Sources Sam can check separately
+
+This machine's access constraints excluded Reddit, Stack Exchange and Wayback.
+
+The [Directus HN licensing discussion][HN43150116] links to a historical [Directus pricing snapshot](https://web.archive.org/web/20220619075129/https://directus.io/pricing/self-hosted). We couldn't read the snapshot, so the historical price claim remains unverified.
+
+The old [Directus CLI route](https://directus.io/docs/guides/cli) returned 404. The current migration and sync guides provided replacement evidence.
+
+The [new PocketBase repository homepage](https://ganigeorgiev.com/pocketbase) returned no readable text in the headless browser. We could still read the PocketBase docs and the maintainer's GitHub notice. [IP7872][]
+
+### Research record
+
+Run `mq2-q0799-a1` · Technical product and developer workflow comparison · 2026-12-01
+
+Sam's Research skill SHA-256 `be17dc0f4ed5b18a0ccefa91e31eee76b866b496e2ffe4740aeac0a22ffa3eb9`
 
 ## Fixture and rollout choices
 
-**Fixture choice.** If the pinned Pagila schema takes too much adaptation for both engines, a PostgreSQL port of Northwind offers a smaller orders/products/customer workflow. Verify the source and terms for the exact revision. AdventureWorks ships as a SQL Server sample and would require a port. TPC-H defines an analytical workload and is better suited to an optional performance track. Pick after running a clean load on both engines with the actual BaaS introspector, a representative nested read, and two seeded users. [T02][] [T03][] [T04][] [T05][]
+### Choosing sample data
 
-**What would change the recommendation.** If PGlite cannot reliably preserve transaction semantics for ordinary BaaS requests plus its background jobs, ship the Postgres CI/development path first and keep the embedded mode experimental until the adapter passes. If Pagila requires too many engine-specific changes, use the smaller fixture. If the frontend lacks a callback that can finish the normal login flow, deliver headless user creation and standard sign-in first, then add `--open` through the app's callback.
+Start with a small, pinned Pagila dataset. If getting its schema to work on both engines takes too many changes, try a PostgreSQL port of Northwind. It offers a smaller workflow with orders, products and customers.
+
+Check the source and license terms for the exact revision. AdventureWorks ships as a SQL Server sample and would need a port. TPC-H models an analytical workload. Save it for optional performance tests.
+
+Before choosing, load each candidate into clean databases on both engines. Use BaaS's actual schema reader, a representative nested query and two seeded users. [T02][] [T03][] [T04][] [T05][]
+
+### When to change course
+
+**If PGlite can't preserve transaction behavior**, ship the Postgres development and CI setup first. Keep embedded mode experimental until the adapter passes tests with ordinary requests and background jobs running together.
+
+**If Pagila needs too many engine-specific changes**, use the smaller fixture.
+
+**If the frontend can't finish a normal login callback**, ship headless user creation and standard sign-in first. Add `--open` once the app can handle the callback.
 
 ## Ranked pitfalls for BaaS
 
-**Ranking is a product judgment.** Data loss and false confidence rank above minutes saved. Within that order, prioritize failures that recur on routine edits and fresh CI runs. Treat the checks below as proposed acceptance criteria.
+Preventing data loss and catching misleading test results matter more than saving a few minutes. Within those priorities, fix problems developers hit on routine edits and fresh CI runs first.
 
-1. **Erase the wrong data** — **Wipe-seed-data command**
+The checks below are proposed acceptance criteria.
 
-   Require a workspace-owned local target or a disposable CI database stamped by the runner. Verify workspace ownership, then show the database name, fixture revision and deletion counts before applying. Keep a ledger of fixture-owned rows and relationships. Delete transactionally in dependency order, with a dry run and a repeat invocation that reports zero changes. Preserve schema, unrelated rows, users, and developer edits. If an edited fixture row or a developer-owned dependent row blocks cleanup, report it and stop before deleting anything. A full clean-room rebuild should be a distinct operation. [IS1875][] [IS2626][] [S17][] [C08][]
+### 1. Deleting the wrong data
 
-2. **Pass locally and fail on real Postgres** — **PGlite local dev + Docker mode for GitHub CI**
+**The wipe-seed-data command should remove only rows the fixture owns.**
 
-   Run the same application contract in both lanes, and retain the existing Postgres 14/17 matrix. Cover real concurrency, rollback and cancellation, locks, extension/major-version differences, and REST/MCP/WebSocket policy enforcement with concurrent requests. Use the Actions service already defined in the workflow or the integration runner's existing provisioning path. Wait for migrations, seed and health before testing. No browser prompts or cloud credentials in base CI. A failing SQL file must produce a nonzero exit and a precise log. [IE1046][] [F02][] [IH5182][] [R02][]
+Allow cleanup only in a local database owned by the workspace or a disposable CI database marked by the runner. Verify ownership before doing anything else.
 
-3. **Fake an identity and miss the bug** — **Create-test-user command**
+Preview what will change.
 
-   Create or reuse a named local human through the existing user/role path. Default to a non-admin role, with examples for a customer and a support user. Make `--open` optional. Reuse BaaS's magic-link pattern or a comparable short-lived, single-use local callback to finish through the real login/session issuer in the app. Restrict the handoff to the selected loopback app and consume it on a POST. Keep access/refresh tokens out of URLs, logs and terminal output. Offer a headless path that can sign in normally. Verify two users see different permitted rows, a callback is consumed only once, and the same sign-in exercises refresh, session revocation and WebSocket policy. Reserve external OAuth/OIDC, SMTP delivery and callback reachability for explicit integration tests. [BaaS auth](../auth.md) · [IU27841][] [F03][] [A10][] [M03][]
+- Show the database name and fixture revision.
+- Show how many rows would be deleted.
+- Offer a dry run.
 
-4. **Seed a demo that proves very little** — **Seed command**
+Track the rows and relationships each fixture creates. Delete them in dependency order within one transaction. Running cleanup again should report zero changes.
 
-   Ship one pinned, small relational fixture with a readable schema and deterministic keys. My starting choice is a curated **Pagila** fixture with customers, inventory, rentals and payments, plus two BaaS role personas, a restricted row and a cross-table query. Keep schema setup and demo rows distinct. Review the chosen upstream revision for license, extensions, partition behavior and loader directives. Verify the same import in PGlite and the oldest supported Postgres, including sequences, foreign keys, restart, repeat load and mid-load rollback. Make events and external email/webhook side effects explicit. [T02][] [S03][] [IS2636][] [IS1420][] [IH5336][]
+Preserve the schema, unrelated rows, users and developer edits. If someone edited a fixture row or added a dependent row that blocks cleanup, explain the conflict and stop before deleting anything.
 
-5. **Trade Docker setup for hidden downloads and wedged processes** — **PGlite local dev**
+Keep a full database rebuild as a separate operation. [IS1875][] [IS2626][] [S17][] [C08][]
 
-   From an installed checkout, one command should start independently of a cloud account. Print the local URL, explorer link, active database and filesystem path. Pin the WASM and socket versions, keep data and ports worktree-scoped, bind to loopback, fail clearly on conflicts, and clean up owned children and sockets on exit. Measure cold install with network access, then verify cached startup with networking disabled. A source reload should preserve rows and reconnect the client. External schema edits should either refresh introspection or point to `POST /system/schema/refresh`. [C05][] [IC288][] [IC580][] [IC635][] [IJ73][] [D17][] [E08][] [R01][]
+### 2. Passing locally and failing on real Postgres
 
-6. **Leave developers guessing what failed** — **Both dev modes and all three data/auth commands**
+**Run the same application tests in PGlite and Docker-based GitHub CI.** Keep the existing Postgres 14 and 17 matrix.
 
-   Show target and phases for boot, migration, seed and readiness. Keep request IDs and a bounded local log after a restart, with secrets redacted. Use the API explorer and job inspection that already exist, and make the Admin UI open on the same verified workspace when it ships. CI should retain logs on failure. Document exact version prerequisites, cache contents, watcher behavior, and the local limits on extensions and external integrations. [C17][] [IU18891][] [IU17941][] [F07][] [IH5382][]
+Use the Actions service already in the workflow or the integration runner's existing database setup. Wait for migrations, seeding and health checks to finish before testing.
 
-7. **Turn an upgrade or dashboard edit into an unreplayable environment** — **Docker mode + PGlite + seed**
+Cover the differences most likely to matter.
 
-   Pin runtime/image, fixture and config revisions in the repo. Prove fresh replay and an upgrade from the previous supported local state. Test failed migration recovery, preserve a logical SQL export path, and report incompatible data-directory versions before writing. Keep application DDL, replayable BaaS config, demo data, and credentials distinct. Compare generated OpenAPI or client artifacts to the migrated schema in CI where relevant. BaaS already has dynamic introspection and OpenAPI. Type generation can stay optional. [S19][] [IS792][] [D14][] [G08][] [R05][] [IE289][] [T06][]
+- Concurrent requests and database locks
+- Transaction rollback and cancellation
+- Extension and major-version differences
+- REST, MCP and WebSocket permissions under concurrent requests
 
-8. **Make everyday testing depend on paid or shared infrastructure** — **PGlite local dev + Docker mode for GitHub CI**
+Base CI should need neither browser prompts nor cloud credentials. A failed SQL file should produce a nonzero exit and a log that identifies the failure. [IE1046][] [F02][] [IH5182][] [R02][]
 
-   Keep cloud previews opt-in. Use synthetic seed data for PRs and show a cloud preview's target and lifetime before provisioning. Document the export boundary for app rows, BaaS-config data, identity mapping and files so self-hosters can restore and switch Postgres providers. Test restore and sign-in together. [S05][] [N02][] [N05][] [X01][] [M01][] [M05][]
+### 3. Simulating an identity and missing the login bug
+
+**The create-test-user command should let developers sign in normally.**
+
+Create or reuse a named local human account through the existing user and role workflow. Default to a non-admin role. Include examples for a customer and a support user.
+
+Make `--open` optional. Reuse BaaS's magic-link flow or a similar short-lived, single-use local callback. Let the app's normal login code issue the session.
+
+- Restrict the callback to the selected loopback app.
+- Consume it with a POST request.
+- Keep access and refresh tokens out of URLs.
+- Keep both tokens out of logs and terminal output.
+- Support normal sign-in without opening a browser.
+
+Verify the full flow.
+
+- Two users see different rows according to their permissions.
+- The callback works only once.
+- The same login exercises token refresh and session revocation.
+- WebSockets enforce the signed-in user's policies.
+
+Test external OAuth/OIDC, SMTP delivery and callback reachability separately in explicit integration tests. [BaaS auth](../auth.md) · [IU27841][] [F03][] [A10][] [M03][]
+
+### 4. Seeding a demo that proves very little
+
+**The seed command should load a small, repeatable relational dataset.**
+
+Start with a curated **Pagila** fixture. Pin its revision, keep the schema readable and use predictable keys.
+
+- Include customers, inventory, rentals and payments.
+- Create two users with different BaaS roles.
+- Restrict access to at least one row.
+- Include a query that crosses tables.
+
+Keep schema setup separate from demo rows. Check the upstream license, required extensions, partition behavior and loader directives.
+
+Run the same import in PGlite and the oldest supported Postgres. Verify sequences, foreign keys, restarts, repeat loads and rollback after a failure halfway through.
+
+Spell out which events fire and whether seeding sends email or calls external webhooks. [T02][] [S03][] [IS2636][] [IS1420][] [IH5336][]
+
+### 5. Replacing Docker setup with hidden downloads and stuck processes
+
+**One command should start PGlite from an installed checkout without a cloud account.**
+
+Show the local URL, explorer link, active database and data directory.
+
+- Pin the WebAssembly and socket package versions.
+- Give each worktree separate data and ports.
+- Listen only on loopback.
+- Explain port and file conflicts clearly.
+- Close owned child processes and sockets on exit.
+
+Measure a fresh install with network access. Then disable networking and verify cached startup.
+
+Reloading source code should preserve rows and reconnect the client. After external schema edits, refresh the schema automatically or point developers to `POST /system/schema/refresh`. [C05][] [IC288][] [IC580][] [IC635][] [IJ73][] [D17][] [E08][] [R01][]
+
+### 6. Leaving developers guessing what failed
+
+**Show the target and progress in both dev modes and all three data and auth commands.**
+
+Identify each step as the server starts, runs migrations, loads seeds and becomes ready.
+
+- Keep request IDs across restarts.
+- Retain a limited local log with secrets removed.
+- Save CI logs when a run fails.
+- Reuse the existing API explorer and job inspection tools.
+- Open the future Admin UI in the verified workspace.
+
+Document exact version requirements, cache contents, file watcher behavior and local limits on extensions and external integrations. [C17][] [IU18891][] [IU17941][] [F07][] [IH5382][]
+
+### 7. Losing the ability to rebuild after an upgrade or dashboard edit
+
+**Developers should be able to rebuild and upgrade both local setups.**
+
+Pin runtime, image, fixture and config revisions in the repo. Test a fresh setup and an upgrade from the previous supported local state.
+
+- Test recovery after a failed migration.
+- Keep a logical SQL export available.
+- Flag incompatible data directories before writing anything.
+
+Keep application DDL, replayable BaaS config, demo data and credentials separate.
+
+Where relevant, have CI compare generated OpenAPI or client files with the migrated schema. BaaS already reads the live schema and provides OpenAPI. Type generation can stay optional. [S19][] [IS792][] [D14][] [G08][] [R05][] [IE289][] [T06][]
+
+### 8. Making everyday tests depend on paid or shared infrastructure
+
+**Keep local development and basic GitHub CI independent of cloud previews.**
+
+Make previews opt-in. Use synthetic seed data for PRs. Show the target and lifetime of a cloud preview before creating it.
+
+Document what an export includes and what needs separate handling.
+
+- Application rows
+- BaaS configuration
+- Identity mappings
+- Files
+
+Self-hosters should be able to restore their app and switch Postgres providers. Test the restore and sign-in together. [S05][] [N02][] [N05][] [X01][] [M01][] [M05][]
 
 ## Sources
 
