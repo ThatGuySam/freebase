@@ -2,7 +2,7 @@
 
 Before you plan or edit, read every RULE.md under .cursor/rules, including nested folders. Check for new rules each time. Follow alwaysApply rules throughout the task and match scoped rules to the files you touch.
 
-- [Communication](.cursor/rules/comunication/RULE.md) covers everything people read, including PRs.
+- [Communication](.cursor/rules/communication/RULE.md) covers everything people read, including PRs.
 - [Steering](.cursor/rules/steering/RULE.md) explains which decisions to preserve.
 - [Workflow](.cursor/rules/workflow/RULE.md) covers planning, approvals, checks and shipping.
 - [Design](.cursor/rules/design/RULE.md) covers UI work and required design references.
