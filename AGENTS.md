@@ -7,7 +7,7 @@ Before you plan or edit, read every RULE.md under .cursor/rules, including neste
 - [Workflow](.cursor/rules/workflow/RULE.md) covers planning, approvals, checks and shipping.
 - [Design](.cursor/rules/design/RULE.md) covers UI work and required design references.
 
-If AGENTS.local.md exists at the repo root, read it next. Use it for local setup and checks. Keep it private. Flag conflicts with shared rules before proceeding.
+Read AGENTS.local.md at the repo root next if present. If only agents.local.md exists, read that file instead. Use it for local setup and checks. Keep it private. Flag conflicts with shared rules before proceeding.
 
 ## Check the work together
 
