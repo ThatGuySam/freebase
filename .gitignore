@@ -10,3 +10,6 @@ coverage/
 .turbo/
 /storage/
 .cursor/mcp.json
+
+# Private checkout instructions
+/AGENTS.local.md
