@@ -1,31 +1,40 @@
 # Freebase examples
 
-Run a small business workflow, switch identities, and inspect the exact table and access rules that made it work. Everything runs locally in a temporary PostgreSQL cluster. No SQL, existing account, environment file or external database needed.
+Can a driver accept a ride without seeing the rider’s private note? Try both accounts, then open the table and policies to see what Freebase allowed.
 
-## Start with a ride
+## Try a ride
 
-From the repository root with the [supported Node and pnpm versions](../../package.json), install once as a non-root user on a platform supported by [embedded-postgres](https://github.com/leinelissen/embedded-postgres).
+Use the [supported Node and pnpm versions](../../package.json) on a system that runs [embedded-postgres](https://github.com/leinelissen/embedded-postgres). From the repo root, run this as a non-root user.
 
 ```sh
-sh examples/lab/setup.sh demo
+sh examples/lab/setup.sh demo rides
 ```
 
-On subsequent runs use `node --import tsx examples/lab/run.mjs demo`.
+The demo starts a temporary Postgres database. It ignores your existing database settings. Next time, run `node --import tsx examples/lab/run.mjs demo rides`.
 
-Use the example menu to choose Ride dispatch. Add a pickup with a private reminder. Edit it. Switch to another rider and see an empty list. Switch to the assigned driver, accept the trip, then return to the rider. The rider can no longer change the ride. Expand the table and policies to see why.
+- Add a pickup and a private reminder.
+- Edit the pickup.
+- Switch riders. The list should be empty.
+- Switch to the assigned driver. Check the reminder stays hidden.
+- Accept the ride.
+- Switch back. The rider can’t edit it anymore.
 
-Only use synthetic data. The random loopback URL deliberately gives its holder all four demo identities. It never includes the bootstrap admin. Keep it local and never publish the session endpoint or copy the identity picker into an app. The runner ignores existing database settings. Stop with Ctrl+C to discard changes.
+Keep the local link private. Anyone with it can use all four accounts. The setup admin stays separate. Use made-up data, keep the session endpoint private and leave the account switcher out of your app. Press Ctrl+C to discard changes.
 
-## Verify from a browser
+## Check permissions in a browser
 
-For a fresh checkout use `sh examples/lab/setup.sh test rides`. For an existing install, install Chromium once with `examples/lab/node_modules/.bin/playwright install chromium` or set CHROMIUM_PATH to an installed Chromium executable. Run one scenario or omit the name for all sixteen.
+On a fresh checkout, run `sh examples/lab/setup.sh test rides`. If you already installed the demo, run `examples/lab/node_modules/.bin/playwright install chromium` once or set CHROMIUM_PATH to your Chromium executable.
+
+Run the ride check first. Leave off rides to run all 16.
 
 ```sh
 node --import tsx examples/lab/run.mjs test rides
 node --import tsx examples/lab/run.mjs test
 ```
 
-Each run starts fresh. The suite uses four browser contexts, a 390px viewport and the actual Freebase HTTP API. It creates, edits, reloads and deletes through the UI. It also checks the underlying API for denied reads and writes, a hidden private note, invalid transitions, and locked final records. Success emits a JSON line per example. Failures exit nonzero.
+Each run starts fresh with four separate browser sessions at 390 pixels wide. The tests create, edit, reload and delete records through the UI. They also ask the API directly for private notes and try forbidden edits, invalid status changes and changes to locked records.
+
+Each passing example prints one line of JSON. A failure returns a nonzero exit code.
 
 ## Seven starter workflows
 
@@ -39,17 +48,11 @@ Each run starts fresh. The suite uses four browser contexts, a 390px viewport an
 | stock   | WideWorldImporters | Purchaser expects delivery, receiver confirms it |
 | leave   | Employees          | Employee requests time off, manager approves     |
 
-These are original single-table slices inspired by the domains. They share one permission pattern and synthetic examples. They do not import the source databases. Choose one of two staff accounts when creating a record. There is no dispatch matching, billing or GPS tracking.
+Each example uses one table and made-up data. Pick one of two staff members when you create a record. You decide who gets the ride. The demo skips matching, billing and GPS.
 
-[Catalog and rules](catalog.mjs) → [HTTP setup](seed.mjs) → [frontend](index.html) → [browser checks](verify.mjs). The server uses [Freebase policies](../../docs/permissions.md). A row filter chooses existing records. A check filter validates the resulting record. Column grants keep private notes out of staff reads. Row filters using `$USER_ID` let two users with identical permissions see different data.
+[Freebase policies](../../docs/permissions.md) decide who can see and change a record. Two riders can have the same role and see different trips because the row filter uses $USER_ID. A second filter checks the saved result. Column permissions hide private notes from staff.
 
-## Agent evaluation
-
-Run `node examples/lab/evals.mjs` for three tasks, independent acceptance criteria and provisional budgets. Give the candidate only the prompt in a fresh context. Use a clean checkout for discovery and setup, and an installed checkout for extension. Keep the grading file out of candidate context. Reject altered tests, unsafe shortcuts or secrets in output. Verify the actual tool trace and diff before marking a task correct.
-
-Pipe a JSON record to `node examples/lab/evals.mjs score`. Use task (discover, setup or extend), input (total billed and cached input tokens counted once), output (total output tokens), elapsedMs (prompt to completion), tools (tool call count), and verified (reviewer's boolean). Use provider counts, never estimates from source file size. Missing measurements are unscored. A failed correctness or budget check exits nonzero.
-
-Compare three runs per task with the skill present and absent, holding the model, tools, network and cache state fixed. Record completion rate first, then median tokens and elapsed time among successes. Track download and queue delays separately. The budgets are proposed targets. No agent efficiency result has been measured.
+Follow a ride through the [rules](catalog.mjs), [setup](seed.mjs), [screen](index.html) and [browser checks](verify.mjs).
 
 ## Nine advanced workflows
 
@@ -67,8 +70,31 @@ Open the local demo in two tabs and switch roles in each. Refresh to see another
 | photos   | Publish a private photo, then withdraw it         | The follower loses visibility on refresh                                 |
 | drafts   | Save from two copies of revision one              | The second save fails and the author sees the first edit                 |
 
-The race tests hold both browser requests before releasing them together. Unique slot constraints arbitrate claims. Bookings and checkout use atomic Freebase batches. The document demo locks after one revision. Sharing uses one row’s visibility flag. The ledger records synthetic events and does not contact a payment provider. Each scenario intentionally covers a narrow behavior.
+To test a race, the browser holds both requests and releases them together. A unique constraint lets one claim win. Bookings and checkouts save all changes together or roll them all back.
+
+Drafts lock after one revision. A flag on each photo controls sharing. The ledger uses fake events and never contacts a payment provider.
+
+## Does the skill help agents?
+
+Run `node examples/lab/evals.mjs` to see the three tasks and proposed budgets. We haven’t measured results yet.
+
+Give the agent only the prompt in a fresh session. Keep grading criteria private. Start discovery and setup from a clean checkout. Install dependencies before the extension task.
+
+Check the tool history and diff. Reject changed tests, unsafe shortcuts and exposed secrets. Pipe a JSON record to `node examples/lab/evals.mjs score`.
+
+| Field | What to record |
+| --- | --- |
+| task | discover, setup or extend |
+| input | Provider input tokens, counting cached tokens once |
+| output | Provider output tokens |
+| elapsedMs | Milliseconds from prompt to completion |
+| tools | Number of tool calls |
+| verified | Whether the reviewer confirmed the result |
+
+Leave missing measurements unscored. File size can’t tell you token use. Failed checks and missed budgets return a nonzero exit code.
+
+Run each task three times with the skill and three times without it. Keep the model, tools, network and cache state fixed. Report completion rates first. For successful runs, compare median tokens and elapsed time. Track downloads and queue delays separately.
 
 ## Maintenance
 
-See [automatic maintenance](maintenance.md) for version updates, agent-free repair, CI checks and activation on the default branch.
+See [how to test and publish dependency updates](maintenance.md).

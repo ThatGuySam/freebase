@@ -1,12 +1,25 @@
 ---
 name: freebase-examples
-description: Run, inspect or extend the disposable Freebase frontend examples and verify permissions with real browser CRUD.
+description: Try the Freebase examples, check permissions in a browser or add a workflow.
 ---
 
-From the repository root, run `node --import tsx examples/lab/run.mjs test rides`. For a fresh checkout use `sh examples/lab/setup.sh test rides` instead. See [the guide](../../../examples/lab/README.md). For all examples omit rides. Read examples/lab/examples.json for available commands. Use node examples/lab/maintain.mjs repair after adding a scenario. Use demo instead of test for an interactive local session. Respect host queue rules.
+## Check a ride
 
-Read the final JSON and require exit zero. Never log session tokens, point at a shared database, or enable open access. Report tested IDs and runtime.
+Start in the repo root. Follow the host’s queue rules.
 
-Find fixtures and permissions in examples/lab/catalog.mjs. Add one unique lowercase tuple for a new handoff. Run its ID and then all examples. For other access models change recipe and add both allowed and denied cases in verify.mjs. Use seed.mjs for bootstrap and app.mjs for UI behavior. Keep administrator access in setup only.
+- Fresh checkout? Run `sh examples/lab/setup.sh test rides`.
+- Already installed? Run `node --import tsx examples/lab/run.mjs test rides`.
+- Omit rides to check every example.
+- Replace test with demo to switch roles yourself.
 
-For contention, visibility, realtime and revision examples, use challenges.mjs, challenge-ui.mjs and challenge-check.mjs. Keep the independent required IDs in maintain.mjs. The scheduled updater needs no agent.
+Check the final JSON and require exit code zero. Report which examples passed and how long they took. Use a disposable database. Keep tokens out of logs and keep permissions in place.
+
+See [the guide](../../../examples/lab/README.md) and [available commands](../../../examples/lab/examples.json).
+
+## Add a handoff
+
+Add a row with a unique lowercase ID in catalog.mjs under examples/lab. For a different access model, update the recipe and check allowed and denied requests in verify.mjs. Keep admin access in seed.mjs during setup. Put screen behavior in app.mjs.
+
+For races, sharing, live updates or revisions, use challenges.mjs, challenge-ui.mjs and challenge-check.mjs. Keep the required IDs in maintain.mjs independent of the catalog.
+
+Run `node examples/lab/maintain.mjs repair` to refresh the index. Check the new example, then run the full suite. The scheduled updater runs on its own.
